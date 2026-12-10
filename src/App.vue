@@ -72,6 +72,7 @@ const emptyProfile=()=>({simplesOption:'',simplesApuration:'',specialRegime:'',i
 const pf=ref(emptyProfile())
 const readiness=ref(null)
 const profileBusy=ref(false)
+const profileLoading=ref(false)
 let profileSeq=0
 function companyPath(){return '/companies/'+Number(selectedCompanyId.value)}
 function selectedIssuer(){return companies.value.find(c=>c.id===Number(selectedCompanyId.value))}
@@ -80,7 +81,8 @@ async function loadProfile(){
   const seq=++profileSeq
   readiness.value=null;pf.value=emptyProfile()
   const company=selectedIssuer()
-  if(!company)return
+  if(!company){profileLoading.value=false;return}
+  profileLoading.value=true // form stays locked so edits cannot be overwritten by the fetched profile
   const path='/companies/'+company.id,query='?issuerCnpj='+encodeURIComponent(company.tax_id)
   try {
     const p=(await api(path+'/issuer-profile'+query)).profile
@@ -92,6 +94,7 @@ async function loadProfile(){
       credentialRef:p.credentialRef}}
     readiness.value=r
   } catch(e){if(seq===profileSeq)error.value=e.response?.data?.error||e.message}
+  finally{if(seq===profileSeq)profileLoading.value=false}
 }
 async function saveProfile(){
   if(profileBusy.value)return
@@ -100,13 +103,17 @@ async function saveProfile(){
     const selected=companies.value.find(c=>c.id===Number(selectedCompanyId.value))
     if(!selected)throw new Error('Selecione uma empresa prestadora cadastrada.')
     const v=pf.value
+    const startSeq=profileSeq // selection generation that started this save
     await api(companyPath()+'/issuer-profile','POST',{issuerCnpj:selected.tax_id,
       municipalityCode:v.municipalityCode,serviceCode:v.serviceCode,simplesOption:v.simplesOption,
       simplesApuration:v.simplesOption==='3'?(v.simplesApuration||null):null,specialRegime:v.specialRegime,
       issqnTaxation:v.issqnTaxation,credentialRef:v.credentialRef,
       municipalRegistration:v.municipalRegistration||null})
-    success.value='Perfil salvo como nova revisão. Nenhuma nota fiscal foi emitida.'
-    await loadProfile()
+    // Completion only affects the UI if the same company selection is still active.
+    if(startSeq===profileSeq&&selected.id===Number(selectedCompanyId.value)){
+      success.value='Perfil salvo como nova revisão. Nenhuma nota fiscal foi emitida.'
+      await loadProfile()
+    }
   }catch(e){error.value=e.response?.data?.error||e.message}
   finally{profileBusy.value=false}
 }
@@ -123,11 +130,11 @@ onMounted(load)
     <p v-if="success" role="status">{{success}}</p>
     <section class="lfn-panel">
       <h2>Rascunho de serviço</h2>
+      <label v-if="companies.length" class="lfn-form">Empresa prestadora<select v-model.number="selectedCompanyId" data-test="company-select">
+        <option :value="0" disabled>Selecione a empresa cadastrada</option>
+        <option v-for="company in companies" :key="company.id" :value="company.id">{{company.legal_name}} · {{company.tax_id}}</option>
+      </select></label>
       <form v-if="canEdit && companies.length" @submit.prevent="create" class="lfn-form">
-        <label>Empresa prestadora<select v-model.number="selectedCompanyId" required>
-          <option :value="0" disabled>Selecione a empresa cadastrada</option>
-          <option v-for="company in companies" :key="company.id" :value="company.id">{{company.legal_name}} · {{company.tax_id}}</option>
-        </select></label>
         <label>CNPJ do prestador<input :value="companies.find(c=>c.id===Number(selectedCompanyId))?.tax_id || ''" readonly autocomplete="off" aria-label="CNPJ do prestador"></label>
         <label>Município IBGE<input v-model.trim="municipalityCode" required maxlength="7" placeholder="Código IBGE"></label>
         <label>Competência<input v-model="competence" required type="date"></label>
@@ -142,7 +149,7 @@ onMounted(load)
     <section class="lfn-panel" data-test="issuer-profile">
       <h2>Perfil fiscal do prestador (sem emissão)</h2>
       <p>Informe explicitamente os dados fiscais da empresa selecionada acima. Nada é inferido ou preenchido automaticamente. Chaves, senhas e certificados nunca são digitados aqui: informe apenas uma referência de credencial no formato nc-secret:espaço:empresa:identificador.</p>
-      <form v-if="canEdit && Number(selectedCompanyId)" @submit.prevent="saveProfile" class="lfn-form">
+      <form v-if="canEdit && Number(selectedCompanyId)" @submit.prevent="saveProfile" class="lfn-form"><fieldset :disabled="profileLoading" :aria-busy="profileLoading" style="border:0;padding:0;margin:0">
         <label>Opção Simples Nacional<select v-model="pf.simplesOption" required>
           <option value="" disabled>Selecione</option><option value="1">1 · Não optante</option>
           <option value="2">2 · MEI</option><option value="3">3 · ME/EPP</option></select></label>
@@ -158,10 +165,10 @@ onMounted(load)
         <label>Código de serviço<input v-model.trim="pf.serviceCode" required maxlength="15"></label>
         <label>Inscrição municipal (opcional)<input v-model.trim="pf.municipalRegistration" maxlength="15"></label>
         <label>Referência de credencial<input v-model.trim="pf.credentialRef" required maxlength="128" autocomplete="off" placeholder="nc-secret:1:2:identificador"></label>
-        <button :disabled="profileBusy" type="submit">Salvar nova revisão do perfil</button>
-      </form>
-      <p v-else-if="!canEdit">Seu perfil permite apenas consulta.</p>
-      <p v-else>Selecione uma empresa prestadora no formulário de rascunho.</p>
+        <button :disabled="profileBusy||profileLoading" type="submit">Salvar nova revisão do perfil</button>
+      </fieldset></form>
+      <p v-else-if="!canEdit">Seu perfil permite apenas consulta. Selecione uma empresa acima para ver o perfil e a prontidão.</p>
+      <p v-else>Selecione uma empresa prestadora acima.</p>
       <div v-if="readiness" role="status" data-test="issuer-readiness">
         <p>Revisão: {{readiness.revision ?? 'nenhuma'}} · Dados locais completos: {{readiness.profileComplete?'sim':'não'}}.
           Compatibilidade com o esquema oficial NÃO verificada; sem status de autorização; emissão indisponível.</p>

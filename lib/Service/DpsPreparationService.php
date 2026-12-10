@@ -296,17 +296,37 @@ final class DpsPreparationService {
         if ($name === '' || mb_strlen($name) > 150) {
             $codes[] = 'recipient_name_missing_or_invalid';
         }
-        $addr = is_array($rec['address'] ?? null) ? $rec['address'] : [];
-        // An absent address is valid. A supplied one must not be silently dropped:
-        // the builder omits it unless municipality or postal code is present.
-        $addrParts = [];
-        foreach (['municipalityCode', 'postalCode', 'street', 'number', 'complement', 'district'] as $k) {
-            $addrParts[$k] = self::str($addr[$k] ?? null);
+        $rawAddr = $rec['address'] ?? null;
+        $addr = is_array($rawAddr) ? $rawAddr : [];
+        // An absent address (missing, null, '' or []) is valid. A supplied one must
+        // not be silently dropped: judge the RAW values, so a non-string (e.g. a JSON
+        // number) or an unknown key counts as supplied and is rejected, never read
+        // as empty. The builder omits an address unless municipality/postal is set.
+        $addrKeys = ['municipalityCode', 'postalCode', 'street', 'number', 'complement', 'district'];
+        $addrSupplied = false;
+        $addrInvalid = false;
+        $addrParts = array_fill_keys($addrKeys, '');
+        if ($rawAddr !== null && $rawAddr !== '' && $rawAddr !== []) {
+            if (!is_array($rawAddr)) {
+                $addrSupplied = true;
+                $addrInvalid = true;
+            } else {
+                foreach ($rawAddr as $key => $raw) {
+                    if ($raw === null || $raw === '' || $raw === []) {
+                        continue;
+                    }
+                    $addrSupplied = true;
+                    if (!in_array($key, $addrKeys, true) || !is_string($raw)) {
+                        $addrInvalid = true;
+                    } else {
+                        $addrParts[$key] = trim($raw);
+                    }
+                }
+            }
         }
-        $addrSupplied = array_filter($addrParts, static fn(string $s): bool => $s !== '') !== []
-            || (isset($rec['address']) && !is_array($rec['address']) && $rec['address'] !== null && $rec['address'] !== '');
         if ($addrSupplied) {
-            if (($addrParts['municipalityCode'] === '' && $addrParts['postalCode'] === '')
+            if ($addrInvalid
+                || ($addrParts['municipalityCode'] === '' && $addrParts['postalCode'] === '')
                 || ($addrParts['municipalityCode'] !== '' && !preg_match('/^[1-9][0-9]{6}$/D', $addrParts['municipalityCode']))
                 || ($addrParts['postalCode'] !== '' && !preg_match('/^[0-9]{8}$/D', $addrParts['postalCode']))
                 || max(array_map('mb_strlen', $addrParts)) > 255) {

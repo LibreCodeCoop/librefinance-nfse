@@ -204,6 +204,17 @@ $t->checkModule('street-only recipient address is not silently dropped',$a,$app,
     array_replace($req,['facts'=>$streetOnly]),422,
     static fn(array $v):bool=>in_array('recipient_address_incomplete_or_invalid',$v['codes']??[],true)
         && !isset($v['xml']));
+foreach(['numeric postal code'=>['postalCode'=>12345678],
+    'numeric municipality with street'=>['municipalityCode'=>3550308,'street'=>'Rua A'],
+    'unknown address key'=>['cep'=>'20040020']] as $label=>$badAddress){
+    $t->checkModule('non-string or unknown recipient address value rejected: '.$label,$a,$app,'POST',$prep,
+        array_replace($req,['facts'=>array_replace($facts,['recipient'=>array_replace($facts['recipient'],['address'=>$badAddress])])]),422,
+        static fn(array $v):bool=>in_array('recipient_address_incomplete_or_invalid',$v['codes']??[],true)
+            && ($v['prepared']??true)===false && !isset($v['xml']));
+}
+$t->checkModule('empty recipient address object is treated as absent',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>array_replace($facts,['recipient'=>array_replace($facts['recipient'],['address'=>[]])])]),200,
+    static fn(array $v):bool=>($v['prepared']??null)===true);
 $fullAddress=array_replace_recursive($facts,['recipient'=>['address'=>['municipalityCode'=>'3304557',
     'postalCode'=>'20040020','street'=>'Rua A & B','number'=>'10','district'=>'Centro & Cia']]]);
 $t->checkModule('complete recipient address with ampersand round-trips',$a,$app,'POST',$prep,

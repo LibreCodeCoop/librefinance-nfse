@@ -76,4 +76,55 @@ $t->checkModule('fiscal viewer cannot create drafts',$b,$app,'POST',
     $base.'/drafts',array_replace($draft,['operationKey'=>'nfse:viewer:'.$tag]),403);
 $t->check('revoke fiscal viewer',$a,'DELETE',$base.'/members/'.$b,null,200);
 $t->checkModule('revoked fiscal viewer denied',$b,$app,'GET',$base.'/drafts',null,404);
+$cid=(int)$entity['id'];$ip=$base.'/companies/'.$cid.'/issuer-profile?issuerCnpj='.$cnpj;
+$ready=$base.'/companies/'.$cid.'/issuer-readiness?issuerCnpj='.$cnpj;
+$t->checkModule('unknown company profile read refused',$a,$app,'GET',
+    $base.'/companies/99999999/issuer-profile?issuerCnpj='.$cnpj,null,404);
+$t->checkModule('unknown company readiness refused',$a,$app,'GET',
+    $base.'/companies/99999999/issuer-readiness?issuerCnpj='.$cnpj,null,404);
+$t->checkModule('profile read with other CNPJ refused',$a,$app,'GET',
+    $base.'/companies/'.$cid.'/issuer-profile?issuerCnpj=11222333000181',null,422,
+    static fn(array $v):bool=>($v['error']??null)==='issuer_company_mismatch');
+$profile=['issuerCnpj'=>$cnpj,'municipalityCode'=>'3304557','serviceCode'=>'01.01',
+    'simplesOption'=>'3','simplesApuration'=>'2','specialRegime'=>'0','issqnTaxation'=>'1',
+    'credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-1'];
+$t->checkModule('missing issuer profile reported not ready',$a,$app,'GET',$ready,null,200,
+    static fn(array $v):bool=>($v['profileComplete']??true)===false
+        && in_array('issuer_profile_missing',$v['codes']??[],true)
+        && array_key_exists('authorizationStatus',$v) && $v['authorizationStatus']===null && ($v['officialSchemaVerified']??true)===false);
+$t->checkModule('credential scoped to other company refused',$a,$app,'POST',$ip,
+    array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.($cid+1).':synthetic-ref-1']),422,
+    static fn(array $v):bool=>($v['error']??null)==='credential_scope_mismatch');
+$t->checkModule('raw secret material refused',$a,$app,'POST',$ip,
+    array_replace($profile,['credentialRef'=>'-----BEGIN PRIVATE KEY-----']),422,
+    static fn(array $v):bool=>($v['error']??null)==='invalid_credential_reference');
+$t->checkModule('special regime is never defaulted',$a,$app,'POST',$ip,
+    array_replace($profile,['specialRegime'=>'']),422,
+    static fn(array $v):bool=>($v['error']??null)==='special_regime_missing');
+$t->checkModule('ME/EPP requires explicit apuration',$a,$app,'POST',$ip,
+    array_replace($profile,['simplesApuration'=>null]),422,
+    static fn(array $v):bool=>($v['error']??null)==='simples_apuration_missing');
+$t->checkModule('unknown simples option refused',$a,$app,'POST',$ip,
+    array_replace($profile,['simplesOption'=>'7']),422,
+    static fn(array $v):bool=>($v['error']??null)==='invalid_simples_option');
+$t->checkModule('save issuer profile revision',$a,$app,'POST',$ip,$profile,201,
+    static fn(array $v):bool=>($v['revision']??null)===1);
+$t->checkModule('identical profile replays revision',$a,$app,'POST',$ip,$profile,200,
+    static fn(array $v):bool=>($v['replayed']??null)===true);
+$t->checkModule('changed profile appends revision',$a,$app,'POST',$ip,
+    array_replace($profile,['serviceCode'=>'01.02']),201,
+    static fn(array $v):bool=>($v['revision']??null)===2);
+$t->checkModule('complete profile is locally ready only',$a,$app,'GET',$ready,null,200,
+    static fn(array $v):bool=>($v['profileComplete']??null)===true && ($v['revision']??null)===2
+        && ($v['emissionAvailable']??true)===false && array_key_exists('authorizationStatus',$v) && $v['authorizationStatus']===null
+        && ($v['eligibleToEmit']??true)===false
+        && in_array('credential_binding_unresolved',$v['emissionBlockers']??[],true));
+$t->checkModule('inconsistent special regime stored as revision 3',$a,$app,'POST',$ip,
+    array_replace($profile,['simplesOption'=>'2','simplesApuration'=>null,'specialRegime'=>'1']),201,
+    static fn(array $v):bool=>($v['revision']??null)===3);
+$t->checkModule('inconsistent profile is blocked by readiness',$a,$app,'GET',$ready,null,200,
+    static fn(array $v):bool=>($v['profileComplete']??true)===false
+        && in_array('special_regime_requires_none',$v['codes']??[],true));
+$t->checkModule('outsider cannot read issuer profile',$b,$app,'GET',$ip,null,404);
+$t->checkModule('outsider cannot save issuer profile',$b,$app,'POST',$ip,$profile,404);
 $t->finish();

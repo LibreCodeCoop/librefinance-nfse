@@ -102,7 +102,7 @@ async function saveProfile(){
     const v=pf.value
     await api(companyPath()+'/issuer-profile','POST',{issuerCnpj:selected.tax_id,
       municipalityCode:v.municipalityCode,serviceCode:v.serviceCode,simplesOption:v.simplesOption,
-      simplesApuration:v.simplesApuration||null,specialRegime:v.specialRegime,
+      simplesApuration:v.simplesOption==='3'?(v.simplesApuration||null):null,specialRegime:v.specialRegime,
       issqnTaxation:v.issqnTaxation,credentialRef:v.credentialRef,
       municipalRegistration:v.municipalRegistration||null})
     success.value='Perfil salvo como nova revisão. Nenhuma nota fiscal foi emitida.'
@@ -111,6 +111,8 @@ async function saveProfile(){
   finally{profileBusy.value=false}
 }
 watch(selectedCompanyId,loadProfile)
+// The apuration regime only applies to ME/EPP; the select is disabled otherwise, so clear it.
+watch(()=>pf.value.simplesOption,(option)=>{if(option!=='3')pf.value.simplesApuration=''})
 onMounted(load)
 </script>
 <template>

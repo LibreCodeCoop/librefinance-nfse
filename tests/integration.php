@@ -107,6 +107,9 @@ $t->checkModule('ME/EPP requires explicit apuration',$a,$app,'POST',$ip,
 $t->checkModule('unknown simples option refused',$a,$app,'POST',$ip,
     array_replace($profile,['simplesOption'=>'7']),422,
     static fn(array $v):bool=>($v['error']??null)==='invalid_simples_option');
+$t->checkModule('apuration outside ME/EPP refused',$a,$app,'POST',$ip,
+    array_replace($profile,['simplesOption'=>'1','simplesApuration'=>'2']),422,
+    static fn(array $v):bool=>($v['error']??null)==='invalid_simples_apuration');
 $t->checkModule('save issuer profile revision',$a,$app,'POST',$ip,$profile,201,
     static fn(array $v):bool=>($v['revision']??null)===1);
 $t->checkModule('identical profile replays revision',$a,$app,'POST',$ip,$profile,200,

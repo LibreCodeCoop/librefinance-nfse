@@ -167,6 +167,16 @@ onMounted(load)
         <label>Referência de credencial<input v-model.trim="pf.credentialRef" required maxlength="128" autocomplete="off" placeholder="nc-secret:1:2:identificador"></label>
         <button :disabled="profileBusy||profileLoading" type="submit">Salvar nova revisão do perfil</button>
       </fieldset></form>
+      <dl v-else-if="!canEdit && Number(selectedCompanyId)" data-test="issuer-profile-readonly" :aria-busy="profileLoading">
+        <dt>Opção Simples Nacional</dt><dd>{{pf.simplesOption||'—'}}</dd>
+        <dt>Regime de apuração (ME/EPP)</dt><dd>{{pf.simplesApuration||'—'}}</dd>
+        <dt>Regime especial de tributação</dt><dd>{{pf.specialRegime||'—'}}</dd>
+        <dt>Tributação do ISSQN</dt><dd>{{pf.issqnTaxation||'—'}}</dd>
+        <dt>Município IBGE</dt><dd>{{pf.municipalityCode||'—'}}</dd>
+        <dt>Código de serviço</dt><dd>{{pf.serviceCode||'—'}}</dd>
+        <dt>Inscrição municipal</dt><dd>{{pf.municipalRegistration||'—'}}</dd>
+        <dt>Referência de credencial</dt><dd>{{pf.credentialRef||'—'}}</dd>
+      </dl>
       <p v-else-if="!canEdit">Seu perfil permite apenas consulta. Selecione uma empresa acima para ver o perfil e a prontidão.</p>
       <p v-else>Selecione uma empresa prestadora acima.</p>
       <div v-if="readiness" role="status" data-test="issuer-readiness">

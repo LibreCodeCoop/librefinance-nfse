@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
 SPDX-License-Identifier: AGPL-3.0-or-later
 -->
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateUrl } from '@nextcloud/router'
 const props=defineProps({spaceId:{type:Number,required:true},embedded:{type:Boolean,default:false}})
@@ -67,6 +67,59 @@ async function create(){
   }catch(e){error.value=e.response?.data?.error||e.message}
   finally{busy.value=false}
 }
+const emptyProfile=()=>({simplesOption:'',simplesApuration:'',specialRegime:'',issqnTaxation:'',
+  serviceCode:'',municipalityCode:'',municipalRegistration:'',credentialRef:''})
+const pf=ref(emptyProfile())
+const readiness=ref(null)
+const profileBusy=ref(false)
+const profileLoading=ref(false)
+let profileSeq=0
+function companyPath(){return '/companies/'+Number(selectedCompanyId.value)}
+function selectedIssuer(){return companies.value.find(c=>c.id===Number(selectedCompanyId.value))}
+async function loadProfile(){
+  // Reset first: values of a previously selected company must never be saved for another.
+  const seq=++profileSeq
+  readiness.value=null;pf.value=emptyProfile()
+  const company=selectedIssuer()
+  if(!company){profileLoading.value=false;return}
+  profileLoading.value=true // form stays locked so edits cannot be overwritten by the fetched profile
+  const path='/companies/'+company.id,query='?issuerCnpj='+encodeURIComponent(company.tax_id)
+  try {
+    const p=(await api(path+'/issuer-profile'+query)).profile
+    const r=await api(path+'/issuer-readiness'+query)
+    if(seq!==profileSeq)return // stale response for a company no longer selected
+    if(p){pf.value={simplesOption:p.simplesOption,simplesApuration:p.simplesApuration||'',
+      specialRegime:p.specialRegime,issqnTaxation:p.issqnTaxation,serviceCode:p.serviceCode,
+      municipalityCode:p.municipalityCode,municipalRegistration:p.municipalRegistration||'',
+      credentialRef:p.credentialRef}}
+    readiness.value=r
+  } catch(e){if(seq===profileSeq)error.value=e.response?.data?.error||e.message}
+  finally{if(seq===profileSeq)profileLoading.value=false}
+}
+async function saveProfile(){
+  if(profileBusy.value)return
+  profileBusy.value=true;error.value='';success.value=''
+  try {
+    const selected=companies.value.find(c=>c.id===Number(selectedCompanyId.value))
+    if(!selected)throw new Error('Selecione uma empresa prestadora cadastrada.')
+    const v=pf.value
+    const startSeq=profileSeq // selection generation that started this save
+    await api(companyPath()+'/issuer-profile','POST',{issuerCnpj:selected.tax_id,
+      municipalityCode:v.municipalityCode,serviceCode:v.serviceCode,simplesOption:v.simplesOption,
+      simplesApuration:v.simplesOption==='3'?(v.simplesApuration||null):null,specialRegime:v.specialRegime,
+      issqnTaxation:v.issqnTaxation,credentialRef:v.credentialRef,
+      municipalRegistration:v.municipalRegistration||null})
+    // Completion only affects the UI if the same company selection is still active.
+    if(startSeq===profileSeq&&selected.id===Number(selectedCompanyId.value)){
+      success.value='Perfil salvo como nova revisão. Nenhuma nota fiscal foi emitida.'
+      await loadProfile()
+    }
+  }catch(e){error.value=e.response?.data?.error||e.message}
+  finally{profileBusy.value=false}
+}
+watch(selectedCompanyId,loadProfile)
+// The apuration regime only applies to ME/EPP; the select is disabled otherwise, so clear it.
+watch(()=>pf.value.simplesOption,(option)=>{if(option!=='3')pf.value.simplesApuration=''})
 onMounted(load)
 </script>
 <template>
@@ -77,11 +130,11 @@ onMounted(load)
     <p v-if="success" role="status">{{success}}</p>
     <section class="lfn-panel">
       <h2>Rascunho de serviço</h2>
+      <label v-if="companies.length" class="lfn-form">Empresa prestadora<select v-model.number="selectedCompanyId" data-test="company-select">
+        <option :value="0" disabled>Selecione a empresa cadastrada</option>
+        <option v-for="company in companies" :key="company.id" :value="company.id">{{company.legal_name}} · {{company.tax_id}}</option>
+      </select></label>
       <form v-if="canEdit && companies.length" @submit.prevent="create" class="lfn-form">
-        <label>Empresa prestadora<select v-model.number="selectedCompanyId" required>
-          <option :value="0" disabled>Selecione a empresa cadastrada</option>
-          <option v-for="company in companies" :key="company.id" :value="company.id">{{company.legal_name}} · {{company.tax_id}}</option>
-        </select></label>
         <label>CNPJ do prestador<input :value="companies.find(c=>c.id===Number(selectedCompanyId))?.tax_id || ''" readonly autocomplete="off" aria-label="CNPJ do prestador"></label>
         <label>Município IBGE<input v-model.trim="municipalityCode" required maxlength="7" placeholder="Código IBGE"></label>
         <label>Competência<input v-model="competence" required type="date"></label>
@@ -92,6 +145,47 @@ onMounted(load)
       </form>
       <p v-else-if="!canEdit">Seu perfil permite consulta, mas não preparação de documentos.</p>
       <p v-else>Cadastre primeiro uma empresa com CNPJ no LibreFinance para preparar um rascunho fiscal vinculado.</p>
+    </section>
+    <section class="lfn-panel" data-test="issuer-profile">
+      <h2>Perfil fiscal do prestador (sem emissão)</h2>
+      <p>Informe explicitamente os dados fiscais da empresa selecionada acima. Nada é inferido ou preenchido automaticamente. Chaves, senhas e certificados nunca são digitados aqui: informe apenas uma referência de credencial no formato nc-secret:espaço:empresa:identificador.</p>
+      <form v-if="canEdit && Number(selectedCompanyId)" @submit.prevent="saveProfile" class="lfn-form"><fieldset :disabled="profileLoading||profileBusy" :aria-busy="profileLoading||profileBusy" style="border:0;padding:0;margin:0">
+        <label>Opção Simples Nacional<select v-model="pf.simplesOption" required>
+          <option value="" disabled>Selecione</option><option value="1">1 · Não optante</option>
+          <option value="2">2 · MEI</option><option value="3">3 · ME/EPP</option></select></label>
+        <label>Regime de apuração (ME/EPP)<select v-model="pf.simplesApuration" :required="pf.simplesOption==='3'" :disabled="pf.simplesOption!=='3'">
+          <option value="">Não se aplica</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
+        <label>Regime especial de tributação<select v-model="pf.specialRegime" required>
+          <option value="" disabled>Selecione</option>
+          <option v-for="code in ['0','1','2','3','4','5','6','9']" :key="code" :value="code">{{code}}</option></select></label>
+        <label>Tributação do ISSQN<select v-model="pf.issqnTaxation" required>
+          <option value="" disabled>Selecione</option>
+          <option v-for="code in ['1','2','3','4']" :key="code" :value="code">{{code}}</option></select></label>
+        <label>Município IBGE<input v-model.trim="pf.municipalityCode" required maxlength="7"></label>
+        <label>Código de serviço<input v-model.trim="pf.serviceCode" required maxlength="15"></label>
+        <label>Inscrição municipal (opcional)<input v-model.trim="pf.municipalRegistration" maxlength="15"></label>
+        <label>Referência de credencial<input v-model.trim="pf.credentialRef" required maxlength="128" autocomplete="off" placeholder="nc-secret:1:2:identificador"></label>
+        <button :disabled="profileBusy||profileLoading" type="submit">Salvar nova revisão do perfil</button>
+      </fieldset></form>
+      <dl v-else-if="!canEdit && Number(selectedCompanyId)" data-test="issuer-profile-readonly" :aria-busy="profileLoading">
+        <dt>Opção Simples Nacional</dt><dd>{{pf.simplesOption||'—'}}</dd>
+        <dt>Regime de apuração (ME/EPP)</dt><dd>{{pf.simplesApuration||'—'}}</dd>
+        <dt>Regime especial de tributação</dt><dd>{{pf.specialRegime||'—'}}</dd>
+        <dt>Tributação do ISSQN</dt><dd>{{pf.issqnTaxation||'—'}}</dd>
+        <dt>Município IBGE</dt><dd>{{pf.municipalityCode||'—'}}</dd>
+        <dt>Código de serviço</dt><dd>{{pf.serviceCode||'—'}}</dd>
+        <dt>Inscrição municipal</dt><dd>{{pf.municipalRegistration||'—'}}</dd>
+        <dt>Referência de credencial</dt><dd>{{pf.credentialRef||'—'}}</dd>
+      </dl>
+      <p v-else-if="!canEdit">Seu perfil permite apenas consulta. Selecione uma empresa acima para ver o perfil e a prontidão.</p>
+      <p v-else>Selecione uma empresa prestadora acima.</p>
+      <div v-if="readiness" role="status" data-test="issuer-readiness">
+        <p>Revisão: {{readiness.revision ?? 'nenhuma'}} · Dados locais completos: {{readiness.profileComplete?'sim':'não'}}.
+          Compatibilidade com o esquema oficial NÃO verificada; sem status de autorização; emissão indisponível.</p>
+        <ul v-if="readiness.codes.length"><li v-for="code in readiness.codes" :key="code">{{code}}</li></ul>
+        <p>Bloqueios de emissão (sempre ativos nesta versão):</p>
+        <ul><li v-for="code in readiness.emissionBlockers" :key="code">{{code}}</li></ul>
+      </div>
     </section>
     <section class="lfn-panel">
       <h2>Rascunhos pendentes</h2>

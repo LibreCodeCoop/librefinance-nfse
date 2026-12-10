@@ -1,0 +1,95 @@
+<!--
+SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Issuer profiles and offline readiness (development contract)
+
+Drafts remain drafts. This feature adds no issuance, signing, cancellation or
+production SEFIN/ADN call, and never creates a local authorization status.
+
+## Storage
+`lfn_issuer_profiles` is append-only: each change inserts a new revision per
+`(space_id, company_id)`; rows are never updated or deleted (schema_version 2).
+Identical resubmission replays the latest revision. Facts, all explicit and never
+inferred or defaulted: issuer CNPJ, IBGE municipality code, service code, optional
+municipal registration, `simples_option` (opSimpNac 1/2/3), `simples_apuration`
+(regApTribSN 1/2/3, required only when option is 3), `special_regime` (regEspTrib
+0,1-6,9; absent is NOT the official 0), `issqn_taxation` (1-4) and `credential_ref`.
+
+## Credential reference
+Only a reference `nc-secret:<spaceId>:<companyId>:<id>` is stored, and its scope
+must equal the request space and company. Keys, passwords and certificate bytes
+are never accepted or persisted here. The reference format is this module's own
+placeholder: no verified core secret-store contract exists yet, so resolving it is
+blocked until DPS signing defines one. Certificate validity is therefore not checked.
+
+## API (module enabled, company resolved through the core public API)
+- Reads require the query parameter `issuerCnpj`: the core public API resolves a company
+  only together with its CNPJ, so unknown, inactive or cross-space companies return
+  `company_not_found` (404) and a different CNPJ returns `issuer_company_mismatch` (422)
+  even when no profile exists yet.
+- `GET  /api/spaces/{spaceId}/companies/{companyId}/issuer-profile?issuerCnpj=` (viewer)
+- `POST /api/spaces/{spaceId}/companies/{companyId}/issuer-profile` (operator)
+- `GET  /api/spaces/{spaceId}/companies/{companyId}/issuer-readiness?issuerCnpj=` (viewer)
+
+Readiness returns `profileComplete`, `codes`, `officialSchemaVerified: false`,
+`authorizationStatus: null`, `emissionAvailable: false`. Codes: `issuer_profile_missing`,
+`invalid_cnpj`, `invalid_municipality_code`, `invalid_service_code`,
+`invalid_municipal_registration`, `simples_option_missing`, `invalid_simples_option`,
+`simples_apuration_missing`, `invalid_simples_apuration`, `special_regime_missing`,
+`invalid_special_regime`, `issqn_taxation_missing`, `invalid_issqn_taxation`,
+`issqn_details_unsupported`, `special_regime_requires_none`,
+`credential_reference_missing`, `invalid_credential_reference`,
+`credential_scope_mismatch`, `company_not_found`, `issuer_company_mismatch`.
+`profileComplete` means only that local facts are present, well formed and
+mutually consistent; it is not an authorization to issue.
+
+## Inventory of reviewed contracts (pinned public sources)
+- akaunting-nfse 2b3993e `NfseCompanyFiscalReadiness`, `SpecialTaxRegimePolicy`:
+  adapted the value domains and the rules "special regime must be 0 unless ISSQN is
+  taxable, not MEI, and not Simples apuration 1", and the explicit apuration for ME/EPP.
+  Not adapted: certificate validity, UF, retention type, ISSQN conditional details
+  (immunity/export/suspension; reported as `issqn_details_unsupported`), item
+  profile/cTribNac validation, IBS/CBS, municipal evidence.
+- nfse-php 8c221f6 enums (OptanteSimplesNacional, RegimeApuracaoTributariaSN,
+  RegimeEspecialTributacao, TributacaoISSQN) match the stored value domains. The
+  library is not a dependency yet: it is not installed here and its contract
+  is not needed for offline profile checks.
+- nfse-php documents two DPS XSD releases (20260209 production, 20261020
+  production-restricted). Coordinator-observed official portal packages on
+  2026-12-08: production `esquemas-xsd-v1.01-20260209.zip` (sha256 e7935cbd…8072)
+  and restricted `esquemas-xsd-producao-restrita-20261124.zip` (sha256 1ca83c1a…02c0).
+  The production DPS/type blobs match the nfse-php `1.01` snapshot, while the
+  restricted 20261124 complex/simple type blobs differ from the library's 20261020
+  snapshot. The portal schedule does not prove live endpoint behavior. This module
+  validates no XML, does not change nfse-php schema routing and asserts no schema
+  compatibility (`officialSchemaVerified` is always false).
+
+## Readiness semantics
+`profileComplete` (with empty `codes`) covers local facts only. It is distinct from
+`eligibleToEmit`, which is always `false` in this slice, and `emissionBlockers`
+always lists `credential_binding_unresolved`, `official_schema_unverified`,
+`municipality_catalog_unverified` and `service_catalog_unverified`.
+
+## Credential binding contract (future, not implemented)
+Nextcloud `OCP\Security\ICredentialsManager` is keyed by user id and identifier
+(empty user id = system-wide); it defines no space/company authority and no
+resolver exists. The stored `nc-secret:` value is a non-secret label whose scope
+is checked offline only. It does not prove a secret exists. DPS signing must define
+an authorized, audited resolver before any reference is dereferenced; the identifier
+must never be taken from untrusted input without scope verification.
+
+## Contract for subsequent work
+- DPS signing: consume the latest immutable revision (record `revision` and
+  `profile_hash` on every signed artifact), resolve the credential through the new
+  resolver, and use a verified schema release.
+- Issuance: only real SEFIN/ADN responses may set statuses; reconcile the DPS
+  identifier before any retry; no regime is inferred from the profile.
+- Historical artifact import: imported artifacts reference a profile revision but
+  never rewrite one; statuses come from the artifact, never from local readiness.
+
+## Known gaps
+- Current official annex, municipality catalog and cTribNac validation.
+- A core/company-scoped secret authority, and certificate validity.
+- ISSQN conditional details (immunity, export, suspension), IBS/CBS.

@@ -149,7 +149,7 @@ onMounted(load)
     <section class="lfn-panel" data-test="issuer-profile">
       <h2>Perfil fiscal do prestador (sem emissão)</h2>
       <p>Informe explicitamente os dados fiscais da empresa selecionada acima. Nada é inferido ou preenchido automaticamente. Chaves, senhas e certificados nunca são digitados aqui: informe apenas uma referência de credencial no formato nc-secret:espaço:empresa:identificador.</p>
-      <form v-if="canEdit && Number(selectedCompanyId)" @submit.prevent="saveProfile" class="lfn-form"><fieldset :disabled="profileLoading" :aria-busy="profileLoading" style="border:0;padding:0;margin:0">
+      <form v-if="canEdit && Number(selectedCompanyId)" @submit.prevent="saveProfile" class="lfn-form"><fieldset :disabled="profileLoading||profileBusy" :aria-busy="profileLoading||profileBusy" style="border:0;padding:0;margin:0">
         <label>Opção Simples Nacional<select v-model="pf.simplesOption" required>
           <option value="" disabled>Selecione</option><option value="1">1 · Não optante</option>
           <option value="2">2 · MEI</option><option value="3">3 · ME/EPP</option></select></label>

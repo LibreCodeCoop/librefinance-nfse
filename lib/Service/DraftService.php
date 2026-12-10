@@ -22,7 +22,7 @@ final class DraftService {
         if($afterId<0){throw new DomainException('invalid_cursor');}
         $q=$this->db->getQueryBuilder();
         $q->select('id','operation_key','issuer_cnpj','municipality_code','competence','service_code',
-            'description','amount_minor','status','created_at','company_id')
+            'description','amount_minor','status','created_at','company_id','request_hash')
             ->from('lfn_drafts')
             ->where($q->expr()->eq('space_id',$q->createNamedParameter($spaceId,IQueryBuilder::PARAM_INT)))
             ->andWhere($q->expr()->gt('id',$q->createNamedParameter($afterId,IQueryBuilder::PARAM_INT)))

@@ -4,7 +4,8 @@
   "type": "project",
   "license": "AGPL-3.0-or-later",
   "require": {
-    "php": "^8.3"
+    "php": "^8.3",
+    "librecodeoop/nfse-php": "dev-main#107b0971122c6d7dc293bf865b275b2607d4c619"
   },
   "autoload": {
     "psr-4": {
@@ -13,5 +14,174 @@
   },
   "scripts": {
     "lint": "find appinfo lib tests -type f -name '*.php' -print0 | xargs -0 -n 1 php -l"
-  }
+  },
+  "repositories": [
+    {
+      "type": "package",
+      "package": {
+        "name": "librecodeoop/nfse-php",
+        "version": "dev-main",
+        "source": {
+          "type": "git",
+          "url": "https://github.com/LibreCodeCoop/nfse-php.git",
+          "reference": "107b0971122c6d7dc293bf865b275b2607d4c619"
+        },
+        "dist": {
+          "type": "zip",
+          "url": "https://api.github.com/repos/LibreCodeCoop/nfse-php/zipball/107b0971122c6d7dc293bf865b275b2607d4c619",
+          "reference": "107b0971122c6d7dc293bf865b275b2607d4c619",
+          "shasum": ""
+        },
+        "require": {
+          "bacon/bacon-qr-code": "^3.0",
+          "csharpru/vault-php": "^4.4",
+          "dompdf/dompdf": "^3.1.6",
+          "ext-dom": "*",
+          "ext-mbstring": "*",
+          "ext-openssl": "*",
+          "ext-soap": "*",
+          "php": "^8.2",
+          "psr/http-client": "^1.0",
+          "psr/http-factory": "^1.0"
+        },
+        "require-dev": {
+          "donatj/mock-webserver": "^2.7",
+          "friendsofphp/php-cs-fixer": "^3.0",
+          "php-coveralls/php-coveralls": "^2.9",
+          "phpunit/phpunit": "^11.0",
+          "vimeo/psalm": "^6.0"
+        },
+        "default-branch": true,
+        "type": "library",
+        "extra": {
+          "branch-alias": {
+            "dev-main": "1.0.x-dev"
+          },
+          "ci": {
+            "php-matrix": [
+              "8.2",
+              "8.3",
+              "8.4"
+            ],
+            "php-default": "8.3"
+          }
+        },
+        "autoload": {
+          "psr-4": {
+            "LibreCodeCoop\\NfsePHP\\": "src/"
+          }
+        },
+        "autoload-dev": {
+          "psr-4": {
+            "LibreCodeCoop\\NfsePHP\\Tests\\": "tests/"
+          }
+        },
+        "scripts": {
+          "test": [
+            "phpunit"
+          ],
+          "test:unit": [
+            "phpunit --testsuite=Unit"
+          ],
+          "test:integration": [
+            "phpunit --testsuite=Integration"
+          ],
+          "test:coverage": [
+            "XDEBUG_MODE=coverage phpunit --coverage-clover=build/logs/clover.xml"
+          ],
+          "cs:check": [
+            "php-cs-fixer fix --dry-run --diff"
+          ],
+          "cs:fix": [
+            "php-cs-fixer fix"
+          ],
+          "psalm": [
+            "psalm"
+          ],
+          "domains:install": [
+            "@composer --working-dir=vendor-bin/domains install --prefer-dist --no-progress"
+          ],
+          "domains:generate": [
+            "@php tools/bin/domains.php generate"
+          ],
+          "domains:check": [
+            "@php tools/bin/domains.php check"
+          ],
+          "domains:audit": [
+            "@php tools/bin/domains.php audit"
+          ],
+          "domains:watch": [
+            "@php tools/bin/domains.php watch"
+          ],
+          "domains:test": [
+            "@composer --working-dir=vendor-bin/domains run test"
+          ],
+          "ci:php": [
+            "@php tools/bin/ci-php.php validate"
+          ],
+          "domains:download": [
+            "@php tools/bin/domains.php download"
+          ],
+          "domains:verify-indicators": [
+            "@php tools/bin/domains.php verify-indicators"
+          ],
+          "domains:contract-matrix": [
+            "@php tools/bin/domains.php contract-matrix"
+          ],
+          "danfse:visual": [
+            "@danfse:package",
+            "@php tools/bin/render-danfse-visual-fixtures.php build/danfse-visual",
+            "@php tools/bin/verify-danfse-visual-fixtures.php build/danfse-visual"
+          ],
+          "danfse:verify": [
+            "@php tools/bin/verify-danfse-visual-fixtures.php build/danfse-visual"
+          ],
+          "danfse:package": [
+            "@php tools/bin/verify-danfse-composer-package.php"
+          ]
+        },
+        "license": [
+          "AGPL-3.0-or-later"
+        ],
+        "authors": [
+          {
+            "name": "LibreCode Coop",
+            "email": "dev@librecodecoop.org.br",
+            "homepage": "https://librecodecoop.org.br",
+            "role": "Developer"
+          }
+        ],
+        "description": "Framework-agnostic PHP library for NFS-e issuance, query and cancellation via SEFIN Nacional (ABRASF 2.04 / SEFIN 1.0)",
+        "homepage": "https://github.com/LibreCodeCoop/nfse-php",
+        "keywords": [
+          "brazil",
+          "fiscal",
+          "nfse",
+          "nfse-php",
+          "nota-fiscal",
+          "sefin",
+          "xml-signing"
+        ],
+        "support": {
+          "issues": "https://github.com/LibreCodeCoop/nfse-php/issues",
+          "source": "https://github.com/LibreCodeCoop/nfse-php"
+        },
+        "funding": [
+          {
+            "type": "github",
+            "url": "https://github.com/LibreCodeCoop"
+          }
+        ],
+        "time": "2026-11-11T03:08:59+00:00"
+      }
+    }
+  ],
+  "config": {
+    "allow-plugins": false,
+    "sort-packages": true,
+    "platform": {
+      "php": "8.3.0"
+    }
+  },
+  "prefer-stable": true
 }

@@ -1,0 +1,121 @@
+<!--
+SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+# Offline DPS preparation (API only)
+
+`POST /api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}/prepare-dps`
+(`DpsPreparationController::prepare`) builds an **unsigned** regular DPS from an
+authorized draft, the latest issuer profile revision and explicitly supplied
+preview facts, then validates it with the pinned `LibreCodeCoop/nfse-php`
+`XmlBuilder` and `DpsSchemaValidator`. It is read-only in effect: it writes no
+record, reserves no DPS number, reads no credential, never contacts SEFIN/ADN,
+never signs and never produces an authorization status or accounting posting.
+There is no UI for it.
+
+## Runtime and packaging
+
+- Library: `librecodeoop/nfse-php` pinned to revision
+  `107b0971122c6d7dc293bf865b275b2607d4c619` (AGPL-3.0-or-later, same as this
+  app) through `composer.json`/`composer.lock`. Do not edit these files.
+- PHP >= 8.3 with extensions `dom`, `libxml`, `mbstring`, `openssl`, `soap`
+  (advertised in `appinfo/info.xml`; PHP 8.3 and 8.5 with SOAP were verified by
+  the coordinator).
+- Install the packaged runtime with
+  `composer install --no-dev --no-plugins --no-scripts`. `vendor/` is not
+  committed. The service loads the app's own `vendor/autoload.php` lazily; when
+  it or an extension is absent the endpoint answers `503`
+  (`library_unavailable` / `runtime_extension_missing`) and the rest of the app
+  and core keep working.
+- Transitive library licenses are those recorded in `composer.lock`.
+
+## Request (JSON body)
+
+| Field | Meaning |
+| --- | --- |
+| `issuerCnpj` | Issuer CNPJ; must match the active company in the space. |
+| `expectedRequestHash` | `request_hash` of the draft (exposed by `GET .../drafts`; immutable draft revision). |
+| `expectedProfileRevision` | Issuer profile revision the caller reviewed. |
+| `environment` | `production` or `restricted`. Required, never defaulted. |
+| `schemaRelease` | `20260209` (production) or `20261020` (restricted). Required; must match the environment. |
+| `fiscalDate` | `YYYY-MM-DD`; must equal the draft competence and not precede the release (`2026-02-09` / `2026-10-20`). |
+| `facts` | Explicit preview facts below. Nothing is inferred. |
+
+`facts`: `nationalTaxCode` (6 digits), optional `municipalTaxCode` (omitted from
+the DPS when absent), `nbs` (9 digits, checked against the library catalog),
+`issWithholding` (1-3), `issRate` (required unless the profile is not a Simples
+optant, then ignored), optional `approximateTaxes{federal,state,municipal}`
+(all three or none; the library rejects omission where the regime requires
+them), `ibsCbs{indFinal,operationIndicator,recipientIndicator,cst,classification}`
+and `recipient{document,name,address{municipalityCode,postalCode,street,number,complement,district}}`.
+Issuer regime, special regime, ISSQN taxation, registration, municipality and
+service come only from the profile revision; amount, description and
+competence from the draft.
+
+## Response
+
+`200`: `prepared:true`, `binding` (space, company, draft, draft request hash,
+profile revision, environment, release, fiscal date), `xml`, `xmlSha256`,
+`unsigned:true`, `previewIdentifier{reserved:false,serie,numeroDps}`,
+`schemaValidation`, `officialSchemaVerified:false`, `eligibleToEmit:false`,
+`emissionBlockers`, `authorizationStatus:null`, `emissionAvailable:false`.
+The XML only exists in a successful response to an `operator`. `dhEmi` is the
+preparation time and the identifier is a non-reserved placeholder, so the
+output is a review artifact, never an input to be signed as is.
+
+Failures return `{prepared:false,error,codes[],details[]}` with no XML:
+`409` stale (`stale_draft_revision`, `stale_profile_revision`), `422` missing or
+inconsistent facts (`*_missing_or_invalid`, `issuer_profile_missing`,
+`issuer_profile_incomplete`, `draft_profile_mismatch`,
+`environment_release_mismatch`, `environment_or_release_missing`,
+`fiscal_date_*`, `dps_build_rejected`, `dps_schema_invalid`), `403/404` for
+disabled module, insufficient role, foreign space/company or unknown draft.
+
+## Contract for later signing/emission
+
+A later workflow must: re-run preparation inside its own transaction; reserve
+the real series/number; sign with a credential resolved for this
+space+company+environment; and persist the authoritative artifacts. It must
+bind to `binding.draftRequestHash` and `issuerProfileRevision`.
+
+## Runtime prerequisites: app-wide gate and runtime check
+
+`appinfo/info.xml` declares the required PHP extensions (`dom`, `libxml`,
+`mbstring`, `openssl`, `soap`) for the whole app, because the pinned library's
+Composer platform check demands them at install time. The `503` codes are a
+second, request-time check for a runtime that no longer matches that gate
+(missing or unpacked `vendor/`, or a different PHP binary or ini for the web
+process). Draft and issuer-profile features do not call the library and keep
+working in that case.
+
+## Recipient address
+
+An absent address is valid. A supplied one needs a 7-digit municipality code
+and/or 8-digit postal code (anything else supplied without them is rejected as
+`recipient_address_incomplete_or_invalid`, never silently dropped); the library
+builder then requires street, number and district. The service escapes the four
+address text fields before handing them to the pinned builder, which would
+otherwise discard a raw `&`.
+
+## Profile revision consistency
+
+The profile is read twice (data and readiness). If its revision differs between
+the two reads the request fails with `409 profile_revision_changed`.
+
+## Schema loading inside Nextcloud
+
+Nextcloud installs a deny-all libxml external entity loader, so the library
+cannot read its own XSDs by default. During validation only, the service allows
+local `*.xsd` files inside the single selected release directory of the pinned
+library's `references/schemas/nfse` (relative imports resolve against it; other
+schemes, the sibling release and traversal are refused) and afterwards restores
+the previous loader (a deny-all loader when PHP cannot report it).
+Diagnostics have that directory replaced by `<schemas>`.
+
+## Normative limits
+
+Validation uses only the pinned library XSDs; no evidence of official
+compatibility, municipal rules or catalogs is claimed. Regular NFS-e only
+(`finNFSe=0`). Release start dates are conservative local guards, not an
+official schedule. Real signing, DPS reservation, emission/recovery, query,
+cancellation and artifact storage are separate deliverables.

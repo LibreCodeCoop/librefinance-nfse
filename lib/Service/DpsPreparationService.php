@@ -1,0 +1,350 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+namespace OCA\LibreFinanceNfse\Service;
+
+use DomainException;
+use LibreCodeCoop\NfsePHP\Config\EnvironmentConfig;
+use LibreCodeCoop\NfsePHP\Dto\DpsData;
+use LibreCodeCoop\NfsePHP\Xml\DpsSchemaValidator;
+use LibreCodeCoop\NfsePHP\Xml\XmlBuilder;
+use OCA\LibreFinance\PublicAPI\FinanceApi;
+use OCP\DB\QueryBuilder\IQueryBuilder;
+use OCP\IDBConnection;
+
+/**
+ * OFFLINE, read-only DPS preparation. It never writes a record, reserves a DPS
+ * number, signs, reads credentials, contacts SEFIN/ADN or yields an
+ * authorization status. The XML is built and validated by nfse-php against its
+ * pinned XSDs; that is NOT evidence of official schema compatibility.
+ * No tax or recipient fact is inferred: every one must be supplied explicitly.
+ */
+final class DpsPreparationService {
+    /** environment => [tpAmb, schema release, earliest fiscal date for that release] */
+    public const ENVIRONMENTS = [
+        'production' => [1, '20260209', '2026-02-09'],
+        'restricted' => [2, '20261020', '2026-10-20'],
+    ];
+    public const REQUIRED_EXTENSIONS = ['dom', 'libxml', 'mbstring', 'openssl', 'soap'];
+    public const EMISSION_BLOCKERS = ['signing_not_implemented', 'dps_number_not_reserved',
+        'credential_binding_unresolved', 'official_schema_unverified',
+        'municipality_catalog_unverified', 'service_catalog_unverified'];
+
+    public function __construct(private FinanceApi $finance, private IDBConnection $db,
+        private IssuerProfileService $profiles) {}
+
+    /**
+     * @param array<string,mixed> $facts
+     * @return array<string,mixed>
+     */
+    public function prepare(int $spaceId, int $companyId, int $draftId, string $issuerCnpj,
+        string $expectedRequestHash, int $expectedProfileRevision, string $environment,
+        string $schemaRelease, string $fiscalDate, array $facts): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId,
+            (string)preg_replace('/\D+/', '', $issuerCnpj));
+        $this->requireRuntime();
+
+        $draft = $this->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        $profile = $this->profiles->get($spaceId, $companyId, $issuerCnpj)['profile'];
+
+        $codes = [];
+        if ($expectedRequestHash === '' || $expectedProfileRevision < 1) {
+            $codes[] = 'expected_revision_missing';
+        } else {
+            if (!hash_equals((string)$draft['request_hash'], $expectedRequestHash)) {
+                $codes[] = 'stale_draft_revision';
+            }
+            if ($profile === null) {
+                $codes[] = 'issuer_profile_missing';
+            } elseif ($profile['revision'] !== $expectedProfileRevision) {
+                $codes[] = 'stale_profile_revision';
+            }
+        }
+        if ($profile === null) {
+            $codes[] = 'issuer_profile_missing';
+        } else {
+            $readiness = $this->profiles->readiness($spaceId, $companyId, $issuerCnpj);
+            if ($readiness['profileComplete'] !== true) {
+                $codes[] = 'issuer_profile_incomplete';
+            }
+            if ($profile['issuerCnpj'] !== $draft['issuer_cnpj']
+                || $profile['municipalityCode'] !== $draft['municipality_code']
+                || $profile['serviceCode'] !== $draft['service_code']) {
+                $codes[] = 'draft_profile_mismatch';
+            }
+        }
+
+        // Explicit environment, release and fiscal date; no fallback.
+        $env = self::ENVIRONMENTS[$environment] ?? null;
+        if ($environment === '' || $schemaRelease === '') {
+            $codes[] = 'environment_or_release_missing';
+        } elseif ($env === null) {
+            $codes[] = 'unknown_environment';
+        } elseif ($env[1] !== $schemaRelease) {
+            $codes[] = 'environment_release_mismatch';
+        }
+        $date = \DateTimeImmutable::createFromFormat('!Y-m-d', $fiscalDate);
+        if (!$date || $date->format('Y-m-d') !== $fiscalDate) {
+            $codes[] = 'invalid_fiscal_date';
+        } else {
+            if ($fiscalDate !== $draft['competence']) {
+                $codes[] = 'fiscal_date_competence_mismatch';
+            }
+            if ($env !== null && $env[1] === $schemaRelease && $fiscalDate < $env[2]) {
+                $codes[] = 'fiscal_date_before_release';
+            }
+        }
+
+        $dps = null;
+        if ($profile !== null) {
+            [$factCodes, $dps] = $this->buildData($draft, $profile, $facts, $env);
+            $codes = array_merge($codes, $factCodes);
+        }
+        $codes = array_values(array_unique($codes));
+        if ($codes !== [] || $dps === null || $env === null) {
+            return $this->blocked($codes);
+        }
+
+        try {
+            $xml = (new XmlBuilder())->buildDps($dps, $schemaRelease);
+        } catch (\InvalidArgumentException $e) {
+            return $this->blocked(['dps_build_rejected'], [mb_substr($e->getMessage(), 0, 300)]);
+        }
+        $errors = $this->validateWithPinnedSchemas($xml, $schemaRelease);
+        if ($errors !== []) {
+            return $this->blocked(['dps_schema_invalid'],
+                array_map(static fn(string $m): string => mb_substr($m, 0, 300), array_slice($errors, 0, 10)));
+        }
+        return [
+            'prepared' => true,
+            'binding' => ['spaceId' => $spaceId, 'companyId' => $companyId, 'draftId' => $draftId,
+                'draftRequestHash' => (string)$draft['request_hash'],
+                'issuerProfileRevision' => $profile['revision'] ?? null,
+                'environment' => $environment, 'schemaRelease' => $schemaRelease, 'fiscalDate' => $fiscalDate],
+            'xml' => $xml,
+            'xmlSha256' => hash('sha256', $xml),
+            'unsigned' => true,
+            // Placeholder only: nothing was reserved; emission must reserve the real number.
+            'previewIdentifier' => ['reserved' => false, 'serie' => $dps->serie, 'numeroDps' => $dps->numeroDps],
+            'schemaValidation' => ['performed' => true, 'scope' => 'pinned_library_xsd_only', 'errors' => 0],
+            'officialSchemaVerified' => false,
+            'eligibleToEmit' => false,
+            'emissionBlockers' => self::EMISSION_BLOCKERS,
+            'authorizationStatus' => null,
+            'emissionAvailable' => false,
+        ];
+    }
+
+    /**
+     * @param list<string> $codes @param list<string> $details
+     * @return array<string,mixed>
+     */
+    private function blocked(array $codes, array $details = []): array {
+        return ['prepared' => false, 'error' => $codes[0] ?? 'dps_preparation_blocked', 'codes' => $codes,
+            'details' => $details, 'authorizationStatus' => null, 'emissionAvailable' => false];
+    }
+
+    /**
+     * Nextcloud installs a deny-all libxml external entity loader, so the
+     * library cannot read its own XSDs. For the duration of the validation
+     * only, allow local *.xsd files inside the single selected release
+     * directory of the pinned library. Relative imports (e.g. the xmldsig
+     * schema) are resolved against that directory; other schemes, siblings
+     * and traversal are refused. A canonical local filename (not a stream) is
+     * returned so libxml keeps a correct base URI.
+     * @return list<string>
+     */
+    private function validateWithPinnedSchemas(string $xml, string $schemaRelease): array {
+        $file = (new \ReflectionClass(DpsSchemaValidator::class))->getFileName();
+        $dirName = $schemaRelease === EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261020
+            ? DpsSchemaValidator::SCHEMA_VERSION . '-20261020' : DpsSchemaValidator::SCHEMA_VERSION;
+        $dir = is_string($file)
+            ? realpath(dirname($file, 3) . '/references/schemas/nfse/' . $dirName) : false;
+        if ($dir === false) {
+            return ['pinned library schemas are not installed'];
+        }
+        $prefix = $dir . DIRECTORY_SEPARATOR;
+        $loader = static function ($public, $system, $context) use ($dir, $prefix) {
+            if (!is_string($system) || $system === '') {
+                return null;
+            }
+            if (str_starts_with($system, 'file://')) {
+                $system = substr($system, 7);
+            } elseif (preg_match('#^[A-Za-z][A-Za-z0-9+.-]*:#', $system) === 1) {
+                return null;
+            }
+            $candidate = str_starts_with($system, '/') ? $system : $dir . '/' . $system;
+            $real = realpath($candidate);
+            if ($real === false || !is_file($real) || !str_starts_with($real, $prefix)
+                || strtolower(pathinfo($real, PATHINFO_EXTENSION)) !== 'xsd') {
+                return null;
+            }
+            return $real;
+        };
+        $previous = function_exists('libxml_get_external_entity_loader')
+            ? \call_user_func('libxml_get_external_entity_loader') : null;
+        libxml_set_external_entity_loader($loader);
+        try {
+            $errors = (new DpsSchemaValidator(null, DpsSchemaValidator::SCHEMA_VERSION, $schemaRelease))->validate($xml);
+        } finally {
+            // Restore the exact previous loader when PHP can report it;
+            // otherwise reinstate a deny-all loader (Nextcloud's default).
+            libxml_set_external_entity_loader($previous ?? static fn($public, $system, $context) => null);
+        }
+        // Never disclose installation paths in diagnostics.
+        return array_map(static fn(string $m): string => str_replace($dir, '<schemas>', $m), $errors);
+    }
+
+    private function requireRuntime(): void {
+        $autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
+        if (!class_exists(XmlBuilder::class)) {
+            if (!is_file($autoload)) {
+                throw new DomainException('library_unavailable');
+            }
+            require_once $autoload;
+        }
+        if (!class_exists(XmlBuilder::class) || !class_exists(DpsSchemaValidator::class)
+            || !class_exists(EnvironmentConfig::class)) {
+            throw new DomainException('library_unavailable');
+        }
+        foreach (self::REQUIRED_EXTENSIONS as $extension) {
+            if (!extension_loaded($extension)) {
+                throw new DomainException('runtime_extension_missing');
+            }
+        }
+    }
+
+    /** @return array<string,mixed>|null */
+    private function draft(int $spaceId, int $companyId, int $draftId): ?array {
+        $q = $this->db->getQueryBuilder();
+        $q->select('id', 'request_hash', 'issuer_cnpj', 'municipality_code', 'competence',
+            'service_code', 'description', 'amount_minor', 'company_id')->from('lfn_drafts')
+            ->where($q->expr()->eq('space_id', $q->createNamedParameter($spaceId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('id', $q->createNamedParameter($draftId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('company_id', $q->createNamedParameter($companyId, IQueryBuilder::PARAM_INT)));
+        return $q->executeQuery()->fetchAssociative() ?: null;
+    }
+
+    private static function str(mixed $v): string {
+        return is_string($v) ? trim($v) : '';
+    }
+
+    /**
+     * @param array<string,mixed> $draft @param array<string,mixed> $profile
+     * @param array<string,mixed> $facts @param array{0:int,1:string,2:string}|null $env
+     * @return array{0:list<string>,1:?DpsData}
+     */
+    private function buildData(array $draft, array $profile, array $facts, ?array $env): array {
+        $codes = [];
+        $nationalCode = self::str($facts['nationalTaxCode'] ?? null);
+        if (!preg_match('/^[0-9]{6}$/D', $nationalCode)) {
+            $codes[] = 'national_tax_code_missing_or_invalid';
+        }
+        $municipalCode = self::str($facts['municipalTaxCode'] ?? null);
+        if ($municipalCode !== '' && !preg_match('/^[0-9A-Za-z.]{1,3}$/D', $municipalCode)) {
+            $codes[] = 'municipal_tax_code_invalid';
+        }
+        $nbs = self::str($facts['nbs'] ?? null);
+        if (!preg_match('/^[0-9]{9}$/D', $nbs)) {
+            $codes[] = 'nbs_missing_or_invalid';
+        }
+        $withholding = $facts['issWithholding'] ?? null;
+        $withholding = is_int($withholding) ? $withholding : (is_string($withholding) && ctype_digit($withholding) ? (int)$withholding : 0);
+        if (!in_array($withholding, [1, 2, 3], true)) {
+            $codes[] = 'iss_withholding_missing_or_invalid';
+        }
+        $rate = self::str($facts['issRate'] ?? null);
+        if ($profile['simplesOption'] !== '1') {
+            if (!preg_match('/^(?:0|[1-9][0-9]?)(?:\.[0-9]{2})?$/D', $rate)) {
+                $codes[] = 'iss_rate_missing_or_invalid';
+            }
+        } else {
+            $rate = '';
+        }
+
+        $ibs = is_array($facts['ibsCbs'] ?? null) ? $facts['ibsCbs'] : [];
+        $indFinal = $ibs['indFinal'] ?? null;
+        $indFinal = is_int($indFinal) && in_array($indFinal, [0, 1], true) ? $indFinal : null;
+        $indDest = $ibs['recipientIndicator'] ?? null;
+        $indDest = is_int($indDest) && in_array($indDest, [0, 1, 2], true) ? $indDest : null;
+        $opCode = self::str($ibs['operationIndicator'] ?? null);
+        $cst = self::str($ibs['cst'] ?? null);
+        $class = self::str($ibs['classification'] ?? null);
+        if ($indFinal === null || $indDest === null || !preg_match('/^[0-9]{6}$/D', $opCode)
+            || !preg_match('/^[0-9]{3}$/D', $cst) || !preg_match('/^[0-9]{6}$/D', $class)) {
+            $codes[] = 'ibscbs_classification_missing_or_invalid';
+        }
+
+        $rec = is_array($facts['recipient'] ?? null) ? $facts['recipient'] : [];
+        $doc = preg_replace('/\D+/', '', self::str($rec['document'] ?? null));
+        $name = self::str($rec['name'] ?? null);
+        if (!in_array(strlen((string)$doc), [11, 14], true)) {
+            $codes[] = 'recipient_document_missing_or_invalid';
+        }
+        if ($name === '' || mb_strlen($name) > 150) {
+            $codes[] = 'recipient_name_missing_or_invalid';
+        }
+        $addr = is_array($rec['address'] ?? null) ? $rec['address'] : [];
+
+        $tot = is_array($facts['approximateTaxes'] ?? null) ? $facts['approximateTaxes'] : [];
+        $totals = [];
+        foreach (['federal', 'state', 'municipal'] as $key) {
+            $totals[$key] = self::str($tot[$key] ?? null);
+            if ($totals[$key] !== '' && !preg_match('/^(?:0|[1-9][0-9]?)(?:\.[0-9]{2})?$/D', $totals[$key])) {
+                $codes[] = 'approximate_taxes_invalid';
+            }
+        }
+
+        if ($codes !== [] || $env === null) {
+            return [$codes, null];
+        }
+        $amount = (int)$draft['amount_minor'];
+        $value = intdiv($amount, 100) . '.' . str_pad((string)($amount % 100), 2, '0', STR_PAD_LEFT);
+        $apuration = $profile['simplesApuration'];
+        $dps = new DpsData(
+            cnpjPrestador: (string)$profile['issuerCnpj'],
+            municipioIbge: (string)$profile['municipalityCode'],
+            itemListaServico: (string)$draft['service_code'],
+            valorServico: $value,
+            aliquota: $rate,
+            discriminacao: (string)$draft['description'],
+            prestadorInscricaoMunicipal: (string)($profile['municipalRegistration'] ?? ''),
+            tipoAmbiente: $env[0],
+            versaoAplicativo: 'librefinance-nfse',
+            dataCompetencia: (string)$draft['competence'],
+            codigoTributacaoNacional: $nationalCode,
+            documentoTomador: (string)$doc,
+            nomeTomador: $name,
+            tomadorCodigoMunicipio: self::str($addr['municipalityCode'] ?? null),
+            tomadorCep: self::str($addr['postalCode'] ?? null),
+            tomadorLogradouro: self::str($addr['street'] ?? null),
+            tomadorNumero: self::str($addr['number'] ?? null),
+            tomadorComplemento: self::str($addr['complement'] ?? null),
+            tomadorBairro: self::str($addr['district'] ?? null),
+            opcaoSimplesNacional: (int)$profile['simplesOption'],
+            regimeEspecialTributacao: (int)$profile['specialRegime'],
+            tributacaoIssqn: (int)$profile['issqnTaxation'],
+            tipoRetencaoIss: $withholding,
+            totalTributosPercentualFederal: $totals['federal'],
+            totalTributosPercentualEstadual: $totals['state'],
+            totalTributosPercentualMunicipal: $totals['municipal'],
+            ibsCbsFinalidade: 0,
+            ibsCbsIndFinal: $indFinal,
+            ibsCbsCodigoIndicadorOperacao: $opCode,
+            ibsCbsIndDest: $indDest,
+            ibsCbsCst: $cst,
+            ibsCbsClassificacaoTributaria: $class,
+            codigoTributacaoMunicipal: $municipalCode,
+            codigoNbs: $nbs,
+            regimeApuracaoSimplesNacional: $apuration === null ? null : (int)$apuration,
+        );
+        return [[], $dps];
+    }
+}

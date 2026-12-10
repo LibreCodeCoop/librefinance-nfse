@@ -12,6 +12,8 @@ Nextcloud-native optional extension for Brazilian NFS-e draft preparation.
 
 Company-scoped issuer profiles (immutable revisions, scoped credential reference only) and an offline readiness report are described in `docs/ISSUER-PROFILES.md`; readiness never asserts schema compatibility or authorization.
 
+An API-only, offline DPS preparation (`docs/DPS-PREPARATION.md`) builds and validates an unsigned DPS with the pinned `nfse-php` revision; install the runtime with `composer install --no-dev --no-plugins --no-scripts` (PHP 8.3+, ext dom/libxml/mbstring/openssl/soap). It never signs, reserves a number or contacts a fiscal service.
+
 The next emission implementation must adapt the separately maintained AGPL PHP package `librecodeoop/nfse-php`, without copying code from Akaunting. Only actual SEFIN and ADN responses can transition fiscal statuses into authorized or cancelled; the signed XML must be authoritative and retained with audited versions in Nextcloud Files. Credentials must be provisioned through a dedicated vault with explicit operator authorization, scoped to taxpayer identity and environment. The module's domain must validate against the effective current official XSD, municipality-specific rules and legislated competence dates. No success can be claimed before production-restricted normative tests and a fiscal review.
 
 Official NFS-e documentation: https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/documentacao-atual/documentacao-atual and homologation: https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/producao-restrita

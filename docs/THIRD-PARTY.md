@@ -16,4 +16,6 @@ Dependências declaradas de produção e suas licenças informadas nos manifests
 | @nextcloud/router | GPL-3.0-or-later | Geração de rotas no Nextcloud |
 | axios | MIT | Dependência transitiva do cliente HTTP |
 
+A preparação offline de DPS usa `librecodeoop/nfse-php` (AGPL-3.0-or-later) fixada na revisão `107b0971122c6d7dc293bf865b275b2607d4c619` em `composer.lock`; suas dependências transitivas PHP devem ser reavaliadas a cada alteração do lock. O `vendor/` não é versionado.
+
 Os textos integrais MIT, GPL e AGPL são mantidos em LICENSES/. Os pacotes transitivos devem ser reavaliados a cada alteração do lock de dependências. A existência deste inventário não substitui uma auditoria independente de todas as licenças e avisos dos artefatos gerados.

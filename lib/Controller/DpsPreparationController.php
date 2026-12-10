@@ -39,7 +39,7 @@ final class DpsPreparationController extends Controller {
 
     /** @param list<string> $codes */
     private function status(string $code, array $codes): int {
-        if (array_intersect(['stale_draft_revision', 'stale_profile_revision'], $codes) !== []) {
+        if (array_intersect(['stale_draft_revision', 'stale_profile_revision', 'profile_revision_changed'], $codes) !== []) {
             return 409;
         }
         return match ($code) {

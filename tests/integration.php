@@ -199,6 +199,22 @@ $t->checkModule('partial recipient address rejected by the library builder',$a,$
     array_replace($req,['facts'=>$partialAddress]),422,
     static fn(array $v):bool=>($v['error']??null)==='dps_build_rejected' && ($v['prepared']??true)===false
         && !isset($v['xml']) && ($v['details']??[])!==[]);
+$streetOnly=array_replace_recursive($facts,['recipient'=>['address'=>['street'=>'Rua A']]]);
+$t->checkModule('street-only recipient address is not silently dropped',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>$streetOnly]),422,
+    static fn(array $v):bool=>in_array('recipient_address_incomplete_or_invalid',$v['codes']??[],true)
+        && !isset($v['xml']));
+$fullAddress=array_replace_recursive($facts,['recipient'=>['address'=>['municipalityCode'=>'3304557',
+    'postalCode'=>'20040020','street'=>'Rua A & B','number'=>'10','district'=>'Centro & Cia']]]);
+$t->checkModule('complete recipient address with ampersand round-trips',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>$fullAddress]),200,
+    static function(array $v):bool{
+        $d=new DOMDocument();
+        if(!$d->loadXML((string)($v['xml']??''))){return false;}
+        $street=$d->getElementsByTagName('xLgr');$district=$d->getElementsByTagName('xBairro');
+        return ($v['prepared']??null)===true && $street->length===1 && $street->item(0)->textContent==='Rua A & B'
+            && $district->length===1 && $district->item(0)->textContent==='Centro & Cia';
+    });
 $badMunicipalCode=array_replace($facts,['municipalTaxCode'=>'...']);
 $t->checkModule('schema-invalid DPS rejected by the pinned XSD',$a,$app,'POST',$prep,
     array_replace($req,['facts'=>$badMunicipalCode]),422,

@@ -78,6 +78,30 @@ the real series/number; sign with a credential resolved for this
 space+company+environment; and persist the authoritative artifacts. It must
 bind to `binding.draftRequestHash` and `issuerProfileRevision`.
 
+## Runtime prerequisites: app-wide gate and runtime check
+
+`appinfo/info.xml` declares the required PHP extensions (`dom`, `libxml`,
+`mbstring`, `openssl`, `soap`) for the whole app, because the pinned library's
+Composer platform check demands them at install time. The `503` codes are a
+second, request-time check for a runtime that no longer matches that gate
+(missing or unpacked `vendor/`, or a different PHP binary or ini for the web
+process). Draft and issuer-profile features do not call the library and keep
+working in that case.
+
+## Recipient address
+
+An absent address is valid. A supplied one needs a 7-digit municipality code
+and/or 8-digit postal code (anything else supplied without them is rejected as
+`recipient_address_incomplete_or_invalid`, never silently dropped); the library
+builder then requires street, number and district. The service escapes the four
+address text fields before handing them to the pinned builder, which would
+otherwise discard a raw `&`.
+
+## Profile revision consistency
+
+The profile is read twice (data and readiness). If its revision differs between
+the two reads the request fails with `409 profile_revision_changed`.
+
 ## Schema loading inside Nextcloud
 
 Nextcloud installs a deny-all libxml external entity loader, so the library

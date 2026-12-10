@@ -71,6 +71,11 @@ final class DpsPreparationService {
             $codes[] = 'issuer_profile_missing';
         } else {
             $readiness = $this->profiles->readiness($spaceId, $companyId, $issuerCnpj);
+            // get() and readiness() are independent reads: refuse a profile that
+            // changed between them rather than mixing two revisions.
+            if ($readiness['revision'] !== $profile['revision']) {
+                $codes[] = 'profile_revision_changed';
+            }
             if ($readiness['profileComplete'] !== true) {
                 $codes[] = 'issuer_profile_incomplete';
             }
@@ -292,6 +297,22 @@ final class DpsPreparationService {
             $codes[] = 'recipient_name_missing_or_invalid';
         }
         $addr = is_array($rec['address'] ?? null) ? $rec['address'] : [];
+        // An absent address is valid. A supplied one must not be silently dropped:
+        // the builder omits it unless municipality or postal code is present.
+        $addrParts = [];
+        foreach (['municipalityCode', 'postalCode', 'street', 'number', 'complement', 'district'] as $k) {
+            $addrParts[$k] = self::str($addr[$k] ?? null);
+        }
+        $addrSupplied = array_filter($addrParts, static fn(string $s): bool => $s !== '') !== []
+            || (isset($rec['address']) && !is_array($rec['address']) && $rec['address'] !== null && $rec['address'] !== '');
+        if ($addrSupplied) {
+            if (($addrParts['municipalityCode'] === '' && $addrParts['postalCode'] === '')
+                || ($addrParts['municipalityCode'] !== '' && !preg_match('/^[1-9][0-9]{6}$/D', $addrParts['municipalityCode']))
+                || ($addrParts['postalCode'] !== '' && !preg_match('/^[0-9]{8}$/D', $addrParts['postalCode']))
+                || max(array_map('mb_strlen', $addrParts)) > 255) {
+                $codes[] = 'recipient_address_incomplete_or_invalid';
+            }
+        }
 
         $tot = is_array($facts['approximateTaxes'] ?? null) ? $facts['approximateTaxes'] : [];
         $totals = [];
@@ -324,10 +345,13 @@ final class DpsPreparationService {
             nomeTomador: $name,
             tomadorCodigoMunicipio: self::str($addr['municipalityCode'] ?? null),
             tomadorCep: self::str($addr['postalCode'] ?? null),
-            tomadorLogradouro: self::str($addr['street'] ?? null),
-            tomadorNumero: self::str($addr['number'] ?? null),
-            tomadorComplemento: self::str($addr['complement'] ?? null),
-            tomadorBairro: self::str($addr['district'] ?? null),
+            // The pinned XmlBuilder passes these four to DOMDocument::createElement()
+            // unescaped, which drops raw '&' text; pre-escape them (and only them:
+            // xNome/xDescServ are already escaped by the builder).
+            tomadorLogradouro: htmlspecialchars(self::str($addr['street'] ?? null), ENT_XML1),
+            tomadorNumero: htmlspecialchars(self::str($addr['number'] ?? null), ENT_XML1),
+            tomadorComplemento: htmlspecialchars(self::str($addr['complement'] ?? null), ENT_XML1),
+            tomadorBairro: htmlspecialchars(self::str($addr['district'] ?? null), ENT_XML1),
             opcaoSimplesNacional: (int)$profile['simplesOption'],
             regimeEspecialTributacao: (int)$profile['specialRegime'],
             tributacaoIssqn: (int)$profile['issqnTaxation'],

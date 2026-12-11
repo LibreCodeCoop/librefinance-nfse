@@ -86,7 +86,11 @@ Provider (read-only, default **unavailable**): the administrator sets the system
 request selects a path, URL or vault identifier. Provisioning contract (administrator or
 vault agent, never this module):
 `<root>/fiscal-certificate/<restricted|production>/space-<S>/company-<C>/<revision>/`
-holding `binding.json`, `certificate.pfx` and `password`. Directories must not be
+holding `binding.json`, `certificate.pfx` and `password`. `password` holds the exact
+PKCS#12 password bytes, nothing trimmed: write it without an added trailing newline (a
+password that itself ends in a newline is preserved). The revision uses the same 8-64
+character `[A-Za-z0-9_.-]` alphabet as the stored reference and may start with `_`, `.`
+or `-`. Directories must not be
 symlinks or world-writable; files must not be symlinks or carry any "other" bit
 (e.g. 0600/0640). `binding.json`: `schema` 1, `status` (`active`, `revoked`, `disabled`,
 `superseded`), `spaceId`, `companyId`, `issuerCnpj`, `environment`, `purpose`

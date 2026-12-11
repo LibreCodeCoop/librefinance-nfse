@@ -291,7 +291,7 @@ try{
     $provision=static function(array $over=[],?string $pfx=null,?string $pw=null) use ($put,$manifest,$good,$password):void{
         $put('binding.json',json_encode(array_replace($manifest,$over)));
         $put('certificate.pfx',$pfx??$good['pfx']);
-        $put('password',($pw??$password)."\n");
+        $put('password',$pw??$password);
     };
     $provision();
     $resolver=new CredResolver(new CredProvider($rootDir));
@@ -362,8 +362,22 @@ try{
     chmod($dir,0750);
     unlink($dir.'/password');symlink($dir.'/certificate.pfx',$dir.'/password');
     $expect('symlinked secret refused',$code($run())==='credential_path_unsafe');
-    unlink($dir.'/password');$put('password',$password."\n");
+    unlink($dir.'/password');$put('password',$password);
     $expect('ready after repair',$code($run())==='ok'||$code($run())==='');
+    // Stored references may start with '_', '.' or '-'; passwords keep every byte (incl. trailing newline)
+    $parent=dirname($dir);
+    foreach(['_revision1'=>$password,'.revision1'=>$password,'-revision1'=>$password,
+        'newline-final'=>"pass-with-newline-\n"] as $revn=>$pw){
+        $extra=$parent.'/'.$revn;mkdir($extra,0750);
+        $c=$mkCert('SYNTHETIC ISSUER:'.$cnpj,$pw);
+        file_put_contents($extra.'/binding.json',json_encode(array_replace($manifest,['credentialRevision'=>$revn])));
+        file_put_contents($extra.'/certificate.pfx',$c['pfx']);
+        file_put_contents($extra.'/password',$pw);
+        foreach(['binding.json','certificate.pfx','password'] as $f){chmod($extra.'/'.$f,0600);}
+        $expect('revision '.$revn.' resolves to readiness',$code(static fn()=>$resolver->inspect($bind('restricted','dps-signing',$revn)))==='ok');
+    }
+    $expect('too short revision refused',$code(static fn()=>$bind('restricted','dps-signing','short'))==='invalid_credential_scope');
+    $expect('revision with separator refused',$code(static fn()=>$bind('restricted','dps-signing','abc/defgh'))==='invalid_credential_scope');
     // Consumer boundary: material is handed over once, validated, then wiped; never serializable
     $held=null;
     $resolver->withMaterial($bind(),static function(CredMaterial $m,array $meta) use (&$held):void{$held=$m;});

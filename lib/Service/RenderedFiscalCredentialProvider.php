@@ -13,6 +13,9 @@ namespace OCA\LibreFinanceNfse\Service;
  * to an absolute directory. Layout, derived only from the validated binding:
  *   <root>/fiscal-certificate/<environment>/space-<S>/company-<C>/<revision>/
  *     binding.json  certificate.pfx  password
+ * `password` holds the exact PKCS#12 password bytes: nothing is trimmed, so the
+ * administrator must write it without an added trailing newline (for example
+ * `printf %s`). The file must be non-empty.
  * The module never writes, creates or authenticates anything, and never logs
  * paths or contents. Directories must not be symlinks or world-writable; files
  * must not be symlinks or have any "other" permission bit.
@@ -39,7 +42,9 @@ final class RenderedFiscalCredentialProvider implements FiscalCredentialProvider
     public function material(FiscalCredentialBinding $b): FiscalCredentialMaterial {
         $dir = $this->directory($b);
         $pfx = $this->read($dir . '/certificate.pfx', self::PFX_MAX);
-        $password = rtrim($this->read($dir . '/password', self::PASSWORD_MAX), "\r\n");
+        // Exact bytes: the file content IS the password (no trimming), so every
+        // legitimate password, including one ending in a newline, is preserved.
+        $password = $this->read($dir . '/password', self::PASSWORD_MAX);
         return new FiscalCredentialMaterial($pfx, $password);
     }
 

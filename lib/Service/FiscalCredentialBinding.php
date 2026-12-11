@@ -30,7 +30,7 @@ final class FiscalCredentialBinding {
             || !preg_match('/^[0-9]{14}$/D', $issuerCnpj)
             || !in_array($environment, self::ENVIRONMENTS, true)
             || !in_array($purpose, self::PURPOSES, true)
-            || !preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{7,63}$/D', $credentialRevision)) {
+            || !preg_match('/^[A-Za-z0-9_.-]{8,64}$/D', $credentialRevision)) {
             throw new FiscalCredentialException('invalid_credential_scope');
         }
     }

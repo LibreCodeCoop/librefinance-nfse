@@ -248,4 +248,161 @@ $t->checkModule('preparation left profile revision unchanged',$a,$app,'GET',$rea
     static fn(array $v):bool=>($v['revision']??null)===4);
 $t->checkModule('outsider cannot read issuer profile',$b,$app,'GET',$ip,null,404);
 $t->checkModule('outsider cannot save issuer profile',$b,$app,'POST',$ip,$profile,404);
+// ---- Internal fiscal certificate resolver (synthetic files, no route, no fiscal call) ----
+$failures=[];
+$expect=static function(string $label,bool $cond) use (&$failures):void{
+    echo ($cond?'ok - ':'not ok - ').$label.PHP_EOL;
+    if(!$cond){$failures[]=$label;}
+};
+$mkCert=static function(string $cn,string $password,int $days=30):array{
+    $key=openssl_pkey_new(['private_key_bits'=>2048,'private_key_type'=>OPENSSL_KEYTYPE_RSA]);
+    $csr=openssl_csr_new(['commonName'=>$cn],$key,['digest_alg'=>'sha256']);
+    $x=openssl_csr_sign($csr,null,$key,$days,['digest_alg'=>'sha256']);
+    openssl_pkcs12_export($x,$pfx,$key,$password);
+    openssl_x509_export($x,$certPem);openssl_pkey_export($key,$keyPem);
+    return ['pfx'=>$pfx,'cert'=>$certPem,'key'=>$keyPem];
+};
+// The harness runs outside the Nextcloud bootstrap: load only the dependency-free credential classes.
+foreach(['FiscalCredentialException','FiscalCredentialBinding','FiscalCredentialMaterial','FiscalCredentialProvider',
+    'RenderedFiscalCredentialProvider','FiscalCredentialResolver'] as $class){
+    require_once dirname(__DIR__).'/lib/Service/'.$class.'.php';
+}
+use OCA\LibreFinanceNfse\Service\FiscalCredentialBinding as CredBinding;
+use OCA\LibreFinanceNfse\Service\FiscalCredentialException as CredException;
+use OCA\LibreFinanceNfse\Service\FiscalCredentialMaterial as CredMaterial;
+use OCA\LibreFinanceNfse\Service\FiscalCredentialResolver as CredResolver;
+use OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider as CredProvider;
+$rootDir=sys_get_temp_dir().'/lfn-cred-'.bin2hex(random_bytes(6));
+try{
+    $rev='synthetic-ref-1';$password='synthetic-pass-'.$tag;
+    mkdir($rootDir,0750);$rootDir=realpath($rootDir);
+    $dir=$rootDir;
+    foreach(['fiscal-certificate','restricted','space-'.$id,'company-'.$cid,$rev] as $seg){
+        $dir.='/'.$seg;mkdir($dir,0750);
+    }
+    $good=$mkCert('SYNTHETIC ISSUER:'.$cnpj,$password);
+    $manifest=['schema'=>1,'status'=>'active','spaceId'=>$id,'companyId'=>$cid,'issuerCnpj'=>$cnpj,
+        'environment'=>'restricted','purpose'=>'dps-signing','credentialRevision'=>$rev];
+    $put=static function(string $file,string $data,int $mode=0600) use ($dir):void{
+        $path=$dir.'/'.$file;
+        if(file_exists($path)||is_link($path)){@chmod($path,0600);unlink($path);}
+        file_put_contents($path,$data);chmod($path,$mode);
+    };
+    $provision=static function(array $over=[],?string $pfx=null,?string $pw=null) use ($put,$manifest,$good,$password):void{
+        $put('binding.json',json_encode(array_replace($manifest,$over)));
+        $put('certificate.pfx',$pfx??$good['pfx']);
+        $put('password',$pw??$password);
+    };
+    $provision();
+    $resolver=new CredResolver(new CredProvider($rootDir));
+    $code=static function(callable $f):string{
+        try{$r=$f();return (string)($r['code']??'ok');}
+        catch(CredException $e){return $e->getMessage();}
+    };
+    $bind=static fn(string $env='restricted',string $purpose='dps-signing',?string $revn=null,?int $sp=null,?int $co=null)
+        =>new CredBinding($sp??$id,$co??$cid,$cnpj,$env,$purpose,4,$revn??$rev);
+    $run=static fn(string $env='restricted',string $purpose='dps-signing')
+        =>static fn()=>$resolver->inspect($bind($env,$purpose));
+    // Default unavailable: no administrator-configured root
+    $expect('provider unavailable by default',$code(static fn()=>(new CredResolver(new CredProvider('')))->inspect($bind()))==='provider_unavailable');
+    $expect('relative root is unavailable',$code(static fn()=>(new CredResolver(new CredProvider('relative/path')))->inspect($bind()))==='provider_unavailable');
+    $expect('missing root is unavailable',$code(static fn()=>(new CredResolver(new CredProvider($rootDir.'/absent')))->inspect($bind()))==='provider_unavailable');
+    $r=$resolver->inspect($bind());
+    $expect('authorized scope resolves safe readiness',($r['credentialReady']??null)===true&&$r['eligibleToEmit']===false
+        &&$r['trustAssessed']===false&&$r['technicalChecksOnly']===true);
+    $json=json_encode($r);
+    $expect('no secret or path disclosure',!str_contains($json,$password)&&!str_contains($json,$rootDir)
+        &&!str_contains($json,'PRIVATE KEY')&&!str_contains($json,base64_encode($good['pfx'])));
+    $expect('wrong environment refused',$code($run('production'))==='credential_not_found');
+    $expect('wrong purpose refused',$code($run('restricted','nfse-signing'))==='invalid_credential_scope');
+    $expect('unknown environment refused',$code($run('staging'))==='invalid_credential_scope');
+    $expect('foreign workspace has no credential',$code(static fn()=>$resolver->inspect($bind('restricted','dps-signing',null,$id+1)))==='credential_not_found');
+    $expect('foreign company has no credential',$code(static fn()=>$resolver->inspect($bind('restricted','dps-signing',null,null,$cid+1)))==='credential_not_found');
+    $expect('traversal-like revision refused',$code(static fn()=>$bind('restricted','dps-signing','../../etc/passwd'))==='invalid_credential_scope');
+    $expect('reference with other company refused',$code(static fn()=>CredBinding::fromReference(
+        'nc-secret:'.$id.':'.($cid+1).':'.$rev,$id,$cid,$cnpj,'restricted','dps-signing',4))==='credential_scope_mismatch');
+    $expect('reference with path material refused',$code(static fn()=>CredBinding::fromReference(
+        '/etc/passwd',$id,$cid,$cnpj,'restricted','dps-signing',4))==='invalid_credential_reference');
+    $expect('stored reference parses to exact binding',$code(static fn()=>CredBinding::fromReference(
+        'nc-secret:'.$id.':'.$cid.':'.$rev,$id,$cid,$cnpj,'restricted','dps-signing',4)===null?[]:['code'=>'parsed'])==='parsed');
+    // Foreign manifest: provisioned for another workspace/company/issuer/environment/purpose/revision
+    foreach(['spaceId'=>$id+1,'companyId'=>$cid+1,'issuerCnpj'=>'11222333000181','environment'=>'production',
+        'purpose'=>'other','credentialRevision'=>'synthetic-ref-9'] as $field=>$value){
+        $provision([$field=>$value]);
+        $expect('foreign manifest '.$field.' refused',$code($run())==='credential_binding_mismatch');
+    }
+    foreach(['revoked'=>'credential_revoked','disabled'=>'credential_disabled','superseded'=>'credential_stale','unknown'=>'credential_manifest_invalid'] as $status=>$expected){
+        $provision(['status'=>$status]);
+        chmod($dir.'/certificate.pfx',0000); // proves secrets are not read before the status check
+        $expect('status '.$status.' refused before secret read',$code($run())===$expected);
+    }
+    $provision();
+    $expect('restored binding is ready again (no cache)',$code($run())==='ok'||$code($run())==='');
+    $provision([],$good['pfx'],'wrong-password');
+    $expect('incorrect password refused',$code($run())==='credential_container_or_password_invalid');
+    $provision([],'not a certificate container');
+    $expect('invalid container refused',$code($run())==='credential_container_or_password_invalid');
+    $other=$mkCert('SYNTHETIC OTHER:11222333000181',$password);
+    $provision([],$other['pfx']);
+    $expect('certificate for another issuer refused',$code($run())==='certificate_issuer_mismatch');
+    $provision();
+    $valid=openssl_x509_parse($good['cert']);
+    $expect('expired certificate refused',$code(static fn()=>$resolver->inspect($bind(),$valid['validTo_time_t']+86400))==='certificate_expired');
+    $expect('not yet valid certificate refused',$code(static fn()=>$resolver->inspect($bind(),$valid['validFrom_time_t']-86400))==='certificate_not_yet_valid');
+    $expect('mismatched private key refused',$code(static fn()=>CredResolver::validateParts(
+        $good['cert'],$other['key'],$cnpj,time()))==='private_key_mismatch');
+    $expect('unreadable certificate refused',$code(static fn()=>CredResolver::validateParts(
+        'garbage','garbage',$cnpj,time()))==='certificate_unreadable');
+    // Unsafe permissions and links
+    chmod($dir.'/certificate.pfx',0644);
+    $expect('world-readable secret refused',$code($run())==='credential_permissions_unsafe');
+    chmod($dir.'/certificate.pfx',0600);
+    chmod($dir,0777);
+    $expect('world-writable directory refused',$code($run())==='credential_permissions_unsafe');
+    chmod($dir,0750);
+    unlink($dir.'/password');symlink($dir.'/certificate.pfx',$dir.'/password');
+    $expect('symlinked secret refused',$code($run())==='credential_path_unsafe');
+    unlink($dir.'/password');$put('password',$password);
+    $expect('ready after repair',$code($run())==='ok'||$code($run())==='');
+    // Stored references may start with '_', '.' or '-'; passwords keep every byte (incl. trailing newline)
+    $parent=dirname($dir);
+    foreach(['_revision1'=>$password,'.revision1'=>$password,'-revision1'=>$password,
+        'newline-final'=>"pass-with-newline-\n"] as $revn=>$pw){
+        $extra=$parent.'/'.$revn;mkdir($extra,0750);
+        $c=$mkCert('SYNTHETIC ISSUER:'.$cnpj,$pw);
+        file_put_contents($extra.'/binding.json',json_encode(array_replace($manifest,['credentialRevision'=>$revn])));
+        file_put_contents($extra.'/certificate.pfx',$c['pfx']);
+        file_put_contents($extra.'/password',$pw);
+        foreach(['binding.json','certificate.pfx','password'] as $f){chmod($extra.'/'.$f,0600);}
+        $expect('revision '.$revn.' resolves to readiness',$code(static fn()=>$resolver->inspect($bind('restricted','dps-signing',$revn)))==='ok');
+    }
+    $expect('too short revision refused',$code(static fn()=>$bind('restricted','dps-signing','short'))==='invalid_credential_scope');
+    $expect('revision with separator refused',$code(static fn()=>$bind('restricted','dps-signing','abc/defgh'))==='invalid_credential_scope');
+    // Consumer boundary: material is handed over once, validated, then wiped; never serializable
+    $held=null;
+    $resolver->withMaterial($bind(),static function(CredMaterial $m,array $meta) use (&$held):void{$held=$m;});
+    $expect('material wiped after consumer returns',$held!==null&&$code(static fn()=>$held->container())==='credential_material_released');
+    $expect('material is not serializable',(static function() use ($good):bool{
+        try{serialize(new CredMaterial($good['pfx'],'x'));return false;}catch(\LogicException $e){return true;}
+    })());
+    // Rotation: a new profile revision with a new reference (HTTP, existing API)
+    $t->checkModule('credential rotation appends profile revision 5',$a,$app,'POST',$ip,
+        array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-2']),201,
+        static fn(array $v):bool=>($v['revision']??null)===5);
+    $expect('rotated revision has no provisioned credential',$code(static fn()=>$resolver->inspect($bind('restricted','dps-signing','synthetic-ref-2')))==='credential_not_found');
+    $t->checkModule('DPS preparation still unsigned after credential work',$a,$app,'POST',$prep,
+        array_replace($req,['expectedProfileRevision'=>5]),200,
+        static fn(array $v):bool=>($v['unsigned']??null)===true&&($v['prepared']??null)===true);
+}finally{
+    if(is_dir($rootDir)){
+        $it=new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($rootDir,\FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST);
+        foreach($it as $f){
+            if($f->isLink()||$f->isFile()){@chmod($f->getPathname(),0600);@unlink($f->getPathname());}
+            else{@chmod($f->getPathname(),0700);@rmdir($f->getPathname());}
+        }
+        @rmdir($rootDir);
+    }
+}
+if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 $t->finish();

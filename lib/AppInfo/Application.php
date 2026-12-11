@@ -14,6 +14,11 @@ final class Application extends App implements IBootstrap {
     public function __construct(array $urlParams=[]) {parent::__construct(self::APP_ID,$urlParams);}
     public function register(IRegistrationContext $context):void {
         $context->registerEventListener(RegisterModulesEvent::class,ModuleRegistrationListener::class);
+        // Administrator-owned system config only; empty (default) means unavailable.
+        $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalCredentialProvider::class,
+            static fn($c)=>new \OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider(
+                $c->get(\OCP\IConfig::class)->getSystemValueString(
+                    \OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider::CONFIG_KEY,'')));
     }
     public function boot(IBootContext $context):void {}
 }

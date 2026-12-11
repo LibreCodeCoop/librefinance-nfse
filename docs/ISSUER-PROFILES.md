@@ -72,13 +72,62 @@ mutually consistent; it is not an authorization to issue.
 always lists `credential_binding_unresolved`, `official_schema_unverified`,
 `municipality_catalog_unverified` and `service_catalog_unverified`.
 
-## Credential binding contract (future, not implemented)
-Nextcloud `OCP\Security\ICredentialsManager` is keyed by user id and identifier
-(empty user id = system-wide); it defines no space/company authority and no
-resolver exists. The stored `nc-secret:` value is a non-secret label whose scope
-is checked offline only. It does not prove a secret exists. DPS signing must define
-an authorized, audited resolver before any reference is dereferenced; the identifier
-must never be taken from untrusted input without scope verification.
+## Internal fiscal certificate resolver (no route, no signing)
+`FiscalCredentialReadinessService::check()` and `FiscalCredentialResolver` are internal
+PHP services; there is no HTTP route, migration or UI. The HTTP readiness API and the
+`credential_binding_unresolved` blocker are unchanged, and DPS preparation never calls
+the resolver (no credential read, no audit write). Flow: operator authorization and
+company/CNPJ resolution through the core public API, then the latest immutable profile
+revision must equal the expected revision, its `nc-secret:` reference must match the
+space and company, and only then the provider is consulted.
+
+Provider (read-only, default **unavailable**): the administrator sets the system config
+`librefinance_nfse_credential_root` to an absolute private directory. Nothing in a
+request selects a path, URL or vault identifier. Provisioning contract (administrator or
+vault agent, never this module):
+`<root>/fiscal-certificate/<restricted|production>/space-<S>/company-<C>/<revision>/`
+holding `binding.json`, `certificate.pfx` and `password`. `password` holds the exact
+PKCS#12 password bytes, nothing trimmed: write it without an added trailing newline (a
+password that itself ends in a newline is preserved). The revision uses the same 8-64
+character `[A-Za-z0-9_.-]` alphabet as the stored reference and may start with `_`, `.`
+or `-`. Directories must not be
+symlinks or world-writable; files must not be symlinks or carry any "other" bit
+(e.g. 0600/0640). `binding.json`: `schema` 1, `status` (`active`, `revoked`, `disabled`,
+`superseded`), `spaceId`, `companyId`, `issuerCnpj`, `environment`, `purpose`
+(`dps-signing`), `credentialRevision` (equals the reference identifier). Any mismatch,
+or a non-active status, is refused from this non-secret manifest before the PFX or
+password is read.
+
+Technical checks: container readable with the password, private key matches the
+certificate, validity interval contains now, and the issuer CNPJ appears as a whole
+14-digit number in the certificate subject. otherName/SAN OIDs are not decoded. No chain
+trust, ICP-Brasil policy, revocation or eligibility is assessed (`trustAssessed` and
+`eligibleToEmit` are false). Results contain only a code, validity timestamps and the
+public SHA-256 fingerprint. Stable codes: `credential_ready`, `provider_unavailable`,
+`credential_not_found`, `invalid_credential_scope`, `invalid_credential_reference`,
+`credential_scope_mismatch`, `issuer_profile_missing`, `stale_profile_revision`,
+`credential_binding_mismatch`, `credential_revoked`, `credential_disabled`,
+`credential_stale`, `credential_manifest_invalid`, `credential_permissions_unsafe`,
+`credential_path_unsafe`, `credential_unreadable`, `credential_file_invalid`,
+`credential_container_or_password_invalid`, `certificate_unreadable`,
+`private_key_mismatch`, `certificate_not_yet_valid`, `certificate_expired`,
+`certificate_issuer_mismatch`.
+
+Audit: one PSR log entry per check (uid, space, company, environment, purpose, profile
+revision, credential revision, outcome); never paths, certificate or password. This is
+an application log, not a tamper-evident store.
+
+Rotation/revocation: revisions are immutable. Rotate by provisioning a new revision
+directory, then saving a new profile revision with the new reference; the previous profile
+revision becomes stale. Revoke by setting `status` to `revoked` (or `disabled`) in the
+manifest or removing the directory. Nothing is cached, so changes apply to the next check.
+
+Least privilege and limits: the mount should be readable only by the web-server user and
+contain only fiscal certificates; the module never writes to it. Any code in the same PHP
+process, or anyone able to read the mount, can read the secrets: this is not isolation.
+Future signer handoff: call `FiscalCredentialResolver::withMaterial()` after authorizing
+the actor; the validated material is handed to the callback and wiped afterwards. The
+callback must not persist or log it. Sign only with an explicitly verified schema release.
 
 ## Contract for subsequent work
 - DPS signing: consume the latest immutable revision (record `revision` and

@@ -1,0 +1,644 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+namespace OCA\LibreFinanceNfse\Service;
+
+use DomainException;
+use Psr\Log\LoggerInterface;
+
+/**
+ * Fiscal evidence retrieval and cancellation of a restricted-environment
+ * submission. Default OFF (the same trusted, server-owned opt-in as submission).
+ * Nothing here asserts official authorization, production validity or official
+ * schema compatibility: artifacts are preserved exactly as the restricted gateway
+ * returned them and are only hashed and linked to the originating submission.
+ *
+ * Preserves every F1 submission, identity and historical record: this service
+ * never rewrites a submission except the same fenced ambiguous -> accepted /
+ * absent transitions an authoritative consultation already justifies, never
+ * re-issues, never POSTs a DPS. Cancellation is one fenced, idempotent record
+ * per document: reserve -> signing -> (evidence persisted) -> submitting ->
+ * outcome; ambiguous outcomes require consultation by access key before any
+ * further attempt, and a POST is never repeated automatically.
+ */
+final class FiscalEvidenceService {
+    public const ENVIRONMENT = 'restricted';
+    public const REASON_CODES = ['1', '2', '9'];
+    public const CANCEL_SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
+    public const CANCEL_AMBIGUOUS = ['signing', 'submitting', 'uncertain'];
+    public const SIGNING_FENCE_AFTER = 300;
+    private const DOC_CONSULTABLE = ['submitting', 'uncertain', 'absent_after_consult'];
+    private const XML_MAX = 2000000;
+
+    /**
+     * Registered explicitly in Application. $finance is the core FinanceApi and $session the
+     * IUserSession; both are only used through the public methods named below, which lets the
+     * installed test suite drive the real state machine with synthetic scope doubles.
+     * @param object $finance requireModule(), requireCompanyCnpj()
+     * @param object $session getUser()?->getUID()
+     */
+    public function __construct(private object $finance, private FiscalSubmissionRepository $subs,
+        private FiscalEvidenceRepository $repo, private FiscalEvidenceGateway $gateway,
+        private object $session, private LoggerInterface $logger) {}
+
+    /** @return array<string,mixed> */
+    public function show(int $spaceId, int $companyId, int $draftId): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE);
+        $draft = $this->subs->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        $row = $this->subs->find($spaceId, $companyId, $draftId);
+        $cancel = $this->repo->findCancellation($spaceId, $companyId, $draftId);
+        return [
+            'submission' => $row === null ? null : $this->presentSubmission($row),
+            'artifacts' => array_map(fn(array $a): array => $this->presentArtifact($a),
+                $this->repo->listArtifacts($spaceId, $companyId, $draftId)),
+            'cancellation' => $cancel === null ? null : $this->presentCancellation($cancel),
+            'restrictedEvidenceEnabled' => $this->gateway->enabled(),
+            'restrictedOnly' => true, 'productionFiscalValidity' => false,
+            'officialSchemaVerified' => false, 'authorizationStatus' => null,
+        ];
+    }
+
+    /** @return array<string,mixed> */
+    public function artifact(int $spaceId, int $companyId, int $draftId, int $artifactId): array {
+        // Fiscal documents carry personal data: operator role, not the viewer projection.
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $draft = $this->subs->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        // Same identity rule as every other fiscal read: the company must still be the active issuer.
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, (string)$draft['issuer_cnpj']);
+        $a = $artifactId < 1 ? null : $this->repo->artifact($spaceId, $companyId, $draftId, $artifactId);
+        if ($a === null) {
+            throw new DomainException('artifact_not_found');
+        }
+        $bytes = base64_decode((string)$a['content_b64'], true);
+        if ($bytes === false || hash('sha256', $bytes) !== (string)$a['sha256'] || strlen($bytes) !== (int)$a['size_bytes']) {
+            throw new DomainException('artifact_integrity_failed');
+        }
+        return ['artifact' => $this->presentArtifact($a) + ['contentBase64' => base64_encode($bytes)]];
+    }
+
+    /**
+     * Read-only recovery by DPS identity (document) and by access key (cancellation event).
+     * @return array<string,mixed>
+     */
+    public function consult(int $spaceId, int $companyId, int $draftId): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $draft = $this->subs->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, (string)$draft['issuer_cnpj']);
+        $uid = $this->uid();
+        if (!$this->gateway->enabled()) {
+            throw new DomainException('restricted_submission_disabled');
+        }
+        $row = $this->subs->find($spaceId, $companyId, $draftId);
+        if ($row === null) {
+            throw new DomainException('submission_not_found');
+        }
+        $status = (string)$row['status'];
+        $cancel = $this->repo->findCancellation($spaceId, $companyId, $draftId);
+        $docApplicable = $row['dps_id'] !== null
+            && ($status === 'accepted' || in_array($status, self::DOC_CONSULTABLE, true));
+        $cancelApplicable = $cancel !== null && $row['access_key'] !== null
+            && in_array((string)$cancel['status'], ['signing', 'submitting', 'uncertain', 'absent_after_consult', 'registered'], true);
+        if (!$docApplicable && !$cancelApplicable) {
+            throw new DomainException('consultation_not_applicable');
+        }
+        $doc = ['consulted' => false];
+        if ($docApplicable && !($status === 'accepted' && $this->documentEvidenceComplete($row))) {
+            $doc = $this->consultDocument($row, $uid);
+            $row = $this->subs->find($spaceId, $companyId, $draftId) ?? $row;
+        }
+        $can = ['consulted' => false];
+        if ($cancel !== null && $cancelApplicable && (string)$row['status'] === 'accepted') {
+            $can = $this->consultCancellation($row, $cancel, $uid);
+        }
+        $fresh = $this->repo->findCancellation($spaceId, $companyId, $draftId);
+        return ['submission' => $this->presentSubmission($row), 'document' => $doc, 'cancelConsultation' => $can,
+            'cancellation' => $fresh === null ? null : $this->presentCancellation($fresh),
+            'artifacts' => array_map(fn(array $a): array => $this->presentArtifact($a),
+                $this->repo->listArtifacts($spaceId, $companyId, $draftId)),
+            'restrictedOnly' => true, 'productionFiscalValidity' => false,
+            'officialSchemaVerified' => false, 'authorizationStatus' => null];
+    }
+
+    /**
+     * Cancel an accepted restricted-environment document. Explicit authorization (literal
+     * JSON true), restricted environment, trusted opt-in, idempotency key, exact document.
+     * @return array<string,mixed>
+     */
+    public function cancel(int $spaceId, int $companyId, int $draftId, string $issuerCnpj, string $environment,
+        mixed $authorized, string $expectedAccessKey, string $reasonCode, string $reason,
+        string $idempotencyKey): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
+        $uid = $this->uid();
+        if ($environment !== self::ENVIRONMENT) {
+            throw new DomainException('restricted_environment_required');
+        }
+        if ($authorized !== true) {
+            throw new DomainException('explicit_authorization_required');
+        }
+        if (!$this->gateway->enabled()) {
+            throw new DomainException('restricted_submission_disabled');
+        }
+        $reason = trim($reason);
+        $length = preg_match_all('/./us', $reason);
+        if (!in_array($reasonCode, self::REASON_CODES, true) || $length === false || $length < 15 || $length > 255) {
+            throw new DomainException('invalid_cancellation_reason');
+        }
+        if (preg_match('/^[A-Za-z0-9_.:-]{8,64}$/D', $idempotencyKey) !== 1) {
+            throw new DomainException('invalid_idempotency_key');
+        }
+        if (preg_match('/^[A-Za-z0-9]{8,64}$/D', $expectedAccessKey) !== 1) {
+            throw new DomainException('invalid_access_key');
+        }
+        $draft = $this->subs->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        if ((string)$draft['issuer_cnpj'] !== $cnpj) {
+            throw new DomainException('issuer_company_mismatch');
+        }
+        $row = $this->subs->find($spaceId, $companyId, $draftId);
+        if ($row === null) {
+            throw new DomainException('submission_not_found');
+        }
+        if ((string)$row['status'] !== 'accepted' || $row['access_key'] === null) {
+            throw new DomainException('submission_not_accepted');
+        }
+        if (!hash_equals((string)$row['access_key'], $expectedAccessKey)) {
+            throw new DomainException('access_key_mismatch');
+        }
+        $requestSha = hash('sha256', json_encode([$expectedAccessKey, $reasonCode, $reason], JSON_THROW_ON_ERROR));
+        $idemSha = hash('sha256', $idempotencyKey);
+
+        $existing = $this->repo->findCancellation($spaceId, $companyId, $draftId);
+        // Immutable credential binding stored with the submission, never the latest profile.
+        $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'], self::ENVIRONMENT,
+            'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+
+        // The row may come from a concurrent winner of the reservation: identity, idempotency
+        // and terminal-replay rules apply to whichever row is actually claimed.
+        $can = $existing ?? $this->repo->reserveCancellation($row, $idemSha, $requestSha, $reasonCode, $reason, $uid);
+        $id = (int)$can['id'];
+        if (!hash_equals((string)$can['idempotency_sha256'], $idemSha)
+            || !hash_equals((string)$can['request_sha256'], $requestSha)) {
+            throw new DomainException('cancellation_conflict');
+        }
+        $st = (string)$can['status'];
+        if (in_array($st, self::CANCEL_AMBIGUOUS, true)) {
+            throw new DomainException('consultation_required');
+        }
+        if (!in_array($st, self::CANCEL_SUBMITTABLE, true)) {
+            return ['cancellation' => $this->presentCancellation($can), 'replayed' => true, 'submitted' => false];
+        }
+        $observed = (int)$can['attempts'];
+        $attempt = $observed + 1;
+        if (!$this->repo->transition($id, self::CANCEL_SUBMITTABLE, $observed, 'signing', ['error_code' => null], $attempt)) {
+            throw new DomainException('submission_in_progress');
+        }
+        $key = (string)$row['access_key'];
+        $before = function (string $signed) use ($id, $attempt, $key, $reasonCode, $reason): void {
+            if (!$this->eventMatches($signed, $key, $reasonCode, $reason)) {
+                throw new DomainException('event_identity_mismatch');
+            }
+            // Evidence first, wire second, fenced by this attempt.
+            if (!$this->repo->transition($id, ['signing'], $attempt, 'submitting', [
+                'signed_event_xml' => $signed, 'signed_event_sha256' => hash('sha256', $signed)])) {
+                throw new DomainException('submission_in_progress');
+            }
+        };
+        try {
+            $out = $this->gateway->cancel($binding, $key, $reasonCode, $reason, $before);
+        } catch (FiscalCredentialException $e) {
+            $out = ['outcome' => 'not_sent', 'code' => $e->getMessage(), 'httpStatus' => null,
+                'responseSha256' => null, 'responseBody' => null, 'signedXml' => null];
+        }
+        $recorded = $this->recordCancellation($row, $id, 'evi_cancel', $attempt, $out, $uid, ['signing', 'submitting'], null);
+        $fresh = $this->repo->findCancellation($spaceId, $companyId, $draftId) ?? $can;
+        if ($recorded === 'ok') {
+            $this->publishRequestArtifact($row, $fresh, $uid);
+        }
+        return ['cancellation' => $this->presentCancellation($fresh), 'replayed' => false, 'submitted' => true,
+            'recorded' => $recorded === 'ok'];
+    }
+
+    // ---------------------------------------------------------------- document consultation
+
+    /** @param array<string,mixed> $row @return array<string,mixed> */
+    private function consultDocument(array $row, string $uid): array {
+        $id = (int)$row['id'];
+        $observed = (int)$row['attempts'];
+        $status = (string)$row['status'];
+        try {
+            $binding = new FiscalCredentialBinding((int)$row['space_id'], (int)$row['company_id'], (string)$row['issuer_cnpj'],
+                self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+            $out = $this->gateway->retrieve($binding, (string)$row['dps_id']);
+        } catch (FiscalCredentialException $e) {
+            $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
+                'responseSha256' => null, 'responseBody' => null];
+        }
+        $outcome = (string)$out['outcome'];
+        $note = null;
+        $changed = false;
+        $artifacts = [];
+        $mismatch = false;
+
+        if ($outcome === 'accepted' && $out['receipt'] !== null) {
+            $receipt = $out['receipt'];
+            $key = (string)$receipt->chaveAcesso;
+            $number = (string)$receipt->nfseNumber;
+            $issued = (string)$receipt->dataEmissao;
+            $xml = is_string($receipt->rawXml) ? $receipt->rawXml : '';
+            $identity = $xml === '' ? 0 : $this->xmlIdentity($xml, (string)$row['dps_id']);
+            if ($key === '' || strlen($key) > 64 || $number === '' || strlen($number) > 32 || strlen($issued) > 64
+                || strlen($xml) > self::XML_MAX) {
+                $out['outcome'] = 'uncertain';
+                $out['code'] = 'receipt_fields_invalid';
+            } elseif ($identity < 0) {
+                $out['outcome'] = 'uncertain';
+                $out['code'] = 'artifact_identity_mismatch';
+            } elseif ($status === 'accepted' && (string)$row['access_key'] !== $key) {
+                $out['outcome'] = 'uncertain';
+                $out['code'] = 'access_key_mismatch';
+                $mismatch = true;
+            } else {
+                if ($xml !== '') {
+                    $artifacts[] = $this->storeArtifact($row, 'nfse_xml', 'application/xml', $xml, $identity, 'consult', $uid);
+                }
+                if (is_string($out['danfse'] ?? null) && $out['danfse'] !== '') {
+                    $artifacts[] = $this->storeArtifact($row, 'danfse_pdf', 'application/pdf', $out['danfse'], $identity, 'consult', $uid);
+                }
+                if ($status !== 'accepted') {
+                    $r = $this->finalizeSubmission($row, 'accepted', ['access_key' => $key, 'nfse_number' => $number,
+                        'issued_at' => $issued, 'error_code' => null], $observed, self::DOC_CONSULTABLE, $out, $uid);
+                    if ($r === 'stale') {
+                        throw new DomainException('submission_state_changed');
+                    }
+                    if ($r === 'error') {
+                        throw new DomainException('evidence_commit_failed');
+                    }
+                    $changed = true;
+                } else {
+                    $this->repo->event($this->eventOf($row, 'evi_consult', $observed, $out, $uid, null));
+                }
+            }
+        } elseif ($outcome === 'accepted') {
+            $out['outcome'] = 'uncertain';
+            $out['code'] = 'receipt_fields_invalid';
+        }
+        $outcome = (string)$out['outcome'];
+        if (!$changed && $artifacts === [] && $outcome !== 'accepted') {
+            if ($outcome === 'absent' && $status === 'accepted') {
+                // An accepted document is never reopened or discarded by an "absent" answer.
+                $out['outcome'] = 'uncertain';
+                $out['code'] = 'accepted_document_not_found';
+                $this->repo->event($this->eventOf($row, 'evi_consult', $observed, $out, $uid, null));
+            } elseif ($outcome === 'absent') {
+                if ($status === 'submitting') {
+                    $note = 'wire_outcome_unknown';
+                    $this->repo->event($this->eventOf($row, 'evi_consult', $observed, $out, $uid, $note));
+                } else {
+                    $r = $this->finalizeSubmission($row, 'absent_after_consult', ['error_code' => null], $observed,
+                        ['uncertain', 'absent_after_consult'], $out, $uid);
+                    $this->assertRecorded($r);
+                    $changed = $r === 'ok';
+                }
+            } elseif ($status === 'absent_after_consult') {
+                // A later ambiguous answer voids the earlier absence: no retry for a DPS that may exist.
+                $r = $this->finalizeSubmission($row, 'uncertain', ['error_code' => $out['code'] ?? null], $observed,
+                    ['absent_after_consult'], $out, $uid);
+                $this->assertRecorded($r);
+                $changed = $r === 'ok';
+            } else {
+                $this->repo->event($this->eventOf($row, 'evi_consult', $observed, $out, $uid, null));
+            }
+        }
+        $this->logger->info('librefinance_nfse fiscal evidence consultation', [
+            'app' => 'librefinance_nfse', 'event' => 'fiscal_evidence_consult', 'uid' => $uid,
+            'spaceId' => (int)$row['space_id'], 'companyId' => (int)$row['company_id'], 'submissionId' => $id,
+            'outcome' => (string)$out['outcome'], 'code' => $out['code'] ?? null]);
+        if ($mismatch) {
+            throw new DomainException('access_key_mismatch');
+        }
+        return ['consulted' => true, 'outcome' => (string)$out['outcome'], 'code' => $out['code'] ?? null,
+            'stateChanged' => $changed, 'note' => $note, 'artifactIds' => $artifacts,
+            'printableAvailable' => is_string($out['danfse'] ?? null) && $out['danfse'] !== '',
+            'printableCode' => $out['danfseCode'] ?? null];
+    }
+
+    /** @param array<string,mixed> $row */
+    private function documentEvidenceComplete(array $row): bool {
+        $id = (int)$row['id'];
+        return $this->repo->hasArtifact($id, 'nfse_xml') && $this->repo->hasArtifact($id, 'danfse_pdf');
+    }
+
+    // ------------------------------------------------------------ cancellation consultation
+
+    /**
+     * @param array<string,mixed> $row @param array<string,mixed> $can @return array<string,mixed>
+     */
+    private function consultCancellation(array $row, array $can, string $uid): array {
+        $id = (int)$can['id'];
+        $status = (string)$can['status'];
+        $observed = (int)$can['attempts'];
+        $key = (string)$row['access_key'];
+        if ($status === 'registered' && $this->repo->hasArtifact((int)$row['id'], 'cancellation_event_xml')) {
+            // Request evidence is published whenever the cancellation is terminal, however it was confirmed.
+            $this->publishRequestArtifact($row, $can, $uid);
+            return ['consulted' => false];
+        }
+        if ($status === 'signing') {
+            $out = ['outcome' => 'not_sent', 'code' => 'signing_abandoned', 'httpStatus' => null,
+                'responseSha256' => null, 'responseBody' => null];
+            if (time() - (int)$can['updated_at'] < self::SIGNING_FENCE_AFTER) {
+                return ['consulted' => true, 'outcome' => 'uncertain', 'note' => 'submission_in_progress',
+                    'stateChanged' => false];
+            }
+            $r = $this->recordCancellation($row, $id, 'evi_cancel_chk', $observed, $out, $uid, ['signing'], $observed + 1);
+            $this->assertRecorded($r);
+            return ['consulted' => true, 'outcome' => 'not_sent', 'stateChanged' => $r === 'ok', 'note' => null];
+        }
+        try {
+            $binding = new FiscalCredentialBinding((int)$row['space_id'], (int)$row['company_id'], (string)$row['issuer_cnpj'],
+                self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+            $out = $this->gateway->lookupCancellation($binding, $key);
+        } catch (FiscalCredentialException $e) {
+            $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'xml' => null, 'httpStatus' => null,
+                'responseSha256' => null, 'responseBody' => null];
+        }
+        $outcome = (string)$out['outcome'];
+        $note = null;
+        $changed = false;
+        $artifactId = null;
+        if ($outcome === 'registered' && is_string($out['xml'] ?? null)) {
+            if (strlen($out['xml']) > self::XML_MAX) {
+                $out['outcome'] = 'uncertain';
+                $out['code'] = 'receipt_fields_invalid';
+                $outcome = 'uncertain';
+            } else {
+                $artifactId = $this->storeArtifact($row, 'cancellation_event_xml', 'application/xml', $out['xml'], 1, 'consult', $uid);
+                if ($status === 'registered') {
+                    $this->repo->event($this->cancelEventOf($row, 'evi_cancel_chk', $observed, $out, $uid, null));
+                } else {
+                    $r = $this->recordCancellation($row, $id, 'evi_cancel_chk', $observed, $out, $uid,
+                        ['submitting', 'uncertain', 'absent_after_consult'], null);
+                    $this->assertRecorded($r);
+                    $changed = $r === 'ok';
+                }
+                $current = $this->repo->findCancellation((int)$row['space_id'], (int)$row['company_id'], (int)$row['draft_id']);
+                if ($current !== null) {
+                    $this->publishRequestArtifact($row, $current, $uid);
+                }
+            }
+        }
+        if ($outcome === 'absent') {
+            if ($status === 'registered') {
+                $out['outcome'] = 'uncertain';
+                $out['code'] = 'registered_event_not_found';
+                $this->repo->event($this->cancelEventOf($row, 'evi_cancel_chk', $observed, $out, $uid, null));
+            } elseif ($status === 'submitting') {
+                $note = 'wire_outcome_unknown';
+                $this->repo->event($this->cancelEventOf($row, 'evi_cancel_chk', $observed, $out, $uid, $note));
+            } else {
+                $r = $this->recordCancellation($row, $id, 'evi_cancel_chk', $observed, $out, $uid,
+                    ['uncertain', 'absent_after_consult'], null);
+                $this->assertRecorded($r);
+                $changed = $r === 'ok';
+            }
+        } elseif ($outcome === 'uncertain') {
+            if ($status === 'absent_after_consult') {
+                $r = $this->recordCancellation($row, $id, 'evi_cancel_chk', $observed, $out, $uid, ['absent_after_consult'], null);
+                $this->assertRecorded($r);
+                $changed = $r === 'ok';
+            } else {
+                $this->repo->event($this->cancelEventOf($row, 'evi_cancel_chk', $observed, $out, $uid, null));
+            }
+        }
+        return ['consulted' => true, 'outcome' => (string)$out['outcome'], 'code' => $out['code'] ?? null,
+            'stateChanged' => $changed, 'note' => $note, 'artifactId' => $artifactId];
+    }
+
+    // ------------------------------------------------------------------------- persistence
+
+    /**
+     * Publishes the signed request persisted in the cancellation row as an immutable artifact
+     * once the cancellation is registered (idempotent per hash). Only bytes whose hash matches
+     * the recorded signed-event digest are published.
+     * @param array<string,mixed> $row @param array<string,mixed> $can
+     */
+    private function publishRequestArtifact(array $row, array $can, string $uid): void {
+        $xml = $can['signed_event_xml'] ?? null;
+        if ((string)$can['status'] !== 'registered' || !is_string($xml) || $xml === ''
+            || hash('sha256', $xml) !== (string)($can['signed_event_sha256'] ?? '')) {
+            return;
+        }
+        try {
+            $this->storeArtifact($row, 'cancellation_request_xml', 'application/xml', $xml, 1, 'cancel', $uid);
+        } catch (\Throwable $e) {
+            $this->logger->warning('librefinance_nfse cancellation request artifact not stored',
+                ['app' => 'librefinance_nfse', 'cancellationId' => (int)$can['id'], 'exception' => $e::class]);
+        }
+    }
+
+    private function assertRecorded(string $r): void {
+        if ($r === 'stale') {
+            throw new DomainException('submission_state_changed');
+        }
+        if ($r === 'error') {
+            throw new DomainException('evidence_commit_failed');
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $row @param array<string,int|string|null> $fields
+     * @param list<string> $from @param array<string,mixed> $out
+     */
+    private function finalizeSubmission(array $row, string $to, array $fields, int $fence, array $from, array $out,
+        string $uid): string {
+        try {
+            $ok = $this->subs->finalize((int)$row['id'], $from, $fence, $to, $fields, null,
+                $this->eventOf($row, 'evi_consult', $fence, $out, $uid, null));
+        } catch (\Throwable $e) {
+            $this->logger->error('librefinance_nfse evidence commit failed; state unchanged',
+                ['app' => 'librefinance_nfse', 'submissionId' => (int)$row['id'], 'exception' => $e::class]);
+            return 'error';
+        }
+        return $ok ? 'ok' : 'stale';
+    }
+
+    /**
+     * @param array<string,mixed> $row @param array<string,mixed> $out @param list<string> $from
+     * @return string 'ok' | 'stale' | 'error'
+     */
+    private function recordCancellation(array $row, int $id, string $kind, int $fence, array $out, string $uid,
+        array $from, ?int $newAttempts): string {
+        $outcome = (string)$out['outcome'];
+        $status = match ($outcome) {
+            'registered' => 'registered', 'rejected' => 'rejected', 'absent' => 'absent_after_consult',
+            'not_sent' => 'not_sent', default => 'uncertain',
+        };
+        $fields = ['error_code' => $out['code'] ?? null];
+        // A consultation never overwrites the wire evidence of the POST that was actually sent.
+        if ($kind === 'evi_cancel') {
+            if (($out['responseSha256'] ?? null) !== null) {
+                $fields += ['http_status' => $out['httpStatus'] ?? null, 'response_sha256' => $out['responseSha256'],
+                    'response_body' => $out['responseBody'] ?? null];
+            }
+        }
+        try {
+            $ok = $this->repo->finalize($id, $from, $fence, $status, $fields, $newAttempts,
+                $this->cancelEventOf($row, $kind, $fence, $out, $uid, null));
+        } catch (\Throwable $e) {
+            $this->logger->error('librefinance_nfse cancellation evidence commit failed; state unchanged',
+                ['app' => 'librefinance_nfse', 'cancellationId' => $id, 'kind' => $kind, 'exception' => $e::class]);
+            return 'error';
+        }
+        $this->logger->info('librefinance_nfse restricted cancellation', [
+            'app' => 'librefinance_nfse', 'event' => 'fiscal_' . $kind, 'uid' => $uid,
+            'spaceId' => (int)$row['space_id'], 'companyId' => (int)$row['company_id'], 'cancellationId' => $id,
+            'outcome' => $outcome, 'status' => $status, 'code' => $out['code'] ?? null, 'recorded' => $ok]);
+        return $ok ? 'ok' : 'stale';
+    }
+
+    /** @param array<string,mixed> $row */
+    private function storeArtifact(array $row, string $kind, string $mediaType, string $content, int $identity,
+        string $source, string $uid): int {
+        $r = $this->repo->addArtifact(['submission_id' => (int)$row['id'], 'space_id' => (int)$row['space_id'],
+            'company_id' => (int)$row['company_id'], 'draft_id' => (int)$row['draft_id'], 'kind' => $kind,
+            'media_type' => $mediaType, 'content' => $content, 'identity_verified' => $identity,
+            'source' => $source, 'created_by' => $uid]);
+        return $r['id'];
+    }
+
+    /**
+     * @param array<string,mixed> $row @param array<string,mixed> $out
+     * @return array<string,int|string|null>
+     */
+    private function eventOf(array $row, string $kind, int $attempt, array $out, string $uid, ?string $note): array {
+        return ['submission_id' => (int)$row['id'], 'space_id' => (int)$row['space_id'],
+            'company_id' => (int)$row['company_id'], 'kind' => $kind, 'attempt' => $attempt,
+            'outcome' => (string)$out['outcome'],
+            'http_status' => isset($out['httpStatus']) ? (int)$out['httpStatus'] : null,
+            'payload_sha256' => $out['responseSha256'] ?? null,
+            'error_code' => $note ?? ($out['code'] ?? null), 'created_by' => $uid];
+    }
+
+    /**
+     * @param array<string,mixed> $row @param array<string,mixed> $out
+     * @return array<string,int|string|null>
+     */
+    private function cancelEventOf(array $row, string $kind, int $attempt, array $out, string $uid, ?string $note): array {
+        return $this->eventOf($row, $kind, $attempt, $out, $uid, $note);
+    }
+
+    // ----------------------------------------------------------------------- XML identity
+
+    /** 1: the embedded DPS id equals the reserved one; 0: not determinable; -1: another document. */
+    private function xmlIdentity(string $xml, string $dpsId): int {
+        $previous = libxml_use_internal_errors(true);
+        try {
+            $doc = new \DOMDocument();
+            if (preg_match('/<!DOCTYPE/i', $xml) === 1 || !$doc->loadXML($xml, LIBXML_NONET)) {
+                return -1;
+            }
+            $n = (new \DOMXPath($doc))->query('//*[local-name()="infDPS"]/@Id')->item(0);
+            if ($n === null) {
+                return 0;
+            }
+            return trim((string)$n->nodeValue) === $dpsId ? 1 : -1;
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
+    }
+
+    /** The signed event is for exactly this key, is a cancellation, restricted and carries a signature. */
+    private function eventMatches(string $signed, string $key, string $reasonCode, string $reason): bool {
+        $previous = libxml_use_internal_errors(true);
+        try {
+            $doc = new \DOMDocument();
+            if (preg_match('/<!DOCTYPE/i', $signed) === 1 || !$doc->loadXML($signed, LIBXML_NONET)) {
+                return false;
+            }
+            $xp = new \DOMXPath($doc);
+            $ch = $xp->query('//*[local-name()="chNFSe"]')->item(0);
+            $amb = $xp->query('//*[local-name()="tpAmb"]')->item(0);
+            $cm = $xp->query('//*[local-name()="cMotivo"]')->item(0);
+            $xm = $xp->query('//*[local-name()="xMotivo"]')->item(0);
+            return $ch !== null && trim($ch->textContent) === $key
+                && $cm !== null && trim($cm->textContent) === $reasonCode
+                && $xm !== null && trim($xm->textContent) === $reason
+                && $amb !== null && trim($amb->textContent) === '2'
+                && $xp->query('//*[local-name()="e101101"]')->length === 1
+                && $xp->query('/*/*[local-name()="Signature"]')->length === 1;
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
+    }
+
+    // ---------------------------------------------------------------------- projections
+
+    /**
+     * Safe projection: identity, hashes and receipt fields; never secrets, raw bodies or XML.
+     * @param array<string,mixed> $r @return array<string,mixed>
+     */
+    private function presentSubmission(array $r): array {
+        return [
+            'id' => (int)$r['id'], 'draftId' => (int)$r['draft_id'], 'companyId' => (int)$r['company_id'],
+            'status' => (string)$r['status'], 'environment' => (string)$r['environment'],
+            'draftRequestHash' => (string)$r['draft_request_hash'],
+            'issuerProfileRevision' => (int)$r['profile_revision'], 'credentialRevision' => (string)$r['credential_revision'],
+            'dpsId' => $r['dps_id'], 'unsignedXmlSha256' => $r['unsigned_xml_sha256'],
+            'signedXmlSha256' => $r['signed_xml_sha256'], 'certificateFingerprint' => $r['certificate_fingerprint'],
+            'responseSha256' => $r['response_sha256'], 'accessKey' => $r['access_key'],
+            'nfseNumber' => $r['nfse_number'], 'issuedAt' => $r['issued_at'], 'errorCode' => $r['error_code'],
+            'attempts' => (int)$r['attempts'],
+            'consultationRequired' => in_array((string)$r['status'], FiscalSubmissionService::AMBIGUOUS, true),
+            'createdAt' => (int)$r['created_at'], 'updatedAt' => (int)$r['updated_at'],
+        ];
+    }
+
+    /** @param array<string,mixed> $a @return array<string,mixed> */
+    private function presentArtifact(array $a): array {
+        return ['id' => (int)$a['id'], 'submissionId' => (int)$a['submission_id'], 'kind' => (string)$a['kind'],
+            'mediaType' => (string)$a['media_type'], 'sha256' => (string)$a['sha256'],
+            'sizeBytes' => (int)$a['size_bytes'], 'identityVerified' => (int)$a['identity_verified'] === 1,
+            'source' => (string)$a['source'], 'createdAt' => (int)$a['created_at']];
+    }
+
+    /** @param array<string,mixed> $c @return array<string,mixed> */
+    private function presentCancellation(array $c): array {
+        $status = (string)$c['status'];
+        return ['id' => (int)$c['id'], 'submissionId' => (int)$c['submission_id'], 'status' => $status,
+            'accessKey' => (string)$c['access_key'], 'eventType' => FiscalEvidenceGateway::CANCEL_EVENT_TYPE,
+            'eventSequence' => (int)$c['event_sequence'], 'reasonCode' => (string)$c['reason_code'],
+            'attempts' => (int)$c['attempts'], 'signedEventSha256' => $c['signed_event_sha256'],
+            'httpStatus' => $c['http_status'] === null ? null : (int)$c['http_status'],
+            'responseSha256' => $c['response_sha256'], 'errorCode' => $c['error_code'],
+            'consultationRequired' => in_array($status, self::CANCEL_AMBIGUOUS, true),
+            'retryAllowed' => in_array($status, self::CANCEL_SUBMITTABLE, true),
+            'restrictedOnly' => true, 'productionFiscalValidity' => false, 'authorizationStatus' => null,
+            'createdAt' => (int)$c['created_at'], 'updatedAt' => (int)$c['updated_at']];
+    }
+
+    private function uid(): string {
+        $uid = $this->session->getUser()?->getUID();
+        if (!$uid) {
+            throw new DomainException('authentication_required');
+        }
+        return $uid;
+    }
+}

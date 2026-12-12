@@ -770,6 +770,488 @@ PHP;
     $t->checkModule('submission checks left drafts unchanged',$a,$app,'GET',$base.'/drafts',null,200,
         static fn(array $v):bool=>json_encode($v)===json_encode($list));
     $sexpect('all issue-specific submission assertions executed',$submissionChecks>=30);
+    // ---- Fiscal evidence and cancellation (issue #13): synthetic certificate and controlled fake wire only ----
+    $evidenceChecks=0;
+    $eexpect=static function(string $label,bool $cond) use ($expect,&$evidenceChecks):void{
+        $evidenceChecks++;$expect('evidence: '.$label,$cond);
+    };
+    $evi=$base.'/companies/'.$cid.'/drafts/'.$did.'/fiscal-evidence';
+    $econs=$base.'/companies/'.$cid.'/drafts/'.$did.'/consult-fiscal-evidence';
+    $ecan=$base.'/companies/'.$cid.'/drafts/'.$did.'/cancel-fiscal-document';
+    $canReq=['issuerCnpj'=>$cnpj,'environment'=>'restricted','authorizeRestrictedCancellation'=>true,
+        'expectedAccessKey'=>'SYNTHETICKEY0001','reasonCode'=>'1',
+        'reason'=>'Synthetic development cancellation reason','idempotencyKey'=>'synthetic-idem-'.$tag];
+    // HTTP surface: default off, scopes and roles (no fiscal call can happen)
+    $t->checkModule('evidence read is empty without a submission',$a,$app,'GET',$evi,null,200,
+        static fn(array $v):bool=>array_key_exists('submission',$v)&&$v['submission']===null&&($v['artifacts']??null)===[]
+            &&array_key_exists('cancellation',$v)&&$v['cancellation']===null&&($v['restrictedEvidenceEnabled']??true)===false
+            &&($v['productionFiscalValidity']??true)===false&&($v['officialSchemaVerified']??true)===false
+            &&array_key_exists('authorizationStatus',$v)&&$v['authorizationStatus']===null);
+    $t->checkModule('evidence consultation is off by default',$a,$app,'POST',$econs,null,403,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled');
+    $t->checkModule('cancellation is off by default',$a,$app,'POST',$ecan,$canReq,403,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled'&&!isset($v['cancellation']));
+    foreach(['string true'=>'true','string one'=>'1','string off'=>'off','number one'=>1,'null'=>null] as $label=>$value){
+        $t->checkModule('cancellation authorization is a literal boolean true only: '.$label.' denied',$a,$app,'POST',$ecan,
+            array_replace($canReq,['authorizeRestrictedCancellation'=>$value]),422,
+            static fn(array $v):bool=>($v['error']??null)==='explicit_authorization_required'&&!isset($v['cancellation']));
+    }
+    $noCancelAuth=$canReq;unset($noCancelAuth['authorizeRestrictedCancellation']);
+    $t->checkModule('absent cancellation authorization denied',$a,$app,'POST',$ecan,$noCancelAuth,422,
+        static fn(array $v):bool=>($v['error']??null)==='explicit_authorization_required');
+    $t->checkModule('production cancellation environment denied',$a,$app,'POST',$ecan,
+        array_replace($canReq,['environment'=>'production']),422,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_environment_required');
+    $t->checkModule('unknown artifact refused',$a,$app,'GET',$evi.'/99999999',null,404,
+        static fn(array $v):bool=>($v['error']??null)==='artifact_not_found');
+    $t->checkModule('foreign company cannot read evidence',$a,$app,'GET',
+        $base.'/companies/99999999/drafts/'.$did.'/fiscal-evidence',null,404);
+    $t->checkModule('foreign company cannot consult evidence',$a,$app,'POST',
+        $base.'/companies/99999999/drafts/'.$did.'/consult-fiscal-evidence',null,404);
+    $t->checkModule('foreign company cannot cancel',$a,$app,'POST',
+        $base.'/companies/99999999/drafts/'.$did.'/cancel-fiscal-document',$canReq,404);
+    $t->checkModule('unknown draft evidence refused',$a,$app,'GET',
+        $base.'/companies/'.$cid.'/drafts/99999999/fiscal-evidence',null,404);
+    $t->checkModule('outsider cannot read evidence',$b,$app,'GET',$evi,null,404);
+    $t->checkModule('outsider cannot read an artifact',$b,$app,'GET',$evi.'/1',null,404);
+    $t->checkModule('outsider cannot consult evidence',$b,$app,'POST',$econs,null,404);
+    $t->checkModule('outsider cannot cancel',$b,$app,'POST',$ecan,$canReq,404);
+    $t->check('grant viewer for evidence check',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+    $t->checkModule('viewer can read evidence metadata',$b,$app,'GET',$evi,null,200);
+    $t->checkModule('viewer cannot download an artifact',$b,$app,'GET',$evi.'/1',null,403);
+    $t->checkModule('viewer cannot consult evidence',$b,$app,'POST',$econs,null,403);
+    $t->checkModule('viewer cannot cancel',$b,$app,'POST',$ecan,$canReq,403);
+    $t->check('revoke viewer after evidence check',$a,'DELETE',$base.'/members/'.$b,null,200);
+    $t->check('disable NFS-e before evidence check',$a,'PUT',$base.'/modules/librefinance_nfse',['enabled'=>false],200);
+    $t->checkModule('disabled module refuses evidence read',$a,$app,'GET',$evi,null,403);
+    $t->checkModule('disabled module refuses cancellation',$a,$app,'POST',$ecan,$canReq,403);
+    $t->check('reactivate NFS-e after evidence check',$a,'PUT',$base.'/modules/librefinance_nfse',['enabled'=>true],200);
+
+    // Packaged classes under test (the pinned library is already loaded above)
+    foreach(['FiscalSubmissionRepository','FiscalEvidenceTransport','FiscalEvidenceGateway','FiscalEvidenceRepository',
+        'FiscalEvidenceService'] as $class){
+        require_once dirname(__DIR__).'/lib/Service/'.$class.'.php';
+    }
+    $etcls='OCA\\LibreFinanceNfse\\Service\\FiscalEvidenceTransport';
+    $egcls='OCA\\LibreFinanceNfse\\Service\\FiscalEvidenceGateway';
+    $ercls='OCA\\LibreFinanceNfse\\Service\\FiscalEvidenceRepository';
+    $escls='OCA\\LibreFinanceNfse\\Service\\FiscalEvidenceService';
+    $srcls='OCA\\LibreFinanceNfse\\Service\\FiscalSubmissionRepository';
+    $emk=static fn(bool $on,\LibreCodeCoop\NfsePHP\Contracts\HttpTransportInterface $inner)=>new $egcls($resolver,new $etcls($on,$inner));
+    $nbr=(string)random_int(100000,99999999);
+    $mkDps=static fn(string $n)=>new \LibreCodeCoop\NfsePHP\Dto\DpsData(cnpjPrestador:$cnpj,municipioIbge:'3304557',
+        itemListaServico:'01.01',valorServico:'100.00',aliquota:'2.00',discriminacao:'Synthetic development-only work',
+        tipoAmbiente:2,versaoAplicativo:'librefinance-nfse',numeroDps:$n,dataCompetencia:'2026-11-20',
+        codigoTributacaoNacional:'010101',documentoTomador:'11222333000181',nomeTomador:'Synthetic Recipient',
+        opcaoSimplesNacional:3,regimeEspecialTributacao:0,tributacaoIssqn:1,tipoRetencaoIss:1,
+        totalTributosPercentualFederal:'13.45',totalTributosPercentualEstadual:'0.00',totalTributosPercentualMunicipal:'2.00',
+        ibsCbsFinalidade:0,ibsCbsIndFinal:0,ibsCbsCodigoIndicadorOperacao:'100301',ibsCbsIndDest:0,ibsCbsCst:'000',
+        ibsCbsClassificacaoTributaria:'000001',codigoTributacaoMunicipal:'',codigoNbs:'115011000',
+        regimeApuracaoSimplesNacional:2);
+    $nfseKey='SYNTHEVID'.strtoupper(substr($tag,0,8));
+    $reasonText='Synthetic development cancellation reason';
+    $eidem='synthetic-idem-'.$tag;
+    $evDir='/SefinNacional/nfse/'.$nfseKey.'/eventos';
+    $evGet='GET '.$evDir.'/101101/1';
+    $evPost='POST '.$evDir;
+    $evEvent=static fn(string $key):string=>'<?xml version="1.0" encoding="UTF-8"?><evento xmlns="http://www.sped.fazenda.gov.br/nfse"><infEvento><chNFSe>'
+        .$key.'</chNFSe><nSeqEvento>1</nSeqEvento><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></infEvento></evento>';
+    $evXml=$evEvent($nfseKey);
+    $evJson=static fn(string $xml):string=>json_encode(['tipoAmbiente'=>2,'versaoAplicativo'=>'synthetic',
+        'dataHoraProcessamento'=>'2026-11-21T10:00:00-03:00','eventoXmlGZipB64'=>base64_encode(gzencode($xml))]);
+    $nfseXmlFor=static fn(string $dpsId):string=>'<?xml version="1.0" encoding="UTF-8"?><NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS'
+        .$nfseKey.'"><nNFSe>77</nNFSe><DPS><infDPS Id="'.$dpsId.'"><tpAmb>2</tpAmb></infDPS></DPS></infNFSe></NFSe>';
+    $nfseJsonFor=static fn(string $xml):string=>json_encode(['chaveAcesso'=>$nfseKey,
+        'nfseXmlGZipB64'=>base64_encode(gzencode($xml)),'dataHoraProcessamento'=>'2026-11-20T10:00:00-03:00']);
+    $ebind=$sbind();
+    $setWire=static function(array $script) use ($fake):void{$fake->log=[];$fake->script=$script;};
+
+    // Gateway: default off, restricted only, read-only lookups never POST
+    $setWire([[200,'']]);
+    $eexpect('gateway retrieval disabled by default: no wire, no credential read',
+        $scode(static fn()=>$emk(false,$fake)->retrieve($ebind,'DPS1'))==='restricted_submission_disabled'&&$fake->log===[]);
+    $eexpect('gateway event lookup disabled by default',
+        $scode(static fn()=>$emk(false,$fake)->lookupCancellation($ebind,$nfseKey))==='restricted_submission_disabled'&&$fake->log===[]);
+    $eexpect('gateway cancellation disabled by default',
+        $scode(static fn()=>$emk(false,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist))==='restricted_submission_disabled'&&$fake->log===[]);
+    $eexpect('gateway refuses the production environment even when enabled',
+        $scode(static fn()=>$emk(true,$fake)->retrieve($sbind('production'),'DPS1'))==='restricted_environment_required'
+        &&$scode(static fn()=>$emk(true,$fake)->cancel($sbind('production'),$nfseKey,'1',$reasonText,$persist))==='restricted_environment_required'
+        &&$fake->log===[]);
+    $eguard=new $etcls(true,$fake);
+    $ebase='https://sefin.producaorestrita.nfse.gov.br/SefinNacional';
+    foreach(['emission POST in a read session'=>[false,'POST',$ebase.'/nfse'],
+        'emission POST in a cancellation session'=>[true,'POST',$ebase.'/nfse'],
+        'event POST in a read session'=>[false,'POST',$ebase.'/nfse/'.$nfseKey.'/eventos'],
+        'event POST with a short key'=>[true,'POST',$ebase.'/nfse/AB/eventos'],
+        'event POST with traversal'=>[true,'POST',$ebase.'/nfse/'.$nfseKey.'/../eventos'],
+        'event read with a foreign type path'=>[false,'GET',$ebase.'/nfse/'.$nfseKey.'/eventos/1011/1'],
+        'event DELETE'=>[true,'DELETE',$ebase.'/nfse/'.$nfseKey.'/eventos/101101/1'],
+        'foreign host'=>[true,'POST','https://example.invalid/SefinNacional/nfse/'.$nfseKey.'/eventos'],
+        'production host'=>[true,'POST','https://sefin.nfse.gov.br/SefinNacional/nfse/'.$nfseKey.'/eventos']] as $label=>[$allow,$m,$u]){
+        $fake->log=[];
+        $blocked=false;
+        try{$eguard->session($allow)->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:$m,url:$u,headers:[],body:null,timeoutSeconds:5));}
+        catch(\Throwable $e){$blocked=true;}
+        $eexpect('evidence transport guard refuses '.$label,$blocked&&$fake->log===[]);
+    }
+    $fake->log=[];$fake->script=[[200,'{}'],[200,'{}']];
+    $okPost=true;$okGet=true;
+    try{$eguard->session(true)->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:'POST',
+        url:$ebase.'/nfse/'.$nfseKey.'/eventos',headers:[],body:'{}',timeoutSeconds:5));}catch(\Throwable $e){$okPost=false;}
+    try{$eguard->session(false)->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:'GET',
+        url:$ebase.'/nfse/'.$nfseKey.'/eventos/101101/1',headers:[],body:null,timeoutSeconds:5));}catch(\Throwable $e){$okGet=false;}
+    $eexpect('only the cancellation session may POST the event and reads may fetch the event',
+        $okPost&&$okGet&&$fake->log===[$evPost,$evGet]);
+
+    // Gateway: cancellation event is signed, persisted before the wire and never auto-retried
+    $order=[];$setWire([[200,'{"sucesso":true}']]);
+    $fake->onWire=static function() use (&$order):void{$order[]='wire';};
+    $signedEvent=null;
+    $cr=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,static function(string $s) use (&$order,&$signedEvent):void{
+        $order[]='persist';$signedEvent=$s;});
+    $fake->onWire=null;
+    $eexpect('cancellation event registered with exactly one POST after evidence persistence',
+        ($cr['outcome']??null)==='registered'&&$order===['persist','wire']&&$fake->log===[$evPost]);
+    $eexpect('cancellation event signature and digest verify against the synthetic certificate',
+        is_string($signedEvent)&&$verifySignature($signedEvent)&&!$verifySignature(str_replace($nfseKey,'TAMPEREDKEY00001',$signedEvent)));
+    $eexpect('signed event is a restricted cancellation for exactly this access key',
+        is_string($signedEvent)&&str_contains($signedEvent,'<chNFSe>'.$nfseKey.'</chNFSe>')&&str_contains($signedEvent,'<tpAmb>2</tpAmb>')
+        &&str_contains($signedEvent,'e101101')&&preg_match('/^[0-9a-f]{64}$/Di',(string)($cr['fingerprint']??''))===1);
+    $eexpect('no secret material in the cancellation result',!str_contains(json_encode($cr),'PRIVATE KEY')&&!str_contains(json_encode($cr),$password));
+    foreach(['timeout'=>new \LibreCodeCoop\NfsePHP\Exception\NetworkException('timeout'),
+        'gateway 500'=>[500,'{}'],'gateway 409'=>[409,'{}'],'gateway 429'=>[429,'{}'],
+        'success flag false'=>[200,'{"sucesso":false}'],'2xx without success marker'=>[200,'{}'],'non-JSON 2xx'=>[200,'<html>']] as $label=>$answer){
+        $setWire([$answer,[200,'{"sucesso":true}']]);
+        $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
+        $eexpect('cancellation '.$label.' is uncertain with exactly one POST',($r['outcome']??null)==='uncertain'&&$fake->log===[$evPost]
+            &&count($fake->script)===1);
+    }
+    $setWire([[400,'{"erro":"x"}']]);
+    $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
+    $eexpect('definitive 400 cancellation is rejected',($r['outcome']??null)==='rejected'&&$fake->log===[$evPost]);
+    $setWire([[302,'{"sucesso":true}']]);
+    $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
+    $eexpect('3xx cancellation is never a final answer',($r['outcome']??null)==='uncertain'&&$fake->log===[$evPost]);
+    $setWire([[200,'{"sucesso":true}']]);
+    $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,static function(string $s):void{throw new \DomainException('submission_in_progress');});
+    $eexpect('failed evidence persistence blocks the cancellation wire',($r['outcome']??null)==='not_sent'&&$fake->log===[]);
+    $setWire([[200,'{"sucesso":true}']]);
+    $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'3','too short',$persist);
+    $eexpect('invalid reason code never reaches the wire',($r['outcome']??null)==='not_sent'&&$fake->log===[]);
+
+    // Gateway: read-only event and document lookups
+    $setWire([[200,$evJson($evXml)]]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('registered cancellation event found by GET only',($r['outcome']??null)==='registered'&&$r['xml']===$evXml&&$fake->log===[$evGet]);
+    $setWire([[404,'{}']]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('absent cancellation event is absent',($r['outcome']??null)==='absent'&&$fake->log===[$evGet]);
+    $setWire([[200,$evJson($evEvent('OTHERKEY0000001'))]]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('event for another access key is not accepted',($r['outcome']??null)==='uncertain'&&($r['code']??null)==='event_identity_mismatch'&&$r['xml']===null);
+    $setWire([[200,$evJson(str_replace('<nSeqEvento>1<','<nSeqEvento>2<',$evXml))]]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('event with another sequence is not a registered cancellation',($r['outcome']??null)==='uncertain'&&$r['xml']===null);
+    $setWire([[200,$evJson(str_replace('e101101','e101102',$evXml))]]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('event of another type is not a registered cancellation',($r['outcome']??null)==='uncertain'&&$r['xml']===null);
+    $setWire([[503,'{}']]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('failed event lookup is uncertain',($r['outcome']??null)==='uncertain');
+
+    // Service on the installed database: real state machine, synthetic scope doubles, fake wire
+    $edb=\OCP\Server::get(\OCP\IDBConnection::class);
+    $eint=\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT;
+    if(!class_exists('OCA\\LibreFinanceNfse\\Service\\DraftService')){
+        eval('namespace OCA\\LibreFinanceNfse\\Service; final class DraftService { public const MODULE="librefinance_nfse"; }');
+    }
+    $fin=new class{
+        public string $role='operator';
+        /** @var array<string,string> */ public array $companies=[];
+        public function requireModule(int $s,string $m,string $role='viewer'):void{
+            if($this->role==='none'){throw new \DomainException('space_not_found');}
+            if($role==='operator'&&$this->role!=='operator'){throw new \DomainException('permission_denied');}
+        }
+        public function requireCompanyCnpj(int $s,string $m,int $c,string $cnpj):void{
+            if(($this->companies[$s.':'.$c]??null)!==$cnpj){throw new \DomainException('company_not_found');}
+        }
+    };
+    $fin->companies[$id.':'.$cid]=$cnpj;
+    $sess=new class{
+        public ?string $uid='lfevtest';
+        public function getUser():?object{
+            $u=$this->uid;
+            return $u===null?null:new class($u){public function __construct(private string $u){}public function getUID():string{return $this->u;}};
+        }
+    };
+    $subRepo=new $srcls($edb);$evRepo=new $ercls($edb);
+    $matchRef=new \ReflectionMethod($escls,'eventMatches');
+    $matchRef->setAccessible(true);
+    $matcher=(new \ReflectionClass($escls))->newInstanceWithoutConstructor();
+    $eexpect('signed event is bound to the authorized reason code and text',
+        is_string($signedEvent)&&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'1',$reasonText)===true
+        &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'2',$reasonText)===false
+        &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'1',$reasonText.' & more')===false
+        &&$matchRef->invoke($matcher,str_replace($reasonText,'',(string)$signedEvent),$nfseKey,'1',$reasonText)===false);
+    $svc=new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger());
+    $svcOff=new $escls($fin,$subRepo,$evRepo,$emk(false,$fake),$sess,new \Psr\Log\NullLogger());
+    $fetch=static function(string $table,string $where,int $value) use ($edb,$eint):array{
+        $q=$edb->getQueryBuilder();
+        $q->select('*')->from($table)->where($q->expr()->eq($where,$q->createNamedParameter($value,$eint)))->orderBy('id','ASC');
+        return $q->executeQuery()->fetchAll();
+    };
+    $evt=static fn(string $outcome):array=>['space_id'=>$id,'company_id'=>$cid,'kind'=>'submit','attempt'=>1,'outcome'=>$outcome,
+        'http_status'=>null,'payload_sha256'=>null,'error_code'=>null,'created_by'=>'lfevtest'];
+    $submittable=['reserved','not_sent','absent_after_consult'];
+    $sid=0;
+    try{
+        // F1 baseline: a real signed submission whose POST timed out and was recorded as uncertain
+        $sub=$subRepo->reserve($id,$cid,$did,$hash,4,$rev,$cnpj,'restricted','20261020','lfevtest');
+        $sid=(int)$sub['id'];
+        $subRepo->transition($sid,$submittable,0,'signing',['unsigned_xml_sha256'=>hash('sha256','synthetic-unsigned')],1);
+        $sig=null;
+        $setWire([new \LibreCodeCoop\NfsePHP\Exception\NetworkException('timeout'),[201,$receiptJson]]);
+        $r0=$mk(true,$fake)->submit($sbind(),$mkDps($nbr),static function(string $signed) use ($subRepo,$sid,&$sig):void{
+            $sig=$signed;
+            if(!$subRepo->transition($sid,['signing'],1,'submitting',['signed_xml'=>$signed,'signed_xml_sha256'=>hash('sha256',$signed)])){
+                throw new \DomainException('submission_in_progress');
+            }
+        });
+        $subRepo->finalize($sid,['signing','submitting'],1,'uncertain',['error_code'=>'response_ambiguous'],null,$evt('uncertain'));
+        $m=[];
+        preg_match('/\bId="(DPS[0-9]{42})"/',(string)$sig,$m);
+        $dpsIdTest=$m[1]??('DPS'.str_repeat('0',42));
+        $dpsPath=substr($dpsIdTest,3);
+        $subRepo->bindDpsIdentity($sid,$dpsIdTest,hash('sha256','synthetic-unsigned'));
+        $eexpect('baseline: timed-out submit is uncertain with one POST and verifiable signed evidence',
+            ($r0['outcome']??null)==='uncertain'&&$fake->log===['POST /SefinNacional/nfse']&&$m!==[]&&is_string($sig)&&$verifySignature($sig));
+        $before=$subRepo->find($id,$cid,$did)??[];
+        $eexpect('baseline row is uncertain with a bound DPS identity',($before['status']??null)==='uncertain'&&($before['dps_id']??null)===$dpsIdTest);
+        $snapKeys=['id','space_id','company_id','draft_id','draft_request_hash','profile_revision','credential_revision','issuer_cnpj',
+            'environment','schema_release','dps_serie','dps_number','dps_id','unsigned_xml_sha256','signed_xml_sha256','signed_xml',
+            'created_by','created_at'];
+        $snapshot=static fn(array $row):array=>array_intersect_key($row,array_flip($snapKeys));
+        $nfseXml=$nfseXmlFor($dpsIdTest);
+        $docScript=[[200,''],[200,json_encode(['chaveAcesso'=>$nfseKey])],[200,$nfseJsonFor($nfseXml)]];
+        $docLog=['HEAD /SefinNacional/dps/'.$dpsPath,'GET /SefinNacional/dps/'.$dpsPath,'GET /SefinNacional/nfse/'.$nfseKey];
+
+        // Default-off and authorization gates: nothing reaches the wire
+        $setWire([[200,'']]);
+        $eexpect('service consultation is off by default',$scode(static fn()=>$svcOff->consult($id,$cid,$did))==='restricted_submission_disabled'&&$fake->log===[]);
+        $eexpect('service cancellation is off by default',
+            $scode(static fn()=>$svcOff->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem))==='restricted_submission_disabled'&&$fake->log===[]);
+        $cancelCode=static fn(array $over=[])=>$scode(static fn()=>$svc->cancel($id,$cid,$did,
+            $over['cnpj']??$cnpj,$over['env']??'restricted',array_key_exists('auth',$over)?$over['auth']:true,
+            $over['key']??$nfseKey,$over['rc']??'1',$over['reason']??$reasonText,$over['idem']??$eidem));
+        $eexpect('cancellation environment must be restricted',$cancelCode(['env'=>'production'])==='restricted_environment_required');
+        foreach(['string true'=>'true','one'=>1,'null'=>null] as $label=>$value){
+            $eexpect('service cancellation authorization literal true only: '.$label,$cancelCode(['auth'=>$value])==='explicit_authorization_required');
+        }
+        $eexpect('invalid reason code refused',$cancelCode(['rc'=>'3'])==='invalid_cancellation_reason');
+        $eexpect('too short reason refused',$cancelCode(['reason'=>'short'])==='invalid_cancellation_reason');
+        $eexpect('invalid idempotency key refused',$cancelCode(['idem'=>'x'])==='invalid_idempotency_key');
+        $eexpect('invalid access key shape refused',$cancelCode(['key'=>'../x'])==='invalid_access_key');
+        $eexpect('issuer other than the registered company refused',$cancelCode(['cnpj'=>'11222333000181'])==='company_not_found');
+        $eexpect('cancellation refused while the document is not accepted',$cancelCode()==='submission_not_accepted');
+        $eexpect('validation failures never reached the wire or reserved a cancellation',$fake->log===[]&&$fetch('lfn_fiscal_cancellations','submission_id',$sid)===[]);
+
+        // Denied foreign scopes and roles
+        $fin->role='viewer';
+        $eexpect('viewer may read the evidence projection',$scode(static fn()=>$svc->show($id,$cid,$did))==='none');
+        $eexpect('viewer cannot download artifacts',$scode(static fn()=>$svc->artifact($id,$cid,$did,1))==='permission_denied');
+        $eexpect('viewer cannot consult',$scode(static fn()=>$svc->consult($id,$cid,$did))==='permission_denied');
+        $eexpect('viewer cannot cancel',$cancelCode()==='permission_denied');
+        $fin->role='none';
+        $eexpect('outsider cannot read, consult or cancel',$scode(static fn()=>$svc->show($id,$cid,$did))==='space_not_found'
+            &&$scode(static fn()=>$svc->consult($id,$cid,$did))==='space_not_found'&&$cancelCode()==='space_not_found');
+        $fin->role='operator';
+        $eexpect('foreign company cannot consult or cancel',$scode(static fn()=>$svc->consult($id,$cid+1,$did))==='draft_not_found'
+            &&$scode(static fn()=>$svc->show($id,$cid+1,$did))==='draft_not_found');
+        $fin->companies[$id.':'.($cid+1)]=$cnpj;
+        $eexpect('a draft is never reachable through another company or workspace',
+            $scode(static fn()=>$svc->consult($id,$cid+1,$did))==='draft_not_found'
+            &&$scode(static fn()=>$svc->artifact($id+1,$cid,$did,1))==='draft_not_found'
+            &&$scode(static fn()=>$svc->show($id+1,$cid,$did))==='draft_not_found');
+        $sess->uid=null;
+        $eexpect('unauthenticated consultation refused',$scode(static fn()=>$svc->consult($id,$cid,$did))==='authentication_required');
+        $sess->uid='lfevtest';
+        $eexpect('denied scopes never reached the wire',$fake->log===[]);
+
+        // Consultation before any retry: absent -> void by ambiguity -> evidence mismatch -> authoritative
+        $setWire([[404,'']]);
+        $c1=$svc->consult($id,$cid,$did);
+        $eexpect('absent DPS found by HEAD only and recorded without any POST',
+            $fake->log===['HEAD /SefinNacional/dps/'.$dpsPath]&&($c1['submission']['status']??null)==='absent_after_consult'
+            &&($c1['document']['outcome']??null)==='absent');
+        $setWire([[200,''],[200,json_encode(['chaveAcesso'=>$nfseKey])],
+            [200,'{"chaveAcesso":"OTHERKEY0002","nNFSe":"1","dataHoraProcessamento":"2026-11-20T10:00:00-03:00"}']]);
+        $c2=$svc->consult($id,$cid,$did);
+        $eexpect('ambiguous consultation voids the earlier absence and never POSTs',
+            ($c2['submission']['status']??null)==='uncertain'&&($c2['document']['code']??null)==='access_key_mismatch'
+            &&!in_array('POST /SefinNacional/nfse',$fake->log,true));
+        $other=$nfseXmlFor('DPS'.str_repeat('9',42));
+        $setWire([[200,''],[200,json_encode(['chaveAcesso'=>$nfseKey])],[200,$nfseJsonFor($other)]]);
+        $c3=$svc->consult($id,$cid,$did);
+        $eexpect('XML of another DPS is never preserved as evidence of this document',
+            ($c3['document']['code']??null)==='artifact_identity_mismatch'&&($c3['submission']['status']??null)==='uncertain'
+            &&$fetch('lfn_fiscal_artifacts','submission_id',$sid)===[]);
+        $setWire($docScript);
+        $c4=$svc->consult($id,$cid,$did);
+        $eexpect('authoritative receipt resolves the ambiguous submission without reissuing',
+            ($c4['submission']['status']??null)==='accepted'&&($c4['submission']['accessKey']??null)===$nfseKey
+            &&($c4['submission']['nfseNumber']??null)==='77'&&$fake->log===$docLog);
+        $after=$subRepo->find($id,$cid,$did)??[];
+        $eexpect('historical submission identity, DPS and signed evidence are preserved',
+            $snapshot($after)===$snapshot($before)&&$verifySignature((string)$after['signed_xml'])
+            &&hash('sha256',(string)$after['signed_xml'])===$after['signed_xml_sha256']);
+        $arts=$fetch('lfn_fiscal_artifacts','submission_id',$sid);
+        $xmlArt=array_values(array_filter($arts,static fn(array $x):bool=>$x['kind']==='nfse_xml'))[0]??[];
+        $eexpect('authoritative NFS-e XML is preserved with its exact hash, linked and identity verified',
+            $xmlArt!==[]&&$xmlArt['sha256']===hash('sha256',$nfseXml)&&(int)$xmlArt['size_bytes']===strlen($nfseXml)
+            &&base64_decode((string)$xmlArt['content_b64'],true)===$nfseXml&&(int)$xmlArt['identity_verified']===1
+            &&(int)$xmlArt['draft_id']===$did&&(int)$xmlArt['space_id']===$id&&(int)$xmlArt['company_id']===$cid);
+        $eexpect('printable document is either a real PDF or an explicit unavailable code',
+            (($c4['document']['printableAvailable']??false)===true&&$fetch('lfn_fiscal_artifacts','submission_id',$sid)!==[]
+                &&array_values(array_filter($arts,static fn(array $x):bool=>$x['kind']==='danfse_pdf'
+                    &&str_starts_with((string)base64_decode((string)$x['content_b64']),'%PDF')))!==[])
+            ||(($c4['document']['printableAvailable']??true)===false&&($c4['document']['printableCode']??null)==='danfse_unavailable'));
+        if(!$evRepo->hasArtifact($sid,'danfse_pdf')){
+            // Environment-qualified: the pinned renderer did not produce a PDF for the synthetic XML,
+            // so a labelled synthetic document stands in only to keep the later steps deterministic.
+            $evRepo->addArtifact(['submission_id'=>$sid,'space_id'=>$id,'company_id'=>$cid,'draft_id'=>$did,'kind'=>'danfse_pdf',
+                'media_type'=>'application/pdf','content'=>"%PDF-1.4\n% synthetic stand-in\n",'identity_verified'=>0,
+                'source'=>'consult','created_by'=>'lfevtest']);
+        }
+        $setWire($docScript);
+        $c5=$svc->consult($id,$cid,$did);
+        $eexpect('repeated consultation never duplicates immutable artifacts',
+            count(array_filter($fetch('lfn_fiscal_artifacts','submission_id',$sid),static fn(array $x):bool=>$x['kind']==='nfse_xml'))===1
+            &&($c5['submission']['status']??null)==='accepted');
+        $eexpect('consultation never POSTs',!in_array('POST /SefinNacional/nfse',$fake->log,true));
+
+        // Authorized retrieval and integrity
+        $show=$svc->show($id,$cid,$did);
+        $kinds=array_column($show['artifacts'],'kind');
+        $eexpect('projection lists artifact metadata and no content, secrets or raw bodies',
+            in_array('nfse_xml',$kinds,true)&&!str_contains(json_encode($show),'contentBase64')&&!str_contains(json_encode($show),'PRIVATE KEY')
+            &&!str_contains(json_encode($show),base64_encode($nfseXml))&&($show['productionFiscalValidity']??true)===false
+            &&($show['officialSchemaVerified']??true)===false&&array_key_exists('authorizationStatus',$show)&&$show['authorizationStatus']===null);
+        $xmlId=(int)$xmlArt['id'];
+        $got=$svc->artifact($id,$cid,$did,$xmlId)['artifact'];
+        $eexpect('authorized artifact retrieval returns the exact bytes and hash',
+            base64_decode($got['contentBase64'],true)===$nfseXml&&$got['sha256']===hash('sha256',$nfseXml)&&$got['kind']==='nfse_xml');
+        $dupArt=$evRepo->addArtifact(['submission_id'=>$sid,'space_id'=>$id,'company_id'=>$cid,'draft_id'=>$did,'kind'=>'nfse_xml',
+            'media_type'=>'application/xml','content'=>$nfseXml,'identity_verified'=>1,'source'=>'consult','created_by'=>'lfevtest']);
+        $eexpect('storing the same bytes again is idempotent and returns the original artifact',
+            $dupArt['created']===false&&$dupArt['id']===$xmlId);
+        $eexpect('unknown artifact refused',$scode(static fn()=>$svc->artifact($id,$cid,$did,99999999))==='artifact_not_found');
+        $eexpect('artifact is not reachable through another draft scope',$scode(static fn()=>$svc->artifact($id,$cid,$did+1000000,$xmlId))==='draft_not_found');
+        $tamper=$edb->getQueryBuilder();
+        $tamper->update('lfn_fiscal_artifacts')->set('content_b64',$tamper->createNamedParameter(base64_encode('tampered')))
+            ->where($tamper->expr()->eq('id',$tamper->createNamedParameter($xmlId,$eint)))->executeStatement();
+        $eexpect('tampered stored artifact fails the integrity check',$scode(static fn()=>$svc->artifact($id,$cid,$did,$xmlId))==='artifact_integrity_failed');
+        $restore=$edb->getQueryBuilder();
+        $restore->update('lfn_fiscal_artifacts')->set('content_b64',$restore->createNamedParameter(base64_encode($nfseXml)))
+            ->where($restore->expr()->eq('id',$restore->createNamedParameter($xmlId,$eint)))->executeStatement();
+        unset($fin->companies[$id.':'.$cid]);
+        $eexpect('artifact download also requires the active issuer company identity',
+            $scode(static fn()=>$svc->artifact($id,$cid,$did,$xmlId))==='company_not_found');
+        $fin->companies[$id.':'.$cid]=$cnpj;
+        $eexpect('restored artifact verifies again',($svc->artifact($id,$cid,$did,$xmlId)['artifact']['sha256']??null)===hash('sha256',$nfseXml));
+
+        // Cancellation: explicit authorization, idempotency, ambiguity, consultation, never reissue
+        $fake->log=[];
+        $eexpect('cancellation of another access key refused',$cancelCode(['key'=>'WRONGKEY0000001'])==='access_key_mismatch'&&$fake->log===[]);
+        $provision(['status'=>'revoked']);
+        $setWire([[200,'{"sucesso":true}']]);
+        $k1=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem);
+        $provision();
+        $eexpect('revoked credential records not_sent before any wire and keeps the retry open',
+            ($k1['cancellation']['status']??null)==='not_sent'&&($k1['cancellation']['errorCode']??null)==='credential_revoked'
+            &&($k1['cancellation']['retryAllowed']??null)===true&&$fake->log===[]&&($k1['cancellation']['attempts']??0)===1);
+        $setWire([new \LibreCodeCoop\NfsePHP\Exception\NetworkException('timeout'),[200,'{"sucesso":true}']]);
+        $k2=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem);
+        $eexpect('timed-out cancellation is uncertain with exactly one POST and requires consultation',
+            ($k2['cancellation']['status']??null)==='uncertain'&&$fake->log===[$evPost]&&count($fake->script)===1
+            &&($k2['cancellation']['consultationRequired']??null)===true&&($k2['cancellation']['attempts']??0)===2&&($k2['recorded']??null)===true);
+        $crow=$evRepo->findCancellation($id,$cid,$did)??[];
+        $eexpect('signed cancellation event evidence is persisted with its hash and verifies',
+            is_string($crow['signed_event_xml']??null)&&hash('sha256',(string)$crow['signed_event_xml'])===($crow['signed_event_sha256']??'')
+            &&$verifySignature((string)$crow['signed_event_xml'])&&str_contains((string)$crow['signed_event_xml'],'<chNFSe>'.$nfseKey.'</chNFSe>')
+            &&($k2['cancellation']['signedEventSha256']??null)===$crow['signed_event_sha256']);
+        $eexpect('replay of an ambiguous cancellation requires consultation and never re-POSTs',
+            $cancelCode()==='consultation_required'&&$fake->log===[$evPost]&&count($fake->script)===1);
+        $eexpect('another idempotency key or reason cannot create a second cancellation',
+            $cancelCode(['idem'=>'another-synthetic-key-9'])==='cancellation_conflict'
+            &&$cancelCode(['reason'=>'A different synthetic cancellation reason'])==='cancellation_conflict'
+            &&count($fetch('lfn_fiscal_cancellations','submission_id',$sid))===1&&$fake->log===[$evPost]);
+        $setWire([[404,'{}']]);
+        $k3=$svc->consult($id,$cid,$did);
+        $eexpect('consultation of an absent cancellation event reopens only a fenced retry, without POST',
+            $fake->log===[$evGet]&&($k3['cancellation']['status']??null)==='absent_after_consult'
+            &&($k3['cancelConsultation']['outcome']??null)==='absent'&&($k3['cancellation']['retryAllowed']??null)===true);
+        $setWire([[200,'{"sucesso":true}']]);
+        $k4=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem);
+        $eexpect('explicit retry after consultation registers the cancellation under a new attempt',
+            ($k4['cancellation']['status']??null)==='registered'&&$fake->log===[$evPost]&&($k4['cancellation']['attempts']??0)===3);
+        $eexpect('stale attempt cannot rewrite the registered cancellation',
+            $evRepo->transition((int)$k4['cancellation']['id'],['uncertain','absent_after_consult'],2,'absent_after_consult')===false
+            &&($evRepo->findCancellation($id,$cid,$did)['status']??null)==='registered');
+        $setWire([[200,'{"sucesso":true}'],[200,'{"sucesso":true}']]);
+        $k5=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem);
+        $eexpect('idempotent replay of a registered cancellation returns it without any POST',
+            ($k5['replayed']??null)===true&&($k5['submitted']??null)===false&&($k5['cancellation']['status']??null)==='registered'
+            &&$fake->log===[]&&count($fake->script)===2);
+        $reqArt=array_values(array_filter($fetch('lfn_fiscal_artifacts','submission_id',$sid),static fn(array $x):bool=>$x['kind']==='cancellation_request_xml'))[0]??[];
+        $reqXml=(string)base64_decode((string)($reqArt['content_b64']??''),true);
+        $eexpect('signed cancellation request is preserved with exact hash and a valid signature',
+            $reqArt!==[]&&$reqArt['sha256']===hash('sha256',$reqXml)&&$verifySignature($reqXml)
+            &&str_contains($reqXml,'<chNFSe>'.$nfseKey.'</chNFSe>'));
+        $setWire([[200,$evJson($evXml)]]);
+        $k6=$svc->consult($id,$cid,$did);
+        $evArt=array_values(array_filter($fetch('lfn_fiscal_artifacts','submission_id',$sid),static fn(array $x):bool=>$x['kind']==='cancellation_event_xml'))[0]??[];
+        $eexpect('consultation preserves the authoritative cancellation event evidence',
+            $fake->log===[$evGet]&&$evArt!==[]&&$evArt['sha256']===hash('sha256',$evXml)&&($k6['cancellation']['status']??null)==='registered'
+            &&(int)($k6['cancelConsultation']['artifactId']??0)===(int)$evArt['id']);
+        $setWire([[200,$evJson($evXml)]]);
+        $k7=$svc->consult($id,$cid,$did);
+        $eexpect('a complete registered cancellation is not consulted again',$fake->log===[]&&($k7['cancelConsultation']['consulted']??true)===false);
+        $dropReq=$edb->getQueryBuilder();
+        $dropReq->delete('lfn_fiscal_artifacts')->where($dropReq->expr()->eq('submission_id',$dropReq->createNamedParameter($sid,$eint)))
+            ->andWhere($dropReq->expr()->eq('kind',$dropReq->createNamedParameter('cancellation_request_xml')))->executeStatement();
+        $setWire([]);
+        $svc->consult($id,$cid,$did);
+        $svc->consult($id,$cid,$did);
+        $reqAgain=array_values(array_filter($fetch('lfn_fiscal_artifacts','submission_id',$sid),static fn(array $x):bool=>$x['kind']==='cancellation_request_xml'));
+        $eexpect('consultation of a registered cancellation publishes the signed request once, matching its digest',
+            count($reqAgain)===1&&$reqAgain[0]['sha256']===($evRepo->findCancellation($id,$cid,$did)['signed_event_sha256']??null)&&$fake->log===[]);
+        $eexpect('duplicate prevention: one cancellation row and one reservation identity per document',
+            count($fetch('lfn_fiscal_cancellations','submission_id',$sid))===1
+            &&(int)$evRepo->reserveCancellation($after,hash('sha256',$eidem),hash('sha256','x'),'1',$reasonText,'lfevtest')['id']===(int)$crow['id']);
+        $foreign=['id'=>$sid+1000000,'space_id'=>$id,'company_id'=>$cid,'draft_id'=>$did+1000000,'access_key'=>$nfseKey];
+        $eexpect('an idempotency key cannot be reused for another document in the same scope',
+            $scode(static fn()=>$evRepo->reserveCancellation($foreign,hash('sha256',$eidem),hash('sha256','y'),'1',$reasonText,'lfevtest'))==='idempotency_key_conflict'
+            &&$fetch('lfn_fiscal_cancellations','submission_id',$sid+1000000)===[]);
+        $final=$subRepo->find($id,$cid,$did)??[];
+        $eexpect('cancellation never changed or reissued the original submission',
+            $snapshot($final)===$snapshot($before)&&($final['status']??null)==='accepted'&&(int)$final['attempts']===(int)$after['attempts']
+            &&count($fetch('lfn_submissions','space_id',$id))===1);
+        $eexpect('audit events recorded for consultation and cancellation',count(array_filter($fetch('lfn_submission_events','submission_id',$sid),
+            static fn(array $x):bool=>str_starts_with((string)$x['kind'],'evi_')))>=6);
+        $last=$svc->show($id,$cid,$did);
+        $eexpect('final projection exposes cancellation state and hashes only',($last['cancellation']['status']??null)==='registered'
+            &&($last['cancellation']['eventType']??null)===101101&&!str_contains(json_encode($last),'signed_event_xml')
+            &&!str_contains(json_encode($last),'response_body'));
+        $eexpect('no credential files remain in the temporary area after evidence work',
+            glob(sys_get_temp_dir().'/lfn-evi-*')===[]&&glob(sys_get_temp_dir().'/lfn-sub-*')===[]);
+    }finally{
+        foreach(['lfn_fiscal_artifacts','lfn_fiscal_cancellations','lfn_submission_events','lfn_submissions'] as $table){
+            $q=$edb->getQueryBuilder();
+            $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$eint)))->executeStatement();
+        }
+    }
+    $eexpect('all issue-specific evidence assertions executed',$evidenceChecks>=60);
 }finally{
     if(is_dir($rootDir)){
         $it=new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($rootDir,\FilesystemIterator::SKIP_DOTS),
@@ -783,4 +1265,5 @@ PHP;
 }
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
+if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
 $t->finish();

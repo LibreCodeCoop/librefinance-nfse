@@ -33,8 +33,26 @@ final class DpsPreparationService {
         'credential_binding_unresolved', 'official_schema_unverified',
         'municipality_catalog_unverified', 'service_catalog_unverified'];
 
+    private ?DpsData $lastDps = null;
+
     public function __construct(private FinanceApi $finance, private IDBConnection $db,
         private IssuerProfileService $profiles) {}
+
+    /**
+     * Same validation as prepare(), additionally handing the validated DpsData
+     * to the in-process submission service (never serialized or returned by HTTP).
+     * @param array<string,mixed> $facts
+     * @return array{0:array<string,mixed>,1:?DpsData}
+     */
+    public function prepareForSubmission(int $spaceId, int $companyId, int $draftId, string $issuerCnpj,
+        string $expectedRequestHash, int $expectedProfileRevision, string $environment,
+        string $schemaRelease, string $fiscalDate, array $facts, string $reservedDpsNumber = ''): array {
+        $result = $this->prepare($spaceId, $companyId, $draftId, $issuerCnpj, $expectedRequestHash,
+            $expectedProfileRevision, $environment, $schemaRelease, $fiscalDate, $facts, $reservedDpsNumber);
+        $dps = ($result['prepared'] ?? false) === true ? $this->lastDps : null;
+        $this->lastDps = null;
+        return [$result, $dps];
+    }
 
     /**
      * @param array<string,mixed> $facts
@@ -42,7 +60,8 @@ final class DpsPreparationService {
      */
     public function prepare(int $spaceId, int $companyId, int $draftId, string $issuerCnpj,
         string $expectedRequestHash, int $expectedProfileRevision, string $environment,
-        string $schemaRelease, string $fiscalDate, array $facts): array {
+        string $schemaRelease, string $fiscalDate, array $facts, string $reservedDpsNumber = ''): array {
+        $this->lastDps = null;
         $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId,
             (string)preg_replace('/\D+/', '', $issuerCnpj));
@@ -109,7 +128,7 @@ final class DpsPreparationService {
 
         $dps = null;
         if ($profile !== null) {
-            [$factCodes, $dps] = $this->buildData($draft, $profile, $facts, $env);
+            [$factCodes, $dps] = $this->buildData($draft, $profile, $facts, $env, $reservedDpsNumber);
             $codes = array_merge($codes, $factCodes);
         }
         $codes = array_values(array_unique($codes));
@@ -127,6 +146,7 @@ final class DpsPreparationService {
             return $this->blocked(['dps_schema_invalid'],
                 array_map(static fn(string $m): string => mb_substr($m, 0, 300), array_slice($errors, 0, 10)));
         }
+        $this->lastDps = $dps;
         return [
             'prepared' => true,
             'binding' => ['spaceId' => $spaceId, 'companyId' => $companyId, 'draftId' => $draftId,
@@ -246,7 +266,7 @@ final class DpsPreparationService {
      * @param array<string,mixed> $facts @param array{0:int,1:string,2:string}|null $env
      * @return array{0:list<string>,1:?DpsData}
      */
-    private function buildData(array $draft, array $profile, array $facts, ?array $env): array {
+    private function buildData(array $draft, array $profile, array $facts, ?array $env, string $dpsNumber = ''): array {
         $codes = [];
         $nationalCode = self::str($facts['nationalTaxCode'] ?? null);
         if (!preg_match('/^[0-9]{6}$/D', $nationalCode)) {
@@ -359,6 +379,8 @@ final class DpsPreparationService {
             prestadorInscricaoMunicipal: (string)($profile['municipalRegistration'] ?? ''),
             tipoAmbiente: $env[0],
             versaoAplicativo: 'librefinance-nfse',
+            // Only a number reserved by the submission service replaces the library default.
+            numeroDps: preg_match('/^[1-9][0-9]{0,14}$/D', $dpsNumber) === 1 ? $dpsNumber : '1',
             dataCompetencia: (string)$draft['competence'],
             codigoTributacaoNacional: $nationalCode,
             documentoTomador: (string)$doc,

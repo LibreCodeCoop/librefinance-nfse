@@ -1,0 +1,88 @@
+<!--
+SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+# Restricted-environment submission (API only, off by default)
+
+Version 0.4.0 adds a durable, auditable submission of an already prepared DPS to
+the **restricted production environment** (`producao restrita`) of the national
+NFS-e gateway. It is not a production issuance feature, makes no claim of
+official authorization or official schema compatibility, and has no UI.
+
+## Routes (all under `/api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}`)
+
+| Route | Role | Purpose |
+|---|---|---|
+| `POST /submit-restricted` | operator | validate, reserve the DPS identity, sign, submit once |
+| `GET /submission-status` | viewer | safe projection of the latest submission |
+| `POST /consult-submission` | operator | read-only recovery by DPS identity |
+
+`submit-restricted` takes the same inputs as `prepare-dps` (`issuerCnpj`,
+`expectedRequestHash`, `expectedProfileRevision`, `fiscalDate`, `facts`) plus
+`environment` (must be exactly `restricted`) and
+`authorizeRestrictedSubmission` (must be `true`). There is no endpoint, host,
+credential path or schema release parameter: the host is the fixed official
+restricted host and the schema release is the one pinned for that environment.
+
+## Gates, in order
+
+1. Core authorization (`requireModule` operator) and company/CNPJ binding
+   (`requireCompanyCnpj`); foreign or inactive scopes fail closed.
+2. Trusted server-owned opt-in: system value
+   `librefinance_nfse_restricted_submission` must be boolean `true`. Default off
+   (`restricted_submission_disabled`, HTTP 403). A request cannot enable it.
+3. Explicit `restricted` environment and explicit request authorization.
+4. Offline validation by `DpsPreparationService` (no writes, no credentials).
+5. Durable reservation in `lfn_submissions` (unique per space/company/draft
+   revision, unique DPS number per issuer, unique DPS id) **before** any
+   credential lookup or network use.
+6. Credential access only through the existing `FiscalCredentialResolver`, bound
+   to the immutable issuer profile revision and credential revision stored at
+   reservation. Secrets are never stored, returned or logged; the pinned signer
+   and TLS transport need short-lived `0600` files in a private `0700`
+   directory, which are overwritten and removed before returning.
+7. Signing with the pinned `nfse-php` `DpsSigner`; the signed XML and its SHA-256
+   are persisted and the row moves to `submitting` **before** the request.
+8. One `POST /nfse` through the guarded transport (restricted host and fixed
+   paths only). The raw response hash, status and bounded body are persisted.
+
+## Status model
+
+`reserved` -> `signing` -> `submitting` -> `accepted` | `rejected` | `uncertain`;
+`not_sent` (nothing reached the wire, safe to retry); `absent_after_consult`
+(consultation found no DPS).
+
+* Timeouts, transport failures, unreadable or incomplete 2xx bodies, 5xx and
+  408/409/425/429 are `uncertain`. Other 4xx are `rejected` (terminal for that
+  draft revision).
+* A POST is **never** repeated automatically. From `signing`, `submitting` or
+  `uncertain` another submit returns `consultation_required` (409).
+* `consult-submission` uses only `HEAD /dps/{id}` then `GET /dps/{id}` and
+  `GET /nfse/{key}`. If the DPS exists the authoritative receipt is recorded
+  (`accepted`); if absent the row becomes `absent_after_consult`, and only then
+  may an operator explicitly submit again with the **same** DPS identity.
+  Absence is a point-in-time observation, not proof the first POST failed.
+* Each submit and consult appends a row to `lfn_submission_events`.
+
+`accepted` only means a complete receipt was returned by the restricted
+gateway. `productionFiscalValidity` is always `false` and `authorizationStatus`
+is always `null`.
+
+## Known gaps and non-claims
+
+* The pinned library signs with RSA-SHA1 enveloped XML-DSig. Whether this matches
+  the current official requirement is **unverified**; `officialSchemaVerified`
+  stays `false` and offline XSD validation is not official compatibility.
+* Cancellation (F2) and artifact retrieval/hash verification are not part of this
+  slice; no cancellation route exists.
+* The guarded transport relies on the pinned `NativeStreamTransport` for TLS
+  verification and redirect behaviour; this was not independently audited here.
+* The ISSQN/regime facts come only from the explicit profile; none is invented.
+
+## Testing and qualification
+
+Automated tests use a synthetic certificate and a controlled fake transport and
+never contact a gateway. Qualification against the real restricted environment
+requires separate written authorization, an administrator-provisioned
+certificate and the opt-in above, and must be run manually with synthetic
+fiscal data only. It is not part of this repository's automated checks.

@@ -1,0 +1,292 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+namespace OCA\LibreFinanceNfse\Service;
+
+use DomainException;
+use OCA\LibreFinance\PublicAPI\FinanceApi;
+use OCP\IUserSession;
+use Psr\Log\LoggerInterface;
+
+/**
+ * Restricted-environment (producao restrita) submission of a prepared DPS.
+ * Default OFF (trusted, server-owned opt-in). Nothing here asserts official
+ * authorization or schema compatibility: an "accepted" status only records that
+ * the restricted gateway returned a complete receipt, which has no production
+ * fiscal validity.
+ *
+ * Order of effects: core authorization and company/CNPJ binding -> opt-in and
+ * explicit request authorization -> offline validation (no writes) -> durable
+ * reservation of the DPS identity -> credential lookup -> signing (evidence
+ * persisted) -> network. Unknown outcomes stay "uncertain"; a POST is never
+ * repeated automatically and any further attempt requires a prior consultation
+ * by DPS identity that found the DPS absent.
+ */
+final class FiscalSubmissionService {
+    public const ENVIRONMENT = 'restricted';
+    public const SCHEMA_RELEASE = '20261020';
+    /** Statuses from which an explicit operator submit may proceed. */
+    public const SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
+    /** Statuses whose real outcome is unknown: only consultation may resolve them. */
+    public const AMBIGUOUS = ['signing', 'submitting', 'uncertain'];
+    public const CONSULTABLE = ['signing', 'submitting', 'uncertain', 'absent_after_consult'];
+
+    public function __construct(private FinanceApi $finance, private IssuerProfileService $profiles,
+        private DpsPreparationService $preparation, private FiscalSubmissionRepository $repo,
+        private FiscalSubmissionGateway $gateway, private IUserSession $session,
+        private LoggerInterface $logger) {}
+
+    /**
+     * @param array<string,mixed> $facts
+     * @return array<string,mixed>
+     */
+    public function submit(int $spaceId, int $companyId, int $draftId, string $issuerCnpj, string $environment,
+        bool $authorized, string $expectedRequestHash, int $expectedProfileRevision, string $fiscalDate,
+        array $facts): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
+        $uid = $this->uid();
+        if (!$this->gateway->enabled()) {
+            throw new DomainException('restricted_submission_disabled');
+        }
+        if ($environment !== self::ENVIRONMENT) {
+            throw new DomainException('restricted_environment_required');
+        }
+        if ($authorized !== true) {
+            throw new DomainException('explicit_authorization_required');
+        }
+
+        $existing = $expectedRequestHash === '' ? null
+            : $this->repo->find($spaceId, $companyId, $draftId, $expectedRequestHash);
+        if ($existing !== null) {
+            $status = (string)$existing['status'];
+            if (in_array($status, self::AMBIGUOUS, true)) {
+                throw new DomainException('consultation_required');
+            }
+            if (!in_array($status, self::SUBMITTABLE, true)) {
+                // accepted / rejected: terminal for this immutable draft revision.
+                return ['submission' => $this->present($existing), 'replayed' => true, 'submitted' => false];
+            }
+        }
+
+        // Offline validation first: no reservation, credential or network on failure.
+        [$pre] = $this->preparation->prepareForSubmission($spaceId, $companyId, $draftId, $cnpj,
+            $expectedRequestHash, $expectedProfileRevision, self::ENVIRONMENT, self::SCHEMA_RELEASE,
+            $fiscalDate, $facts);
+        if (($pre['prepared'] ?? false) !== true) {
+            return $pre + ['submitted' => false];
+        }
+        $profile = $this->profiles->get($spaceId, $companyId, $cnpj)['profile'];
+        if ($profile === null || (int)$profile['revision'] !== $expectedProfileRevision) {
+            throw new DomainException('stale_profile_revision');
+        }
+        try {
+            $binding = FiscalCredentialBinding::fromReference((string)$profile['credentialRef'], $spaceId,
+                $companyId, $cnpj, self::ENVIRONMENT, 'dps-signing', (int)$profile['revision']);
+        } catch (FiscalCredentialException $e) {
+            return ['prepared' => false, 'submitted' => false, 'error' => $e->getMessage(),
+                'codes' => [$e->getMessage()], 'authorizationStatus' => null, 'emissionAvailable' => false];
+        }
+
+        $row = $existing ?? $this->repo->reserve($spaceId, $companyId, $draftId, $expectedRequestHash,
+            (int)$profile['revision'], $binding->credentialRevision, $cnpj, self::ENVIRONMENT,
+            self::SCHEMA_RELEASE, $uid);
+        $id = (int)$row['id'];
+        if ((int)$row['profile_revision'] !== (int)$profile['revision']
+            || (string)$row['credential_revision'] !== $binding->credentialRevision) {
+            throw new DomainException('stale_profile_revision');
+        }
+        if (!in_array((string)$row['status'], self::SUBMITTABLE, true)) {
+            throw new DomainException('submission_in_progress');
+        }
+
+        [$final, $dps] = $this->preparation->prepareForSubmission($spaceId, $companyId, $draftId, $cnpj,
+            $expectedRequestHash, $expectedProfileRevision, self::ENVIRONMENT, self::SCHEMA_RELEASE,
+            $fiscalDate, $facts, (string)$row['dps_number']);
+        if (($final['prepared'] ?? false) !== true || $dps === null) {
+            return $final + ['submitted' => false];
+        }
+        $dpsId = $this->dpsId((string)$final['xml']);
+        if ($dpsId === null) {
+            throw new DomainException('dps_identity_unavailable');
+        }
+        if ($row['dps_id'] === null) {
+            $this->repo->bindDpsIdentity($id, $dpsId, (string)$final['xmlSha256']);
+        } elseif ((string)$row['dps_id'] !== $dpsId) {
+            throw new DomainException('dps_identity_mismatch');
+        }
+
+        // Atomic claim: exactly one caller proceeds; also counts the attempt.
+        if (!$this->repo->transition($id, self::SUBMITTABLE, 'signing', ['error_code' => null], true)) {
+            throw new DomainException('submission_in_progress');
+        }
+        $attempt = (int)$row['attempts'] + 1;
+
+        $before = function (string $signed) use ($id, $dpsId, $final): void {
+            if ($this->dpsId($signed) !== $dpsId || !str_contains($signed, '<tpAmb>2</tpAmb>')) {
+                throw new DomainException('dps_identity_mismatch');
+            }
+            // Evidence first, wire second: 'submitting' is persisted before any I/O.
+            if (!$this->repo->transition($id, ['signing'], 'submitting', [
+                'signed_xml' => $signed, 'signed_xml_sha256' => hash('sha256', $signed)])) {
+                throw new DomainException('submission_in_progress');
+            }
+        };
+        try {
+            $out = $this->gateway->submit($binding, $dps, $before);
+        } catch (FiscalCredentialException $e) {
+            $out = ['outcome' => 'not_sent', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
+                'responseSha256' => null, 'responseBody' => null, 'signedXml' => null, 'fingerprint' => null];
+        }
+        $this->record($row, $id, 'submit', $attempt, $out, $uid, ['signing', 'submitting']);
+        $row = $this->repo->find($spaceId, $companyId, $draftId, $expectedRequestHash) ?? $row;
+        return ['submission' => $this->present($row), 'replayed' => false, 'submitted' => true];
+    }
+
+    /** @return array<string,mixed> */
+    public function status(int $spaceId, int $companyId, int $draftId): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE);
+        $draft = $this->repo->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        // Read-only projection for viewers: company resolution is an operator capability
+        // in the core API, so identity is bound by the (space, company, draft) scoped
+        // lookups above and below instead; a foreign company or draft yields draft_not_found.
+        $row = $this->repo->find($spaceId, $companyId, $draftId);
+        return ['submission' => $row === null ? null : $this->present($row),
+            'restrictedSubmissionEnabled' => $this->gateway->enabled()];
+    }
+
+    /** @return array<string,mixed> */
+    public function consult(int $spaceId, int $companyId, int $draftId): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $draft = $this->repo->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, (string)$draft['issuer_cnpj']);
+        $uid = $this->uid();
+        if (!$this->gateway->enabled()) {
+            throw new DomainException('restricted_submission_disabled');
+        }
+        $row = $this->repo->find($spaceId, $companyId, $draftId);
+        if ($row === null) {
+            throw new DomainException('submission_not_found');
+        }
+        if (!in_array((string)$row['status'], self::CONSULTABLE, true) || $row['dps_id'] === null) {
+            throw new DomainException('consultation_not_applicable');
+        }
+        $id = (int)$row['id'];
+        // The immutable binding stored at reservation, never the latest profile.
+        try {
+            $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'],
+                self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+            $out = $this->gateway->consult($binding, (string)$row['dps_id']);
+        } catch (FiscalCredentialException $e) {
+            $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
+                'responseSha256' => null, 'responseBody' => null];
+        }
+        $this->record($row, $id, 'consult', (int)$row['attempts'], $out, $uid, self::CONSULTABLE);
+        return ['submission' => $this->present($this->repo->find($spaceId, $companyId, $draftId) ?? $row),
+            'consulted' => true];
+    }
+
+    /**
+     * Persists one outcome (compare-and-set) and an append-only evidence event.
+     * @param array<string,mixed> $row @param array<string,mixed> $out @param list<string> $from
+     */
+    private function record(array $row, int $id, string $kind, int $attempt, array $out, string $uid, array $from): void {
+        $outcome = (string)$out['outcome'];
+        $fields = ['http_status' => $out['httpStatus'] ?? null, 'response_sha256' => $out['responseSha256'] ?? null,
+            'response_body' => $out['responseBody'] ?? null, 'error_code' => $out['code'] ?? null];
+        if (is_string($out['fingerprint'] ?? null)) {
+            $fields['certificate_fingerprint'] = $out['fingerprint'];
+        }
+        $receipt = $out['receipt'] ?? null;
+        $status = match ($outcome) {
+            'accepted' => 'accepted', 'rejected' => 'rejected', 'absent' => 'absent_after_consult',
+            'not_sent' => 'not_sent', default => 'uncertain',
+        };
+        if ($outcome === 'accepted' && $receipt !== null) {
+            $fields += ['access_key' => (string)$receipt->chaveAcesso, 'nfse_number' => (string)$receipt->nfseNumber,
+                'issued_at' => (string)$receipt->dataEmissao, 'error_code' => null];
+        }
+        if ($kind === 'consult' && in_array($outcome, ['uncertain'], true)) {
+            // A failed consultation changes nothing about what is known.
+            $status = (string)$row['status'] === 'signing' || (string)$row['status'] === 'submitting' ? 'uncertain' : (string)$row['status'];
+        }
+        // Do not discard the earlier wire evidence when this step did not touch the wire.
+        if ($fields['response_sha256'] === null) {
+            unset($fields['http_status'], $fields['response_sha256'], $fields['response_body']);
+        }
+        $moved = $this->repo->transition($id, $from, $status, $fields);
+        if (!$moved && $outcome === 'not_sent') {
+            $moved = $this->repo->transition($id, ['signing', 'submitting'], 'uncertain', ['error_code' => 'state_write_failed']);
+        }
+        $this->repo->event($id, (int)$row['space_id'], (int)$row['company_id'], $kind, $attempt, $outcome,
+            isset($out['httpStatus']) ? (int)$out['httpStatus'] : null, $out['responseSha256'] ?? null,
+            $out['code'] ?? null, $uid);
+        $this->logger->info('librefinance_nfse restricted submission', [
+            'app' => 'librefinance_nfse', 'event' => 'fiscal_submission_' . $kind, 'uid' => $uid,
+            'spaceId' => (int)$row['space_id'], 'companyId' => (int)$row['company_id'], 'submissionId' => $id,
+            'outcome' => $outcome, 'status' => $status, 'code' => $out['code'] ?? null, 'recorded' => $moved,
+        ]);
+    }
+
+    private function dpsId(string $xml): ?string {
+        $previous = libxml_use_internal_errors(true);
+        try {
+            $doc = new \DOMDocument();
+            if (preg_match('/<!DOCTYPE/i', $xml) === 1 || !$doc->loadXML($xml, LIBXML_NONET)) {
+                return null;
+            }
+            $n = (new \DOMXPath($doc))->query('//*[local-name()="infDPS"]/@Id')->item(0);
+            $id = $n === null ? '' : trim($n->nodeValue ?? '');
+            return preg_match('/^DPS[0-9A-Za-z]{1,57}$/D', $id) === 1 ? $id : null;
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
+    }
+
+    /**
+     * Safe projection: hashes, identity and receipt fields; never secrets, never
+     * the raw upstream body or signed XML (kept as durable evidence server-side).
+     * @param array<string,mixed> $r @return array<string,mixed>
+     */
+    private function present(array $r): array {
+        $status = (string)$r['status'];
+        return [
+            'id' => (int)$r['id'], 'draftId' => (int)$r['draft_id'], 'companyId' => (int)$r['company_id'],
+            'status' => $status, 'environment' => (string)$r['environment'],
+            'schemaRelease' => (string)$r['schema_release'], 'attempts' => (int)$r['attempts'],
+            'draftRequestHash' => (string)$r['draft_request_hash'],
+            'issuerProfileRevision' => (int)$r['profile_revision'],
+            'credentialRevision' => (string)$r['credential_revision'],
+            'dpsSerie' => (string)$r['dps_serie'], 'dpsNumber' => (int)$r['dps_number'],
+            'dpsId' => $r['dps_id'], 'unsignedXmlSha256' => $r['unsigned_xml_sha256'],
+            'signedXmlSha256' => $r['signed_xml_sha256'], 'certificateFingerprint' => $r['certificate_fingerprint'],
+            'httpStatus' => $r['http_status'] === null ? null : (int)$r['http_status'],
+            'responseSha256' => $r['response_sha256'], 'accessKey' => $r['access_key'],
+            'nfseNumber' => $r['nfse_number'], 'issuedAt' => $r['issued_at'], 'errorCode' => $r['error_code'],
+            'consultationRequired' => in_array($status, self::AMBIGUOUS, true),
+            'retryAllowed' => in_array($status, self::SUBMITTABLE, true),
+            'restrictedOnly' => true, 'productionFiscalValidity' => false,
+            'officialSchemaVerified' => false, 'authorizationStatus' => null,
+            'createdAt' => (int)$r['created_at'], 'updatedAt' => (int)$r['updated_at'],
+        ];
+    }
+
+    private function uid(): string {
+        $uid = $this->session->getUser()?->getUID();
+        if (!$uid) {
+            throw new DomainException('authentication_required');
+        }
+        return $uid;
+    }
+}

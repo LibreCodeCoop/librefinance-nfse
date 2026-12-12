@@ -393,6 +393,181 @@ try{
     $t->checkModule('DPS preparation still unsigned after credential work',$a,$app,'POST',$prep,
         array_replace($req,['expectedProfileRevision'=>5]),200,
         static fn(array $v):bool=>($v['unsigned']??null)===true&&($v['prepared']??null)===true);
+    // ---- Restricted submission (issue #12): synthetic certificate + controlled fake transport only ----
+    $submissionChecks=0;
+    $sexpect=static function(string $label,bool $cond) use ($expect,&$submissionChecks):void{
+        $submissionChecks++;$expect('submission: '.$label,$cond);
+    };
+    $coldLoad = <<<'PHP'
+require $argv[1];
+$t = new \OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport();
+if ($t->enabled() || interface_exists(\LibreCodeCoop\NfsePHP\Contracts\HttpTransportInterface::class, false)) {
+    exit(2);
+}
+try {
+    $t->asHttpTransport();
+    exit(3);
+} catch (\DomainException $e) {
+    exit($e->getMessage() === 'restricted_submission_disabled' ? 0 : 4);
+}
+PHP;
+    $coldProcess = proc_open([PHP_BINARY, '-n', '-r', $coldLoad, dirname(__DIR__).'/lib/Service/FiscalSubmissionTransport.php'],
+        [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $coldPipes);
+    $coldExit = -1;
+    if (is_resource($coldProcess)) {
+        fclose($coldPipes[0]);
+        stream_get_contents($coldPipes[1]);
+        stream_get_contents($coldPipes[2]);
+        fclose($coldPipes[1]);
+        fclose($coldPipes[2]);
+        $coldExit = proc_close($coldProcess);
+    }
+    $sexpect('default-off native service loads before Composer and refuses a wire adapter', $coldExit === 0);
+    $autoload=dirname(__DIR__).'/vendor/autoload.php';
+    $sexpect('pinned nfse-php library is installed',is_file($autoload));
+    if(is_file($autoload)){require_once $autoload;}
+    foreach(['FiscalSubmissionTransport','FiscalSubmissionGateway'] as $class){
+        require_once dirname(__DIR__).'/lib/Service/'.$class.'.php';
+    }
+    $tcls='OCA\\LibreFinanceNfse\\Service\\FiscalSubmissionTransport';
+    $gcls='OCA\\LibreFinanceNfse\\Service\\FiscalSubmissionGateway';
+    $receiptJson='{"chaveAcesso":"SYNTHETICKEY0001","nNFSe":"1","dataHoraProcessamento":"2026-11-20T10:00:00-03:00"}';
+    $fake=new class implements \LibreCodeCoop\NfsePHP\Contracts\HttpTransportInterface{
+        /** @var list<string> */ public array $log=[];
+        /** @var list<mixed> */ public array $script=[];
+        public ?\Closure $onWire=null;
+        public function request(\LibreCodeCoop\NfsePHP\Dto\HttpRequestData $r):\LibreCodeCoop\NfsePHP\Dto\HttpResponseData{
+            $this->log[]=strtoupper($r->method).' '.parse_url($r->url,PHP_URL_PATH);
+            if($this->onWire!==null){($this->onWire)();}
+            $next=array_shift($this->script)??[500,'{}'];
+            if($next instanceof \Throwable){throw $next;}
+            return new \LibreCodeCoop\NfsePHP\Dto\HttpResponseData($next[0],$next[1]);
+        }
+    };
+    $dps=new \LibreCodeCoop\NfsePHP\Dto\DpsData(cnpjPrestador:$cnpj,municipioIbge:'3304557',itemListaServico:'01.01',
+        valorServico:'100.00',aliquota:'2.00',discriminacao:'Synthetic development-only work',
+        tipoAmbiente:2,versaoAplicativo:'librefinance-nfse',numeroDps:'7',dataCompetencia:'2026-11-20',
+        codigoTributacaoNacional:'010101',documentoTomador:'11222333000181',nomeTomador:'Synthetic Recipient',
+        opcaoSimplesNacional:3,regimeEspecialTributacao:0,tributacaoIssqn:1,tipoRetencaoIss:1,
+        totalTributosPercentualFederal:'13.45',totalTributosPercentualEstadual:'0.00',totalTributosPercentualMunicipal:'2.00',
+        ibsCbsFinalidade:0,ibsCbsIndFinal:0,ibsCbsCodigoIndicadorOperacao:'100301',ibsCbsIndDest:0,ibsCbsCst:'000',
+        ibsCbsClassificacaoTributaria:'000001',codigoTributacaoMunicipal:'',codigoNbs:'115011000',
+        regimeApuracaoSimplesNacional:2);
+    $sbind=static fn(string $env='restricted',?string $r=null):CredBinding=>new CredBinding($id,$cid,$cnpj,$env,'dps-signing',4,$r??$rev);
+    $mk=static fn(bool $on,\LibreCodeCoop\NfsePHP\Contracts\HttpTransportInterface $inner)=>new $gcls($resolver,new $tcls($on,$inner));
+    $verifySignature=static function(string $xml):bool{
+        $d=new DOMDocument();$d->preserveWhiteSpace=false;
+        if(!@$d->loadXML($xml)){return false;}
+        $x=new DOMXPath($d);$x->registerNamespace('ds','http://www.w3.org/2000/09/xmldsig#');
+        $si=$x->query('//ds:SignedInfo')->item(0);$sv=$x->query('//ds:SignatureValue')->item(0);
+        $c=$x->query('//ds:X509Certificate')->item(0);$dg=$x->query('//ds:DigestValue')->item(0);
+        $ref=$x->query('//*[@Id]')->item(0);
+        if(!$si||!$sv||!$c||!$dg||!$ref){return false;}
+        $pem="-----BEGIN CERTIFICATE-----\n".chunk_split(trim($c->textContent),64,"\n")."-----END CERTIFICATE-----\n";
+        return openssl_verify($si->C14N(),(string)base64_decode($sv->textContent),$pem,OPENSSL_ALGO_SHA1)===1
+            && base64_encode(hash('sha1',$ref->C14N(),true))===trim($dg->textContent);
+    };
+    $order=[];
+    $persist=static function(string $s) use (&$order):void{$order[]='persist';};
+    $scode=static function(callable $f):string{
+        try{$f();return 'none';}catch(\DomainException $e){return $e->getMessage();}
+    };
+    // Default-off and environment selection
+    $fake->log=[];$fake->script=[[201,$receiptJson]];
+    $sexpect('disabled by default: no wire, no credential read',
+        $scode(static fn()=>$mk(false,$fake)->submit($sbind(),$dps,$persist))==='restricted_submission_disabled'&&$fake->log===[]);
+    $sexpect('production environment refused even when enabled',
+        $scode(static fn()=>$mk(true,$fake)->submit($sbind('production'),$dps,$persist))==='restricted_environment_required'&&$fake->log===[]);
+    $sexpect('consultation also disabled by default',
+        $scode(static fn()=>$mk(false,$fake)->consult($sbind(),'DPS1'))==='restricted_submission_disabled'&&$fake->log===[]);
+    // Accepted receipt, evidence persisted before the wire, real signature
+    $order=[];$fake->log=[];$fake->script=[[201,$receiptJson]];$fake->onWire=static function() use (&$order):void{$order[]='wire';};
+    $ok=$mk(true,$fake)->submit($sbind(),$dps,$persist);
+    $fake->onWire=null;
+    $sexpect('complete receipt is accepted',($ok['outcome']??null)==='accepted'&&($ok['receipt']->chaveAcesso??null)==='SYNTHETICKEY0001');
+    $sexpect('signed evidence persisted before network',$order===['persist','wire']&&$fake->log===['POST /SefinNacional/nfse']);
+    $sexpect('signature and digest verify against the synthetic certificate',is_string($ok['signedXml']??null)&&$verifySignature($ok['signedXml']));
+    $sexpect('tampered signed XML fails verification',is_string($ok['signedXml']??null)&&!$verifySignature(str_replace('100.00','900.00',$ok['signedXml'])));
+    $sexpect('restricted tpAmb and certificate fingerprint recorded',str_contains((string)$ok['signedXml'],'<tpAmb>2</tpAmb>')
+        &&preg_match('/^[0-9a-f]{64}$/Di',(string)($ok['fingerprint']??''))===1&&preg_match('/^[0-9a-f]{64}$/D',(string)$ok['responseSha256'])===1);
+    $sexpect('no secret material in the result',!str_contains(json_encode($ok['responseBody']??'').json_encode($ok['signedXml']??''),'PRIVATE KEY')
+        &&!str_contains(json_encode(array_diff_key($ok,['receipt'=>1])),$password));
+    // Ambiguity: never an automatic second POST
+    foreach(['timeout'=>new \LibreCodeCoop\NfsePHP\Exception\NetworkException('timeout'),
+        'gateway 500'=>[500,'{}'],'gateway 409'=>[409,'{}'],'gateway 429'=>[429,'{}'],
+        'incomplete 2xx receipt'=>[201,'{"chaveAcesso":"SYNTHETICKEY0001"}'],'non-JSON 2xx'=>[200,'<html>']] as $label=>$answer){
+        $fake->log=[];$fake->script=[$answer,[201,$receiptJson]];
+        $r=$mk(true,$fake)->submit($sbind(),$dps,$persist);
+        $sexpect($label.' is uncertain with exactly one POST',($r['outcome']??null)==='uncertain'&&$fake->log===['POST /SefinNacional/nfse']);
+    }
+    $fake->log=[];$fake->script=[[400,'{"erro":"x"}']];
+    $r=$mk(true,$fake)->submit($sbind(),$dps,$persist);
+    $sexpect('definitive 400 is recorded as rejected',($r['outcome']??null)==='rejected'&&count($fake->log)===1);
+    $fake->log=[];$fake->script=[[201,$receiptJson]];
+    $r=$mk(true,$fake)->submit($sbind(),$dps,static function(string $s):void{throw new \DomainException('submission_in_progress');});
+    $sexpect('failed evidence persistence blocks the wire',($r['outcome']??null)==='not_sent'&&$fake->log===[]);
+    // Consultation by DPS identity (read-only, before any retry)
+    $fake->log=[];$fake->script=[[404,'']];
+    $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
+    $sexpect('absent DPS found by HEAD only',($r['outcome']??null)==='absent'&&$fake->log===['HEAD /SefinNacional/dps/000000000000000000000000000000000000000001']);
+    $fake->log=[];$fake->script=[[200,''],[200,'{"chaveAcesso":"SYNTHETICKEY0001"}'],[200,$receiptJson]];
+    $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
+    $sexpect('existing DPS resolves to authoritative receipt without POST',($r['outcome']??null)==='accepted'
+        &&($r['receipt']->chaveAcesso??null)==='SYNTHETICKEY0001'&&!in_array('POST /SefinNacional/nfse',$fake->log,true));
+    $fake->log=[];$fake->script=[[503,'{}']];
+    $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
+    $sexpect('failed consultation stays uncertain',($r['outcome']??null)==='uncertain');
+    // Credential scope and transport guard
+    $fake->log=[];
+    $sexpect('unknown credential revision refused before the wire',$code(static fn()=>$mk(true,$fake)->submit($sbind('restricted','unknown-rev-1'),$dps,$persist))==='credential_not_found'&&$fake->log===[]);
+    $provision(['status'=>'revoked']);
+    $sexpect('revoked credential refused before the wire',$code(static fn()=>$mk(true,$fake)->submit($sbind(),$dps,$persist))==='credential_revoked'&&$fake->log===[]);
+    $provision();
+    $guard=new $tcls(true,$fake);
+    $base2='https://sefin.producaorestrita.nfse.gov.br/SefinNacional';
+    foreach(['production host'=>['POST','https://sefin.nfse.gov.br/SefinNacional/nfse'],
+        'foreign host'=>['POST','https://example.invalid/SefinNacional/nfse'],
+        'userinfo trick'=>['POST','https://sefin.producaorestrita.nfse.gov.br@example.invalid/x'],
+        'traversal'=>['GET',$base2.'/dps/../nfse'],'POST to lookup path'=>['POST',$base2.'/dps/DPS1'],
+        'unlisted method'=>['DELETE',$base2.'/nfse/ABC']] as $label=>[$m,$u]){
+        $fake->log=[];
+        $blocked=false;
+        try{$guard->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:$m,url:$u,headers:[],body:null,timeoutSeconds:5));}
+        catch(\Throwable $e){$blocked=true;}
+        $sexpect('transport guard refuses '.$label,$blocked&&$fake->log===[]);
+    }
+    $sexpect('no credential files remain in the temporary area',glob(sys_get_temp_dir().'/lfn-sub-*')===[]);
+    // HTTP surface: default off, scopes, status (no fiscal call can happen)
+    $sub=$base.'/companies/'.$cid.'/drafts/'.$did.'/submit-restricted';
+    $stat=$base.'/companies/'.$cid.'/drafts/'.$did.'/submission-status';
+    $cons=$base.'/companies/'.$cid.'/drafts/'.$did.'/consult-submission';
+    $subReq=array_replace($req,['expectedProfileRevision'=>5,'authorizeRestrictedSubmission'=>true]);
+    $t->checkModule('submission is off by default',$a,$app,'POST',$sub,$subReq,403,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled'&&!isset($v['xml']));
+    $t->checkModule('consultation is off by default',$a,$app,'POST',$cons,null,403,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled');
+    $t->checkModule('submission status empty without submission',$a,$app,'GET',$stat,null,200,
+        static fn(array $v):bool=>array_key_exists('submission',$v)&&$v['submission']===null&&($v['restrictedSubmissionEnabled']??true)===false);
+    $t->checkModule('foreign company cannot submit',$a,$app,'POST',
+        $base.'/companies/99999999/drafts/'.$did.'/submit-restricted',$subReq,404);
+    $t->checkModule('foreign company cannot read status',$a,$app,'GET',
+        $base.'/companies/99999999/drafts/'.$did.'/submission-status',null,404);
+    $t->checkModule('unknown draft status refused',$a,$app,'GET',
+        $base.'/companies/'.$cid.'/drafts/99999999/submission-status',null,404);
+    $t->checkModule('outsider cannot submit',$b,$app,'POST',$sub,$subReq,404);
+    $t->checkModule('outsider cannot read status',$b,$app,'GET',$stat,null,404);
+    $t->checkModule('outsider cannot consult',$b,$app,'POST',$cons,null,404);
+    $t->check('grant viewer for submission check',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+    $t->checkModule('viewer cannot submit',$b,$app,'POST',$sub,$subReq,403);
+    $t->checkModule('viewer cannot consult',$b,$app,'POST',$cons,null,403);
+    $t->checkModule('viewer can read submission status',$b,$app,'GET',$stat,null,200);
+    $t->check('revoke viewer after submission check',$a,'DELETE',$base.'/members/'.$b,null,200);
+    $t->check('disable NFS-e before submission check',$a,'PUT',$base.'/modules/librefinance_nfse',['enabled'=>false],200);
+    $t->checkModule('disabled module refuses submission',$a,$app,'POST',$sub,$subReq,403);
+    $t->check('reactivate NFS-e after submission check',$a,'PUT',$base.'/modules/librefinance_nfse',['enabled'=>true],200);
+    $t->checkModule('submission checks left drafts unchanged',$a,$app,'GET',$base.'/drafts',null,200,
+        static fn(array $v):bool=>json_encode($v)===json_encode($list));
+    $sexpect('all issue-specific submission assertions executed',$submissionChecks>=30);
 }finally{
     if(is_dir($rootDir)){
         $it=new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($rootDir,\FilesystemIterator::SKIP_DOTS),
@@ -405,4 +580,5 @@ try{
     }
 }
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
+if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 $t->finish();

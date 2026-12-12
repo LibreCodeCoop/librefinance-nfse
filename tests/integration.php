@@ -528,6 +528,28 @@ PHP;
     $sexpect('mismatched access key between DPS lookup and receipt is uncertain without an authoritative key',
         ($r['outcome']??null)==='uncertain'&&($r['code']??null)==='access_key_mismatch'&&($r['receipt']??null)===null
         &&!in_array('POST /SefinNacional/nfse',$fake->log,true));
+    // Redirects and non-2xx "receipts" are never final answers
+    $fake->log=[];$fake->script=[[302,$receiptJson],[201,$receiptJson]];
+    $r=$mk(true,$fake)->submit($sbind(),$dps,$persist);
+    $sexpect('3xx on submit is uncertain with exactly one request and kept evidence',
+        ($r['outcome']??null)==='uncertain'&&$fake->log===['POST /SefinNacional/nfse']&&($r['httpStatus']??null)===302
+        &&preg_match('/^[0-9a-f]{64}$/D',(string)($r['responseSha256']??''))===1);
+    $fake->log=[];$fake->script=[[307,''],[200,$receiptJson]];
+    $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
+    $sexpect('3xx on the DPS existence check is uncertain with one request',
+        ($r['outcome']??null)==='uncertain'&&count($fake->log)===1);
+    $fake->log=[];$fake->script=[[200,''],[200,'{"chaveAcesso":"SYNTHETICKEY0001"}'],[302,$receiptJson]];
+    $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
+    $sexpect('complete receipt body behind a 3xx is never accepted by consultation',
+        ($r['outcome']??null)==='uncertain'&&($r['receipt']??null)===null);
+    // The signed document is exactly the prepared one, whatever the client rebuilt
+    $preparedXml=(new \LibreCodeCoop\NfsePHP\Xml\XmlBuilder())->buildDps($dps,'20261020');
+    $marked=str_replace('<vServ>100.00</vServ>','<vServ>101.00</vServ>',$preparedXml);
+    $fake->log=[];$fake->script=[[201,$receiptJson]];
+    $r=$mk(true,$fake)->submit($sbind(),$dps,$persist,$marked);
+    $sexpect('gateway signs the prepared bytes, not the client rebuild',
+        ($r['outcome']??null)==='accepted'&&is_string($r['signedXml']??null)&&str_contains($r['signedXml'],'<vServ>101.00</vServ>')
+        &&$verifySignature($r['signedXml']));
     // Credential scope and transport guard
     $fake->log=[];
     $sexpect('unknown credential revision refused before the wire',$code(static fn()=>$mk(true,$fake)->submit($sbind('restricted','unknown-rev-1'),$dps,$persist))==='credential_not_found'&&$fake->log===[]);
@@ -646,6 +668,22 @@ PHP;
                 $repo->finalize($id6,['signing','submitting'],1,'accepted',['access_key'=>'STALEKEY'],null,$ev($sp1,'accepted'))===false
                 &&$repo->finalize($id6,['signing','submitting'],3,'accepted',['access_key'=>'SYNTHETICKEY0001'],null,$ev($sp1,'accepted'))===true
                 &&($get($id6)['access_key']??null)==='SYNTHETICKEY0001');
+            // The unsigned hash always belongs to the payload of the claiming attempt
+            $r7=$reserve($sp1,1,7);$id7=(int)$r7['id'];
+            $hashA=hash('sha256','payload-a');$hashB=hash('sha256','payload-b');
+            $repo->transition($id7,$submittable,0,'signing',['unsigned_xml_sha256'=>$hashA],1);
+            $repo->transition($id7,['signing'],1,'not_sent',['error_code'=>'credential_not_found'],2);
+            $repo->transition($id7,$submittable,2,'signing',['unsigned_xml_sha256'=>$hashB],3);
+            $sexpect('retry with a different payload replaces the unsigned hash with its own',
+                ($get($id7)['unsigned_xml_sha256']??null)===$hashB);
+            // A later ambiguous consultation voids an earlier absence: no retry for a DPS that may exist
+            $repo->finalize($id7,['signing','submitting'],3,'uncertain',[],null,$ev($sp1,'uncertain'));
+            $repo->finalize($id7,['uncertain','absent_after_consult'],3,'absent_after_consult',[],null,$ev($sp1,'absent'));
+            $sexpect('absent_after_consult is submittable before the ambiguous consultation',
+                in_array($get($id7)['status']??'',$submittable,true));
+            $sexpect('ambiguous consultation moves absent_after_consult out of the submittable statuses',
+                $repo->finalize($id7,['absent_after_consult'],3,'uncertain',['error_code'=>'access_key_mismatch'],null,$ev($sp1,'uncertain'))===true
+                &&!in_array($get($id7)['status']??'',$submittable,true));
             // Stale attempt: consultation of attempt 1 cannot reopen attempt 2
             $sexpect('consultation of attempt 1 finds absence and reopens',
                 $repo->finalize($id3,['uncertain','absent_after_consult'],1,'absent_after_consult',[],null,$ev($sp1,'absent'))===true);

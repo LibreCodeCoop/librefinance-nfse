@@ -119,8 +119,24 @@ is always `null`.
   stays `false` and offline XSD validation is not official compatibility.
 * Cancellation (F2) and artifact retrieval/hash verification are not part of this
   slice; no cancellation route exists.
-* The guarded transport relies on the pinned `NativeStreamTransport` for TLS
-  verification and redirect behaviour; this was not independently audited here.
+* The default wire is a small PHP-streams client inside `FiscalSubmissionTransport`:
+  redirects are disabled, TLS peer and host verification are on, there are no
+  automatic retries, and any 1xx/3xx answer is recorded as evidence and treated as
+  ambiguous. The behaviour of that client against the real restricted gateway
+  (TLS chain, mutual-TLS acceptance) is **unverified**; only the fake-transport
+  paths are exercised automatically.
+* Payload binding: the unsigned hash is replaced with each claiming attempt, and the
+  signer signs exactly the prepared XML (the client's own rebuild is ignored). The
+  pre-send check refuses anything whose canonical form, minus the Signature, differs
+  from the prepared document. Whether the pinned builder is deterministic is not relied on.
+* A receipt whose fields do not fit the stored evidence (key above 64 characters,
+  number above 32) is recorded as `uncertain` (`receipt_fields_invalid`) with the
+  wire evidence kept and none of the invalid fields stored.
+* A consultation that is ambiguous after an earlier absence voids that absence:
+  the row returns to `uncertain` and is no longer retryable until a new definitive
+  absence is observed.
+* Temporary key files are removed in `finally`; a worker killed mid-operation can
+  leave them in the system temporary directory (deployment concern, `0600`/`0700`).
 * The ISSQN/regime facts come only from the explicit profile; none is invented.
 
 ## Testing and qualification

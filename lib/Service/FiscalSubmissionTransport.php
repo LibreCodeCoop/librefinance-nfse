@@ -10,8 +10,6 @@ use LibreCodeCoop\NfsePHP\Contracts\HttpTransportInterface;
 use LibreCodeCoop\NfsePHP\Dto\HttpRequestData;
 use LibreCodeCoop\NfsePHP\Dto\HttpResponseData;
 use LibreCodeCoop\NfsePHP\Exception\NetworkException;
-use LibreCodeCoop\NfsePHP\Http\NativeStreamTransport;
-use LibreCodeCoop\NfsePHP\Http\RetryingHttpTransport;
 
 /**
  * Guard in front of the real (or, in tests, fake) HTTP transport. Default OFF:
@@ -82,12 +80,53 @@ final class FiscalSubmissionTransport {
         }
         $this->guard($request);
         $this->started++;
-        $inner = $this->inner ??= new RetryingHttpTransport(new NativeStreamTransport());
-        $response = $inner->request($request);
+        $response = $this->inner !== null ? $this->inner->request($request) : $this->wire($request);
         $this->status = $response->status;
         $this->bodySha256 = hash('sha256', $response->body);
         $this->body = substr($response->body, 0, self::BODY_MAX);
+        // Redirects are never followed and informational/redirect statuses are never a final
+        // answer: the evidence above is kept, the result is ambiguous (never a receipt).
+        if ($response->status < 200 || ($response->status >= 300 && $response->status < 400)) {
+            throw new NetworkException('non-final response status');
+        }
         return $response;
+    }
+
+    /**
+     * Default wire: PHP streams with redirects disabled (a followed 307/308 would re-send the
+     * signed payload and client certificate outside the allowlist), TLS peer and host name
+     * verification on, and no automatic retries. Only reached with a real, enabled opt-in.
+     */
+    private function wire(HttpRequestData $r): HttpResponseData {
+        $headers = [];
+        foreach ($r->headers as $name => $value) {
+            $headers[] = $name . ': ' . $value;
+        }
+        $ssl = ['verify_peer' => true, 'verify_peer_name' => true, 'allow_self_signed' => false];
+        if ($r->clientCertificatePath !== null) {
+            $ssl['local_cert'] = $r->clientCertificatePath;
+        }
+        if ($r->clientPrivateKeyPath !== null) {
+            $ssl['local_pk'] = $r->clientPrivateKeyPath;
+        }
+        $context = stream_context_create(['http' => [
+            'method' => strtoupper($r->method), 'header' => implode("\r\n", $headers),
+            'content' => $r->body ?? '', 'timeout' => (float)$r->timeoutSeconds,
+            'follow_location' => 0, 'max_redirects' => 0, 'ignore_errors' => true,
+            'protocol_version' => 1.1,
+        ], 'ssl' => $ssl]);
+        $http_response_header = [];
+        $body = @file_get_contents($r->url, false, $context, 0, self::BODY_MAX + 1);
+        $status = 0;
+        foreach ($http_response_header as $line) {
+            if (preg_match('#^HTTP/\S+\s+([0-9]{3})#', (string)$line, $m) === 1) {
+                $status = (int)$m[1]; // the last status line wins; none can be a followed redirect
+            }
+        }
+        if ($status === 0) {
+            throw new NetworkException('transport failure');
+        }
+        return new HttpResponseData($status, is_string($body) ? $body : '');
     }
 
     private function guard(HttpRequestData $r): void {

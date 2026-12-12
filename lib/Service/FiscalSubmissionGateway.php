@@ -46,13 +46,14 @@ final class FiscalSubmissionGateway {
      * @return array<string,mixed>
      * @throws FiscalCredentialException credential problems (nothing was sent)
      */
-    public function submit(FiscalCredentialBinding $binding, DpsData $dps, callable $beforeNetwork): array {
+    public function submit(FiscalCredentialBinding $binding, DpsData $dps, callable $beforeNetwork,
+        ?string $preparedXml = null): array {
         $this->requireRestricted($binding);
         $session = $this->transport->session();
         $signedXml = null;
         $fingerprint = null;
         $result = $this->resolver->withMaterial($binding,
-            function (FiscalCredentialMaterial $m, array $meta) use ($binding, $dps, $beforeNetwork, $session, &$signedXml, &$fingerprint): array {
+            function (FiscalCredentialMaterial $m, array $meta) use ($binding, $dps, $beforeNetwork, $session, $preparedXml, &$signedXml, &$fingerprint): array {
                 $fingerprint = is_string($meta['fingerprintSha256'] ?? null) ? $meta['fingerprintSha256'] : null;
                 return $this->withFiles($m, $binding, $session, function (NfseClient $client, XmlSignerInterface $inner)
                     use ($dps, $beforeNetwork, $session, &$signedXml): array {
@@ -61,11 +62,14 @@ final class FiscalSubmissionGateway {
                     } catch (\Throwable $e) {
                         return $this->classifySubmitFailure($e, $session);
                     }
+                    if (!self::isFinalSuccess($session)) {
+                        return ['outcome' => 'uncertain', 'code' => 'response_status_unexpected', 'receipt' => null];
+                    }
                     return ['outcome' => 'accepted', 'code' => null, 'receipt' => $receipt];
                 }, static function (string $signed) use ($beforeNetwork, &$signedXml): void {
                     $signedXml = $signed;
                     $beforeNetwork($signed);
-                });
+                }, $preparedXml);
             });
         $last = $session->lastResponse();
         return $result + ['httpStatus' => $last['status'], 'responseSha256' => $last['sha256'],
@@ -101,12 +105,21 @@ final class FiscalSubmissionGateway {
                     } catch (\Throwable $e) {
                         return ['outcome' => 'uncertain', 'code' => 'consult_failed', 'receipt' => null];
                     }
+                    if (!self::isFinalSuccess($session)) {
+                        return ['outcome' => 'uncertain', 'code' => 'response_status_unexpected', 'receipt' => null];
+                    }
                     return ['outcome' => 'accepted', 'code' => null, 'receipt' => $receipt];
                 }, null);
             });
         $last = $session->lastResponse();
         return $result + ['httpStatus' => $last['status'], 'responseSha256' => $last['sha256'],
             'responseBody' => $last['body'], 'requests' => $session->started()];
+    }
+
+    /** The last wire answer behind a "receipt" must be a final 2xx, whatever the library parsed. */
+    private static function isFinalSuccess(FiscalSubmissionTransport $session): bool {
+        $status = $session->lastResponse()['status'];
+        return $status !== null && $status >= 200 && $status < 300;
     }
 
     private function requireRestricted(FiscalCredentialBinding $b): void {
@@ -145,7 +158,8 @@ final class FiscalSubmissionGateway {
      * @return array<string,mixed>
      */
     private function withFiles(FiscalCredentialMaterial $m, FiscalCredentialBinding $b,
-        FiscalSubmissionTransport $session, callable $operation, ?callable $onSigned): array {
+        FiscalSubmissionTransport $session, callable $operation, ?callable $onSigned,
+        ?string $preparedXml = null): array {
         $parts = [];
         if (!@openssl_pkcs12_read($m->container(), $parts, $m->password())
             || !isset($parts['cert'], $parts['pkey'])) {
@@ -187,11 +201,14 @@ final class FiscalSubmissionGateway {
                 }
             };
             $inner = new DpsSigner($store);
-            $signer = new class($inner, $onSigned) implements XmlSignerInterface {
+            $signer = new class($inner, $onSigned, $preparedXml) implements XmlSignerInterface {
                 /** @param (callable(string):void)|null $onSigned */
-                public function __construct(private XmlSignerInterface $inner, private $onSigned) {}
+                public function __construct(private XmlSignerInterface $inner, private $onSigned,
+                    private ?string $preparedXml) {}
                 public function sign(string $xml, string $cnpj): string {
-                    $signed = $this->inner->sign($xml, $cnpj);
+                    // Sign exactly the document that was validated and hashed during preparation,
+                    // never whatever the client rebuilt (it could differ in any non-identity field).
+                    $signed = $this->inner->sign($this->preparedXml ?? $xml, $cnpj);
                     if ($this->onSigned !== null) {
                         ($this->onSigned)($signed);
                     }

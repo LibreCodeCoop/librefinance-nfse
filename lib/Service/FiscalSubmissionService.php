@@ -123,18 +123,23 @@ final class FiscalSubmissionService {
         } elseif ((string)$row['dps_id'] !== $dpsId) {
             throw new DomainException('dps_identity_mismatch');
         }
+        $prepared = (string)$final['xml'];
 
         // Fenced claim: only the observer of exactly this status/attempt proceeds, and the
         // wire can only be reached through the fenced signing -> submitting transition below.
+        // The unsigned hash always describes the payload of THIS attempt (a retry with changed
+        // facts replaces it atomically with the claim), so it is never paired with another payload.
         $observed = (int)$row['attempts'];
         $attempt = $observed + 1;
         if (!$this->repo->transition($id, self::SUBMITTABLE, $observed, 'signing',
-            ['error_code' => null], $attempt)) {
+            ['error_code' => null, 'unsigned_xml_sha256' => (string)$final['xmlSha256']], $attempt)) {
             throw new DomainException('submission_in_progress');
         }
 
-        $before = function (string $signed) use ($id, $dpsId, $attempt): void {
-            if ($this->dpsId($signed) !== $dpsId || !str_contains($signed, '<tpAmb>2</tpAmb>')) {
+        $before = function (string $signed) use ($id, $dpsId, $attempt, $prepared): void {
+            if ($this->dpsId($signed) !== $dpsId || !str_contains($signed, '<tpAmb>2</tpAmb>')
+                || !$this->sameDocumentWithoutSignature($signed, $prepared)) {
+                // Not the validated, hashed document: nothing is persisted as sent, no wire.
                 throw new DomainException('dps_identity_mismatch');
             }
             // Evidence first, wire second, fenced by this attempt: a superseded claimant
@@ -145,7 +150,7 @@ final class FiscalSubmissionService {
             }
         };
         try {
-            $out = $this->gateway->submit($binding, $dps, $before);
+            $out = $this->gateway->submit($binding, $dps, $before, $prepared);
         } catch (FiscalCredentialException $e) {
             $out = ['outcome' => 'not_sent', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
                 'responseSha256' => null, 'responseBody' => null, 'signedXml' => null, 'fingerprint' => null];
@@ -230,6 +235,11 @@ final class FiscalSubmissionService {
             if ((string)$out['outcome'] === 'accepted') {
                 // Positive authoritative receipt resolves any in-flight or ambiguous state.
                 $result = $this->record($row, $id, 'consult', $observed, $out, $uid, self::CONSULTABLE, null);
+            } elseif ((string)$out['outcome'] === 'uncertain' && $status === 'absent_after_consult') {
+                // A later consultation hit something ambiguous (e.g. the DPS exists but its receipt
+                // does not match): the earlier absence is void. Leave the retryable statuses so no
+                // POST can follow for a DPS that may exist; a new definitive absence is required.
+                $result = $this->record($row, $id, 'consult', $observed, $out, $uid, ['absent_after_consult'], null);
             } elseif ((string)$out['outcome'] === 'absent') {
                 if ($status === 'submitting') {
                     $note = 'wire_outcome_unknown';
@@ -286,10 +296,23 @@ final class FiscalSubmissionService {
             if ($receipt === null) {
                 return 'error';
             }
-            $fields['access_key'] = (string)$receipt->chaveAcesso;
-            $fields['nfse_number'] = (string)$receipt->nfseNumber;
-            $fields['issued_at'] = (string)$receipt->dataEmissao;
-            $fields['error_code'] = null;
+            $key = (string)$receipt->chaveAcesso;
+            $number = (string)$receipt->nfseNumber;
+            $issued = (string)$receipt->dataEmissao;
+            if ($key === '' || strlen($key) > 64 || $number === '' || strlen($number) > 32 || strlen($issued) > 64) {
+                // A receipt that does not fit the stored evidence is ambiguous, not a failure to
+                // persist: keep the wire evidence, store none of the invalid fields, stay recoverable.
+                $outcome = 'uncertain';
+                $status = 'uncertain';
+                $out['outcome'] = 'uncertain';
+                $out['code'] = 'receipt_fields_invalid';
+                $fields['error_code'] = 'receipt_fields_invalid';
+            } else {
+                $fields['access_key'] = $key;
+                $fields['nfse_number'] = $number;
+                $fields['issued_at'] = $issued;
+                $fields['error_code'] = null;
+            }
         }
         try {
             $ok = $this->repo->finalize($id, $from, $fence, $status, $fields, $newAttempts,
@@ -318,6 +341,32 @@ final class FiscalSubmissionService {
             'http_status' => isset($out['httpStatus']) ? (int)$out['httpStatus'] : null,
             'payload_sha256' => $out['responseSha256'] ?? null,
             'error_code' => $note ?? ($out['code'] ?? null), 'created_by' => $uid];
+    }
+
+    /**
+     * True when the signed document equals the prepared one once the enveloped Signature is
+     * removed (canonical form), i.e. what is about to be sent is what was validated and hashed.
+     */
+    private function sameDocumentWithoutSignature(string $signed, string $prepared): bool {
+        $previous = libxml_use_internal_errors(true);
+        try {
+            $a = new \DOMDocument();
+            $b = new \DOMDocument();
+            $a->preserveWhiteSpace = false;
+            $b->preserveWhiteSpace = false;
+            if (preg_match('/<!DOCTYPE/i', $signed . $prepared) === 1
+                || !$a->loadXML($signed, LIBXML_NONET) || !$b->loadXML($prepared, LIBXML_NONET)) {
+                return false;
+            }
+            $xp = new \DOMXPath($a);
+            foreach (iterator_to_array($xp->query('/*/*[local-name()="Signature"]')) as $sig) {
+                $sig->parentNode?->removeChild($sig);
+            }
+            return $a->C14N() === $b->C14N();
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
     }
 
     private function dpsId(string $xml): ?string {

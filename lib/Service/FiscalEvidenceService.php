@@ -72,6 +72,8 @@ final class FiscalEvidenceService {
         if ($draft === null) {
             throw new DomainException('draft_not_found');
         }
+        // Same identity rule as every other fiscal read: the company must still be the active issuer.
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, (string)$draft['issuer_cnpj']);
         $a = $artifactId < 1 ? null : $this->repo->artifact($spaceId, $companyId, $draftId, $artifactId);
         if ($a === null) {
             throw new DomainException('artifact_not_found');
@@ -182,30 +184,24 @@ final class FiscalEvidenceService {
         $idemSha = hash('sha256', $idempotencyKey);
 
         $existing = $this->repo->findCancellation($spaceId, $companyId, $draftId);
-        if ($existing !== null) {
-            if (!hash_equals((string)$existing['idempotency_sha256'], $idemSha)
-                || !hash_equals((string)$existing['request_sha256'], $requestSha)) {
-                throw new DomainException('cancellation_conflict');
-            }
-            $st = (string)$existing['status'];
-            if (in_array($st, self::CANCEL_AMBIGUOUS, true)) {
-                throw new DomainException('consultation_required');
-            }
-            if (!in_array($st, self::CANCEL_SUBMITTABLE, true)) {
-                return ['cancellation' => $this->presentCancellation($existing), 'replayed' => true, 'submitted' => false];
-            }
-        }
         // Immutable credential binding stored with the submission, never the latest profile.
         $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'], self::ENVIRONMENT,
             'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
 
+        // The row may come from a concurrent winner of the reservation: identity, idempotency
+        // and terminal-replay rules apply to whichever row is actually claimed.
         $can = $existing ?? $this->repo->reserveCancellation($row, $idemSha, $requestSha, $reasonCode, $reason, $uid);
         $id = (int)$can['id'];
-        if (!hash_equals((string)$can['request_sha256'], $requestSha)) {
+        if (!hash_equals((string)$can['idempotency_sha256'], $idemSha)
+            || !hash_equals((string)$can['request_sha256'], $requestSha)) {
             throw new DomainException('cancellation_conflict');
         }
-        if (!in_array((string)$can['status'], self::CANCEL_SUBMITTABLE, true)) {
-            throw new DomainException('submission_in_progress');
+        $st = (string)$can['status'];
+        if (in_array($st, self::CANCEL_AMBIGUOUS, true)) {
+            throw new DomainException('consultation_required');
+        }
+        if (!in_array($st, self::CANCEL_SUBMITTABLE, true)) {
+            return ['cancellation' => $this->presentCancellation($can), 'replayed' => true, 'submitted' => false];
         }
         $observed = (int)$can['attempts'];
         $attempt = $observed + 1;
@@ -213,8 +209,8 @@ final class FiscalEvidenceService {
             throw new DomainException('submission_in_progress');
         }
         $key = (string)$row['access_key'];
-        $before = function (string $signed) use ($id, $attempt, $key): void {
-            if (!$this->eventMatches($signed, $key)) {
+        $before = function (string $signed) use ($id, $attempt, $key, $reasonCode, $reason): void {
+            if (!$this->eventMatches($signed, $key, $reasonCode, $reason)) {
                 throw new DomainException('event_identity_mismatch');
             }
             // Evidence first, wire second, fenced by this attempt.
@@ -230,10 +226,10 @@ final class FiscalEvidenceService {
                 'responseSha256' => null, 'responseBody' => null, 'signedXml' => null];
         }
         $recorded = $this->recordCancellation($row, $id, 'evi_cancel', $attempt, $out, $uid, ['signing', 'submitting'], null);
-        if ($recorded === 'ok' && (string)$out['outcome'] === 'registered' && is_string($out['signedXml'] ?? null)) {
-            $this->storeArtifact($row, 'cancellation_request_xml', 'application/xml', $out['signedXml'], 1, 'cancel', $uid);
-        }
         $fresh = $this->repo->findCancellation($spaceId, $companyId, $draftId) ?? $can;
+        if ($recorded === 'ok') {
+            $this->publishRequestArtifact($row, $fresh, $uid);
+        }
         return ['cancellation' => $this->presentCancellation($fresh), 'replayed' => false, 'submitted' => true,
             'recorded' => $recorded === 'ok'];
     }
@@ -359,6 +355,8 @@ final class FiscalEvidenceService {
         $observed = (int)$can['attempts'];
         $key = (string)$row['access_key'];
         if ($status === 'registered' && $this->repo->hasArtifact((int)$row['id'], 'cancellation_event_xml')) {
+            // Request evidence is published whenever the cancellation is terminal, however it was confirmed.
+            $this->publishRequestArtifact($row, $can, $uid);
             return ['consulted' => false];
         }
         if ($status === 'signing') {
@@ -399,6 +397,10 @@ final class FiscalEvidenceService {
                     $this->assertRecorded($r);
                     $changed = $r === 'ok';
                 }
+                $current = $this->repo->findCancellation((int)$row['space_id'], (int)$row['company_id'], (int)$row['draft_id']);
+                if ($current !== null) {
+                    $this->publishRequestArtifact($row, $current, $uid);
+                }
             }
         }
         if ($outcome === 'absent') {
@@ -429,6 +431,26 @@ final class FiscalEvidenceService {
     }
 
     // ------------------------------------------------------------------------- persistence
+
+    /**
+     * Publishes the signed request persisted in the cancellation row as an immutable artifact
+     * once the cancellation is registered (idempotent per hash). Only bytes whose hash matches
+     * the recorded signed-event digest are published.
+     * @param array<string,mixed> $row @param array<string,mixed> $can
+     */
+    private function publishRequestArtifact(array $row, array $can, string $uid): void {
+        $xml = $can['signed_event_xml'] ?? null;
+        if ((string)$can['status'] !== 'registered' || !is_string($xml) || $xml === ''
+            || hash('sha256', $xml) !== (string)($can['signed_event_sha256'] ?? '')) {
+            return;
+        }
+        try {
+            $this->storeArtifact($row, 'cancellation_request_xml', 'application/xml', $xml, 1, 'cancel', $uid);
+        } catch (\Throwable $e) {
+            $this->logger->warning('librefinance_nfse cancellation request artifact not stored',
+                ['app' => 'librefinance_nfse', 'cancellationId' => (int)$can['id'], 'exception' => $e::class]);
+        }
+    }
 
     private function assertRecorded(string $r): void {
         if ($r === 'stale') {
@@ -543,7 +565,7 @@ final class FiscalEvidenceService {
     }
 
     /** The signed event is for exactly this key, is a cancellation, restricted and carries a signature. */
-    private function eventMatches(string $signed, string $key): bool {
+    private function eventMatches(string $signed, string $key, string $reasonCode, string $reason): bool {
         $previous = libxml_use_internal_errors(true);
         try {
             $doc = new \DOMDocument();
@@ -553,7 +575,11 @@ final class FiscalEvidenceService {
             $xp = new \DOMXPath($doc);
             $ch = $xp->query('//*[local-name()="chNFSe"]')->item(0);
             $amb = $xp->query('//*[local-name()="tpAmb"]')->item(0);
+            $cm = $xp->query('//*[local-name()="cMotivo"]')->item(0);
+            $xm = $xp->query('//*[local-name()="xMotivo"]')->item(0);
             return $ch !== null && trim($ch->textContent) === $key
+                && $cm !== null && trim($cm->textContent) === $reasonCode
+                && $xm !== null && trim($xm->textContent) === $reason
                 && $amb !== null && trim($amb->textContent) === '2'
                 && $xp->query('//*[local-name()="e101101"]')->length === 1
                 && $xp->query('/*/*[local-name()="Signature"]')->length === 1;

@@ -921,7 +921,7 @@ PHP;
     $eexpect('no secret material in the cancellation result',!str_contains(json_encode($cr),'PRIVATE KEY')&&!str_contains(json_encode($cr),$password));
     foreach(['timeout'=>new \LibreCodeCoop\NfsePHP\Exception\NetworkException('timeout'),
         'gateway 500'=>[500,'{}'],'gateway 409'=>[409,'{}'],'gateway 429'=>[429,'{}'],
-        'success flag false'=>[200,'{"sucesso":false}'],'non-JSON 2xx'=>[200,'<html>']] as $label=>$answer){
+        'success flag false'=>[200,'{"sucesso":false}'],'2xx without success marker'=>[200,'{}'],'non-JSON 2xx'=>[200,'<html>']] as $label=>$answer){
         $setWire([$answer,[200,'{"sucesso":true}']]);
         $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
         $eexpect('cancellation '.$label.' is uncertain with exactly one POST',($r['outcome']??null)==='uncertain'&&$fake->log===[$evPost]
@@ -950,6 +950,12 @@ PHP;
     $setWire([[200,$evJson($evEvent('OTHERKEY0000001'))]]);
     $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
     $eexpect('event for another access key is not accepted',($r['outcome']??null)==='uncertain'&&($r['code']??null)==='event_identity_mismatch'&&$r['xml']===null);
+    $setWire([[200,$evJson(str_replace('<nSeqEvento>1<','<nSeqEvento>2<',$evXml))]]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('event with another sequence is not a registered cancellation',($r['outcome']??null)==='uncertain'&&$r['xml']===null);
+    $setWire([[200,$evJson(str_replace('e101101','e101102',$evXml))]]);
+    $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
+    $eexpect('event of another type is not a registered cancellation',($r['outcome']??null)==='uncertain'&&$r['xml']===null);
     $setWire([[503,'{}']]);
     $r=$emk(true,$fake)->lookupCancellation($ebind,$nfseKey);
     $eexpect('failed event lookup is uncertain',($r['outcome']??null)==='uncertain');
@@ -980,6 +986,14 @@ PHP;
         }
     };
     $subRepo=new $srcls($edb);$evRepo=new $ercls($edb);
+    $matchRef=new \ReflectionMethod($escls,'eventMatches');
+    $matchRef->setAccessible(true);
+    $matcher=(new \ReflectionClass($escls))->newInstanceWithoutConstructor();
+    $eexpect('signed event is bound to the authorized reason code and text',
+        is_string($signedEvent)&&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'1',$reasonText)===true
+        &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'2',$reasonText)===false
+        &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'1',$reasonText.' & more')===false
+        &&$matchRef->invoke($matcher,str_replace($reasonText,'',(string)$signedEvent),$nfseKey,'1',$reasonText)===false);
     $svc=new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger());
     $svcOff=new $escls($fin,$subRepo,$evRepo,$emk(false,$fake),$sess,new \Psr\Log\NullLogger());
     $fetch=static function(string $table,string $where,int $value) use ($edb,$eint):array{
@@ -1140,6 +1154,10 @@ PHP;
         $restore=$edb->getQueryBuilder();
         $restore->update('lfn_fiscal_artifacts')->set('content_b64',$restore->createNamedParameter(base64_encode($nfseXml)))
             ->where($restore->expr()->eq('id',$restore->createNamedParameter($xmlId,$eint)))->executeStatement();
+        unset($fin->companies[$id.':'.$cid]);
+        $eexpect('artifact download also requires the active issuer company identity',
+            $scode(static fn()=>$svc->artifact($id,$cid,$did,$xmlId))==='company_not_found');
+        $fin->companies[$id.':'.$cid]=$cnpj;
         $eexpect('restored artifact verifies again',($svc->artifact($id,$cid,$did,$xmlId)['artifact']['sha256']??null)===hash('sha256',$nfseXml));
 
         // Cancellation: explicit authorization, idempotency, ambiguity, consultation, never reissue
@@ -1199,6 +1217,15 @@ PHP;
         $setWire([[200,$evJson($evXml)]]);
         $k7=$svc->consult($id,$cid,$did);
         $eexpect('a complete registered cancellation is not consulted again',$fake->log===[]&&($k7['cancelConsultation']['consulted']??true)===false);
+        $dropReq=$edb->getQueryBuilder();
+        $dropReq->delete('lfn_fiscal_artifacts')->where($dropReq->expr()->eq('submission_id',$dropReq->createNamedParameter($sid,$eint)))
+            ->andWhere($dropReq->expr()->eq('kind',$dropReq->createNamedParameter('cancellation_request_xml')))->executeStatement();
+        $setWire([]);
+        $svc->consult($id,$cid,$did);
+        $svc->consult($id,$cid,$did);
+        $reqAgain=array_values(array_filter($fetch('lfn_fiscal_artifacts','submission_id',$sid),static fn(array $x):bool=>$x['kind']==='cancellation_request_xml'));
+        $eexpect('consultation of a registered cancellation publishes the signed request once, matching its digest',
+            count($reqAgain)===1&&$reqAgain[0]['sha256']===($evRepo->findCancellation($id,$cid,$did)['signed_event_sha256']??null)&&$fake->log===[]);
         $eexpect('duplicate prevention: one cancellation row and one reservation identity per document',
             count($fetch('lfn_fiscal_cancellations','submission_id',$sid))===1
             &&(int)$evRepo->reserveCancellation($after,hash('sha256',$eidem),hash('sha256','x'),'1',$reasonText,'lfevtest')['id']===(int)$crow['id']);

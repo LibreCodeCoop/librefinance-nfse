@@ -179,7 +179,8 @@ final class FiscalEvidenceGateway {
 
     private static function bodyDeclaresFailure(FiscalEvidenceTransport $session): bool {
         $decoded = json_decode((string)$session->lastResponse()['body'], true);
-        return is_array($decoded) && array_key_exists('sucesso', $decoded) && $decoded['sucesso'] !== true;
+        // Only an explicit success marker is a registration; any other 2xx body is ambiguous.
+        return !is_array($decoded) || ($decoded['sucesso'] ?? null) !== true;
     }
 
     /** The event XML must be well formed, free of DOCTYPE, and carry exactly this access key. */
@@ -190,8 +191,12 @@ final class FiscalEvidenceGateway {
             if (preg_match('/<!DOCTYPE/i', $xml) === 1 || !$doc->loadXML($xml, LIBXML_NONET)) {
                 return false;
             }
-            $n = (new \DOMXPath($doc))->query('//*[local-name()="chNFSe"]')->item(0);
-            return $n !== null && trim($n->textContent) === $accessKey;
+            $xp = new \DOMXPath($doc);
+            $n = $xp->query('//*[local-name()="chNFSe"]')->item(0);
+            $seq = $xp->query('//*[local-name()="nSeqEvento"]')->item(0);
+            return $n !== null && trim($n->textContent) === $accessKey
+                && $seq !== null && trim($seq->textContent) === '1'
+                && $xp->query('//*[local-name()="e' . self::CANCEL_EVENT_TYPE . '"]')->length === 1;
         } finally {
             libxml_clear_errors();
             libxml_use_internal_errors($previous);

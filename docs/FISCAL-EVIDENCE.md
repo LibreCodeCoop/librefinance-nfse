@@ -60,6 +60,13 @@ Requires, in this order: operator role, company/CNPJ binding, restricted environ
   and a POST is never repeated automatically. A consultation that finds the event absent
   (`absent_after_consult`) permits an explicit, fenced retry with the same key; a `submitting` row
   is never reopened by absence alone.
+* A 2xx answer is `registered` only with an explicit `sucesso: true`; any other 2xx body is `uncertain`.
+* The signed event must carry the authorized reason code and text (`cMotivo`/`xMotivo`) or it is
+  refused (`event_identity_mismatch`) before the wire. An event read back is accepted only for type
+  101101, sequence 1 and the exact access key.
+* The signed request is published as `cancellation_request_xml` whenever the cancellation is
+  registered, whether the POST answered or a later consultation confirmed it (once per hash).
+* Artifact download also requires the active issuer company identity.
 * The original submission, DPS identity and signed evidence are never changed or reissued.
 
 ## Gaps and qualification

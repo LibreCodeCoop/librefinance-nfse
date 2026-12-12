@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 declare(strict_types=1);
+// Installed-Nextcloud regression suite: initialize before emitting output.
+if (!defined('OC_CONSOLE')) {
+    define('OC_CONSOLE', 1);
+}
+require_once dirname(__DIR__, 3) . '/lib/base.php';
 require_once dirname(__DIR__,2).'/librefinance/tests/integration/TestHarness.php';
 use LibreFinance\Tests\Integration\TestHarness;
 $t=new TestHarness();
@@ -517,6 +522,12 @@ PHP;
     $fake->log=[];$fake->script=[[503,'{}']];
     $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
     $sexpect('failed consultation stays uncertain',($r['outcome']??null)==='uncertain');
+    $fake->log=[];$fake->script=[[200,''],[200,'{"chaveAcesso":"SYNTHETICKEY0001"}'],
+        [200,'{"chaveAcesso":"OTHERKEY0002","nNFSe":"1","dataHoraProcessamento":"2026-11-20T10:00:00-03:00"}']];
+    $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
+    $sexpect('mismatched access key between DPS lookup and receipt is uncertain without an authoritative key',
+        ($r['outcome']??null)==='uncertain'&&($r['code']??null)==='access_key_mismatch'&&($r['receipt']??null)===null
+        &&!in_array('POST /SefinNacional/nfse',$fake->log,true));
     // Credential scope and transport guard
     $fake->log=[];
     $sexpect('unknown credential revision refused before the wire',$code(static fn()=>$mk(true,$fake)->submit($sbind('restricted','unknown-rev-1'),$dps,$persist))==='credential_not_found'&&$fake->log===[]);
@@ -537,6 +548,148 @@ PHP;
         $sexpect('transport guard refuses '.$label,$blocked&&$fake->log===[]);
     }
     $sexpect('no credential files remain in the temporary area',glob(sys_get_temp_dir().'/lfn-sub-*')===[]);
+    // ---- Installed database regressions: real IDBConnection, durable fencing only, fake wire only ----
+    $haveNc=class_exists('OC',false)&&class_exists('OCP\\Server');
+    $sexpect('Nextcloud database layer is reachable for the installed regressions',$haveNc);
+    if($haveNc){
+        require_once dirname(__DIR__).'/lib/Service/FiscalSubmissionRepository.php';
+        $rcls='OCA\\LibreFinanceNfse\\Service\\FiscalSubmissionRepository';
+        $db=\OCP\Server::get(\OCP\IDBConnection::class);
+        $repo=new $rcls($db);
+        $intType=\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT;
+        $sp1=910000000+random_int(1,50000);$sp2=$sp1+60000;
+        $get=static function(int $rowId) use ($db,$intType):array{
+            $q=$db->getQueryBuilder();
+            $q->select('*')->from('lfn_submissions')->where($q->expr()->eq('id',$q->createNamedParameter($rowId,$intType)));
+            return $q->executeQuery()->fetchAssociative()?:[];
+        };
+        $events=static function(int $rowId) use ($db,$intType):int{
+            $q=$db->getQueryBuilder();
+            $q->select($q->func()->count('id'))->from('lfn_submission_events')
+                ->where($q->expr()->eq('submission_id',$q->createNamedParameter($rowId,$intType)));
+            return (int)$q->executeQuery()->fetchOne();
+        };
+        $reserve=static fn(int $space,int $company,int $draft)=>$repo->reserve($space,$company,$draft,
+            hash('sha256','synthetic-draft-'.$draft.'-'.$tag),4,'synthetic-ref-1',$cnpj,'restricted','20261020','lfdbtest');
+        $submittable=['reserved','not_sent','absent_after_consult'];
+        $ev=static fn(int $space,string $outcome):array=>['space_id'=>$space,'company_id'=>1,'kind'=>'submit','attempt'=>1,
+            'outcome'=>$outcome,'http_status'=>null,'payload_sha256'=>null,'error_code'=>null,'created_by'=>'lfdbtest'];
+        try{
+            // Two scopes sharing one issuer never collide on the DPS identity
+            $r1=$reserve($sp1,1,1);$r2=$reserve($sp2,2,1);$r3=$reserve($sp1,1,3);$r4=$reserve($sp1,1,4);$r5=$reserve($sp1,1,5);
+            $numbers=array_map(static fn(array $r):int=>(int)$r['dps_number'],[$r1,$r2,$r3,$r4,$r5]);
+            $sexpect('same issuer in two workspaces and companies gets distinct DPS numbers',
+                count(array_unique($numbers))===5&&(int)$r2['dps_number']>(int)$r1['dps_number']);
+            $sexpect('reservation is idempotent per immutable draft revision',
+                (int)$reserve($sp1,1,1)['id']===(int)$r1['id']&&(int)$reserve($sp1,1,1)['dps_number']===(int)$r1['dps_number']);
+            $sexpect('another scope cannot read a reservation',$repo->find($sp2,1,1)===null&&$repo->find($sp1,2,1)===null
+                &&(int)($repo->find($sp2,2,1)['id']??0)===(int)$r2['id']);
+            // Fenced claim and stale claimant
+            $id1=(int)$r1['id'];
+            $sexpect('first claimant wins the fenced claim',$repo->transition($id1,$submittable,0,'signing',[],1)===true);
+            $sexpect('stale claimant observing the old attempt loses',$repo->transition($id1,$submittable,0,'signing',[],1)===false);
+            $sexpect('stale before-send transition cannot reach the wire',
+                $repo->transition($id1,['signing'],0,'submitting',['signed_xml'=>'<x/>'])===false
+                &&($get($id1)['status']??null)==='signing');
+            // Interleaving while the request may be on the wire: nothing durable lets a
+            // consultation, a signing fence or a competing claimant reopen the attempt.
+            $id3=(int)$r3['id'];
+            $sexpect('claim for the live submit',$repo->transition($id3,$submittable,0,'signing',[],1)===true);
+            $interleave=[];
+            $fake->log=[];$fake->script=[[500,'{}']];
+            $fake->onWire=function() use (&$interleave,$repo,$id3,$get,$ev,$sp1,$submittable):void{
+                $interleave['absentConsultCannotReopen']=$repo->finalize($id3,['uncertain','absent_after_consult'],1,
+                    'absent_after_consult',[],2,$ev($sp1,'absent'))===false;
+                $interleave['signingFenceCannotHitSubmitting']=$repo->transition($id3,['signing'],1,'not_sent',[],2)===false;
+                $interleave['competingClaimLoses']=$repo->transition($id3,$submittable,1,'signing',[],2)===false;
+                $interleave['statusDuringWire']=$get($id3)['status']??null;
+                $interleave['attemptsDuringWire']=(int)($get($id3)['attempts']??-1);
+            };
+            $res=$mk(true,$fake)->submit($sbind(),$dps,static function(string $signed) use ($repo,$id3):void{
+                if(!$repo->transition($id3,['signing'],1,'submitting',['signed_xml'=>$signed,'signed_xml_sha256'=>hash('sha256',$signed)])){
+                    throw new \DomainException('submission_in_progress');
+                }
+            });
+            $fake->onWire=null;
+            $sexpect('no consultation, fence or competing claim can reopen an attempt on the wire',
+                ($interleave['absentConsultCannotReopen']??false)===true&&($interleave['signingFenceCannotHitSubmitting']??false)===true
+                &&($interleave['competingClaimLoses']??false)===true
+                &&($interleave['statusDuringWire']??null)==='submitting'&&($interleave['attemptsDuringWire']??0)===1
+                &&$fake->log===['POST /SefinNacional/nfse']);
+            $sexpect('ambiguous wire result is recorded as uncertain by the owner',
+                ($res['outcome']??null)==='uncertain'
+                &&$repo->finalize($id3,['signing','submitting'],1,'uncertain',['error_code'=>(string)$res['code']],null,$ev($sp1,'uncertain'))===true
+                &&($get($id3)['status']??null)==='uncertain'&&$events($id3)===1);
+            // A signing worker that stalled before the wire is fenced away and can never send
+            $r6=$reserve($sp1,1,6);$id6=(int)$r6['id'];
+            $sexpect('stalled worker claims attempt 1',$repo->transition($id6,$submittable,0,'signing',[],1)===true);
+            $sexpect('abandoned signing row is fenced to not_sent with a new attempt',
+                $repo->transition($id6,['signing'],1,'not_sent',['error_code'=>'signing_abandoned'],2)===true
+                &&($get($id6)['status']??null)==='not_sent'&&(int)($get($id6)['attempts']??0)===2);
+            $fake->log=[];$fake->script=[[201,$receiptJson]];
+            $stale=$mk(true,$fake)->submit($sbind(),$dps,static function(string $signed) use ($repo,$id6):void{
+                if(!$repo->transition($id6,['signing'],1,'submitting',['signed_xml'=>$signed])){
+                    throw new \DomainException('submission_in_progress');
+                }
+            });
+            $sexpect('fenced stale worker never reaches the wire',($stale['outcome']??null)==='not_sent'&&$fake->log===[]
+                &&($get($id6)['status']??null)==='not_sent');
+            $sexpect('new claimant sends under the new attempt',$repo->transition($id6,$submittable,2,'signing',[],3)===true);
+            $fake->log=[];$fake->script=[[201,$receiptJson]];
+            $fresh=$mk(true,$fake)->submit($sbind(),$dps,static function(string $signed) use ($repo,$id6):void{
+                if(!$repo->transition($id6,['signing'],3,'submitting',['signed_xml'=>$signed])){
+                    throw new \DomainException('submission_in_progress');
+                }
+            });
+            $sexpect('exactly one send for the competing workers',($fresh['outcome']??null)==='accepted'&&$fake->log===['POST /SefinNacional/nfse']);
+            $sexpect('stale worker cannot commit an outcome over the new attempt',
+                $repo->finalize($id6,['signing','submitting'],1,'accepted',['access_key'=>'STALEKEY'],null,$ev($sp1,'accepted'))===false
+                &&$repo->finalize($id6,['signing','submitting'],3,'accepted',['access_key'=>'SYNTHETICKEY0001'],null,$ev($sp1,'accepted'))===true
+                &&($get($id6)['access_key']??null)==='SYNTHETICKEY0001');
+            // Stale attempt: consultation of attempt 1 cannot reopen attempt 2
+            $sexpect('consultation of attempt 1 finds absence and reopens',
+                $repo->finalize($id3,['uncertain','absent_after_consult'],1,'absent_after_consult',[],null,$ev($sp1,'absent'))===true);
+            $sexpect('operator retry claims attempt 2',$repo->transition($id3,$submittable,1,'signing',[],2)===true);
+            $sexpect('attempt 2 ends uncertain',
+                $repo->finalize($id3,['signing','submitting'],2,'uncertain',['error_code'=>'response_ambiguous'],null,$ev($sp1,'uncertain'))===true);
+            $sexpect('stale consultation from attempt 1 cannot reopen attempt 2',
+                $repo->finalize($id3,['uncertain','absent_after_consult'],1,'absent_after_consult',[],null,$ev($sp1,'absent'))===false
+                &&($get($id3)['status']??null)==='uncertain'&&(int)($get($id3)['attempts']??0)===2);
+            // Two concurrent same-attempt consultations never discard a terminal result
+            $id4=(int)$r4['id'];
+            $repo->transition($id4,$submittable,0,'signing',[],1);
+            $repo->finalize($id4,['signing','submitting'],1,'uncertain',[],null,$ev($sp1,'uncertain'));
+            $sexpect('first consultation records the authoritative receipt',
+                $repo->finalize($id4,['signing','submitting','uncertain','absent_after_consult'],1,'accepted',
+                    ['access_key'=>'SYNTHETICKEY0001','nfse_number'=>'1'],null,$ev($sp1,'accepted'))===true);
+            $sexpect('concurrent absent consultation of the same attempt cannot discard it',
+                $repo->finalize($id4,['uncertain','absent_after_consult'],1,'absent_after_consult',[],null,$ev($sp1,'absent'))===false
+                &&($get($id4)['status']??null)==='accepted'&&($get($id4)['access_key']??null)==='SYNTHETICKEY0001');
+            // Atomic outcome + evidence: event failure rolls the state back, recovery needs no POST
+            $id5=(int)$r5['id'];
+            $repo->transition($id5,$submittable,0,'signing',[],1);
+            $repo->transition($id5,['signing'],1,'submitting',['signed_xml'=>'<x/>']);
+            $fake->log=[];
+            $threw=false;
+            try{
+                $repo->finalize($id5,['signing','submitting'],1,'accepted',['access_key'=>'SYNTHETICKEY0001'],null,
+                    array_replace($ev($sp1,'accepted'),['outcome'=>null]));
+            }catch(\Throwable $e){$threw=true;}
+            $after=$get($id5);
+            $sexpect('event insertion failure rolls the state change back',$threw===true
+                &&($after['status']??null)==='submitting'&&array_key_exists('access_key',$after)&&$after['access_key']===null&&$events($id5)===0);
+            $sexpect('rolled-back row stays recoverable by consultation without another POST',
+                $repo->finalize($id5,['signing','submitting'],1,'accepted',['access_key'=>'SYNTHETICKEY0001'],null,$ev($sp1,'accepted'))===true
+                &&($get($id5)['status']??null)==='accepted'&&$events($id5)===1&&$fake->log===[]);
+        }finally{
+            foreach([$sp1,$sp2] as $space){
+                $q=$db->getQueryBuilder();
+                $q->delete('lfn_submission_events')->where($q->expr()->eq('space_id',$q->createNamedParameter($space,$intType)))->executeStatement();
+                $q=$db->getQueryBuilder();
+                $q->delete('lfn_submissions')->where($q->expr()->eq('space_id',$q->createNamedParameter($space,$intType)))->executeStatement();
+            }
+        }
+    }
     // HTTP surface: default off, scopes, status (no fiscal call can happen)
     $sub=$base.'/companies/'.$cid.'/drafts/'.$did.'/submit-restricted';
     $stat=$base.'/companies/'.$cid.'/drafts/'.$did.'/submission-status';
@@ -544,6 +697,17 @@ PHP;
     $subReq=array_replace($req,['expectedProfileRevision'=>5,'authorizeRestrictedSubmission'=>true]);
     $t->checkModule('submission is off by default',$a,$app,'POST',$sub,$subReq,403,
         static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled'&&!isset($v['xml']));
+    foreach(['string true'=>'true','string one'=>'1','string off'=>'off','string no'=>'no','number one'=>1,'null'=>null] as $label=>$value){
+        $t->checkModule('authorization is a literal boolean true only: '.$label.' denied',$a,$app,'POST',$sub,
+            array_replace($subReq,['authorizeRestrictedSubmission'=>$value]),422,
+            static fn(array $v):bool=>($v['error']??null)==='explicit_authorization_required'&&!isset($v['submission']));
+    }
+    $noAuthorization=$subReq;unset($noAuthorization['authorizeRestrictedSubmission']);
+    $t->checkModule('absent authorization denied',$a,$app,'POST',$sub,$noAuthorization,422,
+        static fn(array $v):bool=>($v['error']??null)==='explicit_authorization_required');
+    $t->checkModule('production environment selection denied',$a,$app,'POST',$sub,
+        array_replace($subReq,['environment'=>'production']),422,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_environment_required');
     $t->checkModule('consultation is off by default',$a,$app,'POST',$cons,null,403,
         static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled');
     $t->checkModule('submission status empty without submission',$a,$app,'GET',$stat,null,200,

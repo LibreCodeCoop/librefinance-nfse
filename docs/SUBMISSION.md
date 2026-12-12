@@ -68,6 +68,50 @@ restricted host and the schema release is the one pinned for that environment.
 gateway. `productionFiscalValidity` is always `false` and `authorizationStatus`
 is always `null`.
 
+## Concurrency, fencing and evidence
+
+* **Fencing token.** `attempts` is the fence. Every transition (claim, before-send
+  `submitting`, final outcome, consultation) is a compare-and-set on the exact
+  `attempts` and status observed. A stale worker or a consultation of an older
+  attempt changes nothing; a lost fence on a submit is reported with
+  `recorded: false` (HTTP 202), on a consult as `submission_state_changed` (409).
+* **No lock or lease decides whether a request may be on the wire.** Locks and TTLs
+  cannot prove a paused process will not resume and send, so none is used. The only
+  path to the wire is the fenced `signing -> submitting` transition, which is made
+  durable *before* the request. Recovery boundary, per observed status:
+  * `signing`: provably before the wire. After `SIGNING_FENCE_AFTER` (300 s, only to
+    avoid aborting a healthy attempt) a consultation fences the row to `not_sent` and
+    moves the attempt forward; the stalled worker then fails its own
+    `signing -> submitting` transition and never sends. No network call is needed.
+  * `submitting`: the request may be on the wire, paused, or complete. **Absence is
+    never enough to reopen it.** Only an authoritative receipt found by consultation
+    resolves it (`accepted`); otherwise the row stays `submitting` and the response
+    reports `unresolved: true`, `note: wire_outcome_unknown`. There is deliberately no
+    automatic or API path that reopens it: a process interrupted during the wire call
+    needs out-of-band review in the restricted environment, after which the receipt
+    can still be recorded by a later consultation.
+  * `uncertain` / `absent_after_consult`: the owning worker has finished. A definitive
+    "absent" for the same DPS identity moves `uncertain` to `absent_after_consult`
+    through a fenced transition, and only then may an operator explicitly submit again.
+  Absence remains a point-in-time observation, not proof that a POST never arrived.
+* **Atomic outcome and evidence.** The status change and its append-only event are
+  committed in one short local database transaction, never held across network
+  I/O. If the event cannot be written the state change is rolled back, the row
+  stays `submitting`/`uncertain`, and consultation (never another POST) recovers.
+  A failed compare-and-set is never reported as accepted.
+* **Consultation integrity.** The access key returned by `GET /dps/{id}` must equal
+  the key on the `GET /nfse/{key}` receipt; otherwise the result is `uncertain`
+  (`access_key_mismatch`) and no access key is stored. A non-authoritative
+  consultation never overwrites the wire evidence of the submit.
+* **DPS numbering is global to the issuer.** The unique index is
+  (issuer CNPJ, series, number) across all workspaces and companies, because the
+  official DPS identity carries no tenant or environment. Only an aggregate maximum
+  is read; reservation retries are bounded and only on the exact uniqueness conflict.
+* **Authorization is a literal JSON boolean `true`.** The controller reads the raw
+  request value (no framework coercion); strings such as `"true"`, `"1"`, `"off"`,
+  numbers, `null` and absence are refused with `explicit_authorization_required`
+  before any credential or wire use.
+
 ## Known gaps and non-claims
 
 * The pinned library signs with RSA-SHA1 enveloped XML-DSig. Whether this matches

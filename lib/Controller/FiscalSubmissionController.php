@@ -22,12 +22,19 @@ final class FiscalSubmissionController extends Controller {
     #[NoAdminRequired]
     #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}/submit-restricted')]
     public function submit(int $spaceId, int $companyId, int $draftId, string $issuerCnpj = '',
-        string $environment = '', bool $authorizeRestrictedSubmission = false, string $expectedRequestHash = '',
+        string $environment = '', string $expectedRequestHash = '',
         int $expectedProfileRevision = 0, string $fiscalDate = '', array $facts = []): JSONResponse {
         try {
+            // Raw request value, deliberately NOT a typed bool parameter: the framework would
+            // coerce strings such as "true"/"1"/"off". Only a literal JSON boolean true passes.
+            $authorized = $this->request->getParam('authorizeRestrictedSubmission');
             $result = $this->submissions->submit($spaceId, $companyId, $draftId, $issuerCnpj, $environment,
-                $authorizeRestrictedSubmission, $expectedRequestHash, $expectedProfileRevision, $fiscalDate, $facts);
+                $authorized, $expectedRequestHash, $expectedProfileRevision, $fiscalDate, $facts);
             if (isset($result['submission'])) {
+                if (($result['recorded'] ?? true) === false) {
+                    // The wire outcome could not be committed: never report it as final.
+                    return new JSONResponse($result, 202);
+                }
                 return new JSONResponse($result, $this->submissionStatus((string)$result['submission']['status'],
                     (bool)($result['replayed'] ?? false)));
             }
@@ -81,8 +88,8 @@ final class FiscalSubmissionController extends Controller {
             'authentication_required' => 401,
             'consultation_required', 'submission_in_progress', 'consultation_not_applicable',
                 'stale_profile_revision', 'stale_draft_revision', 'revision_conflict',
-                'reservation_conflict', 'dps_identity_mismatch' => 409,
-            'library_unavailable', 'runtime_extension_missing' => 503,
+                'reservation_conflict', 'dps_identity_mismatch', 'submission_state_changed' => 409,
+            'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed' => 503,
             default => 422,
         };
     }

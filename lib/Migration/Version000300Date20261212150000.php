@@ -52,9 +52,11 @@ final class Version000300Date20261212150000 extends SimpleMigrationStep {
             $t->addColumn('created_at', 'integer', ['notnull' => true]);
             $t->addColumn('updated_at', 'integer', ['notnull' => true]);
             $t->setPrimaryKey(['id']);
-            // One submission per immutable draft revision, one DPS number per issuer.
+            // One submission per immutable draft revision. The DPS identity is global to the
+            // issuer (CNPJ + series + number): the same issuer in several workspaces or
+            // companies can never reuse a number. The official DPS id carries no environment.
             $t->addUniqueIndex(['space_id', 'company_id', 'draft_id', 'draft_request_hash'], 'lfn_sub_draft');
-            $t->addUniqueIndex(['space_id', 'company_id', 'dps_serie', 'dps_number'], 'lfn_sub_number');
+            $t->addUniqueIndex(['issuer_cnpj', 'dps_serie', 'dps_number'], 'lfn_sub_number');
             $t->addUniqueIndex(['dps_id'], 'lfn_sub_dpsid');
             $t->addIndex(['space_id', 'company_id'], 'lfn_sub_company');
         }

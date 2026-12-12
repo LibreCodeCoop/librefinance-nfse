@@ -90,6 +90,10 @@ final class FiscalSubmissionGateway {
                         }
                         $key = $client->queryDps($dpsId);
                         $receipt = $client->query($key);
+                        if ($receipt->chaveAcesso !== $key) {
+                            // Two answers about different documents: authoritative for neither.
+                            return ['outcome' => 'uncertain', 'code' => 'access_key_mismatch', 'receipt' => null];
+                        }
                     } catch (QueryException $e) {
                         $status = (int)($e->httpStatus ?? 0);
                         return ['outcome' => 'uncertain', 'code' => $status === 404 ? 'consult_not_found' : 'consult_failed',

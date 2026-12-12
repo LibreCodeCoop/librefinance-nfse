@@ -33,6 +33,8 @@ final class FiscalSubmissionService {
     /** Statuses whose real outcome is unknown: only consultation may resolve them. */
     public const AMBIGUOUS = ['signing', 'submitting', 'uncertain'];
     public const CONSULTABLE = ['signing', 'submitting', 'uncertain', 'absent_after_consult'];
+    /** Age after which a signing row (no possible wire activity yet) may be fenced away. */
+    public const SIGNING_FENCE_AFTER = 300;
 
     public function __construct(private FinanceApi $finance, private IssuerProfileService $profiles,
         private DpsPreparationService $preparation, private FiscalSubmissionRepository $repo,
@@ -44,20 +46,22 @@ final class FiscalSubmissionService {
      * @return array<string,mixed>
      */
     public function submit(int $spaceId, int $companyId, int $draftId, string $issuerCnpj, string $environment,
-        bool $authorized, string $expectedRequestHash, int $expectedProfileRevision, string $fiscalDate,
+        mixed $authorized, string $expectedRequestHash, int $expectedProfileRevision, string $fiscalDate,
         array $facts): array {
         $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
         $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
         $uid = $this->uid();
-        if (!$this->gateway->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
-        }
+        // Request-shape gates first (they reveal nothing and precede any credential or wire use).
         if ($environment !== self::ENVIRONMENT) {
             throw new DomainException('restricted_environment_required');
         }
+        // Literal JSON boolean true only: no truthy strings, numbers, null or absence.
         if ($authorized !== true) {
             throw new DomainException('explicit_authorization_required');
+        }
+        if (!$this->gateway->enabled()) {
+            throw new DomainException('restricted_submission_disabled');
         }
 
         $existing = $expectedRequestHash === '' ? null
@@ -120,18 +124,22 @@ final class FiscalSubmissionService {
             throw new DomainException('dps_identity_mismatch');
         }
 
-        // Atomic claim: exactly one caller proceeds; also counts the attempt.
-        if (!$this->repo->transition($id, self::SUBMITTABLE, 'signing', ['error_code' => null], true)) {
+        // Fenced claim: only the observer of exactly this status/attempt proceeds, and the
+        // wire can only be reached through the fenced signing -> submitting transition below.
+        $observed = (int)$row['attempts'];
+        $attempt = $observed + 1;
+        if (!$this->repo->transition($id, self::SUBMITTABLE, $observed, 'signing',
+            ['error_code' => null], $attempt)) {
             throw new DomainException('submission_in_progress');
         }
-        $attempt = (int)$row['attempts'] + 1;
 
-        $before = function (string $signed) use ($id, $dpsId, $final): void {
+        $before = function (string $signed) use ($id, $dpsId, $attempt): void {
             if ($this->dpsId($signed) !== $dpsId || !str_contains($signed, '<tpAmb>2</tpAmb>')) {
                 throw new DomainException('dps_identity_mismatch');
             }
-            // Evidence first, wire second: 'submitting' is persisted before any I/O.
-            if (!$this->repo->transition($id, ['signing'], 'submitting', [
+            // Evidence first, wire second, fenced by this attempt: a superseded claimant
+            // (its signing row was fenced away) fails here and never reaches the wire.
+            if (!$this->repo->transition($id, ['signing'], $attempt, 'submitting', [
                 'signed_xml' => $signed, 'signed_xml_sha256' => hash('sha256', $signed)])) {
                 throw new DomainException('submission_in_progress');
             }
@@ -142,9 +150,10 @@ final class FiscalSubmissionService {
             $out = ['outcome' => 'not_sent', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
                 'responseSha256' => null, 'responseBody' => null, 'signedXml' => null, 'fingerprint' => null];
         }
-        $this->record($row, $id, 'submit', $attempt, $out, $uid, ['signing', 'submitting']);
+        $recorded = $this->record($row, $id, 'submit', $attempt, $out, $uid, ['signing', 'submitting'], null);
         $row = $this->repo->find($spaceId, $companyId, $draftId, $expectedRequestHash) ?? $row;
-        return ['submission' => $this->present($row), 'replayed' => false, 'submitted' => true];
+        return ['submission' => $this->present($row), 'replayed' => false, 'submitted' => true,
+            'recorded' => $recorded === 'ok'];
     }
 
     /** @return array<string,mixed> */
@@ -162,7 +171,21 @@ final class FiscalSubmissionService {
             'restrictedSubmissionEnabled' => $this->gateway->enabled()];
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * Recovery by DPS identity, bounded by what the durable state can prove.
+     *  - signing: no byte can have reached the wire (the only path to the wire is the
+     *    fenced signing -> submitting transition). A row older than SIGNING_FENCE_AFTER
+     *    seconds is fenced to not_sent with the attempt moved forward, so the old worker
+     *    fails its own transition and never sends. This does not rely on the clock for
+     *    safety, only to avoid aborting a healthy attempt.
+     *  - submitting: the request may be on the wire, may be paused or may have completed.
+     *    Absence is NEVER enough to reopen it; only an authoritative receipt resolves it.
+     *    Otherwise it stays unresolved (note wire_outcome_unknown) for out-of-band review.
+     *  - uncertain / absent_after_consult: the owner finished; a definitive "absent" for the
+     *    same DPS identity allows an explicit, fenced retry.
+     * Every write is fenced by the attempt and status observed.
+     * @return array<string,mixed>
+     */
     public function consult(int $spaceId, int $companyId, int $draftId): array {
         $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
         $draft = $this->repo->draft($spaceId, $companyId, $draftId);
@@ -178,64 +201,123 @@ final class FiscalSubmissionService {
         if ($row === null) {
             throw new DomainException('submission_not_found');
         }
-        if (!in_array((string)$row['status'], self::CONSULTABLE, true) || $row['dps_id'] === null) {
+        $status = (string)$row['status'];
+        if (!in_array($status, self::CONSULTABLE, true) || $row['dps_id'] === null) {
             throw new DomainException('consultation_not_applicable');
         }
         $id = (int)$row['id'];
-        // The immutable binding stored at reservation, never the latest profile.
-        try {
-            $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'],
-                self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
-            $out = $this->gateway->consult($binding, (string)$row['dps_id']);
-        } catch (FiscalCredentialException $e) {
-            $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
+        $observed = (int)$row['attempts'];
+        $note = null;
+        $result = null;
+        if ($status === 'signing') {
+            $out = ['outcome' => 'not_sent', 'code' => 'signing_abandoned', 'receipt' => null, 'httpStatus' => null,
                 'responseSha256' => null, 'responseBody' => null];
+            if (time() - (int)$row['updated_at'] < self::SIGNING_FENCE_AFTER) {
+                $note = 'submission_in_progress';
+            } else {
+                $result = $this->record($row, $id, 'consult', $observed, $out, $uid, ['signing'], $observed + 1);
+            }
+        } else {
+            // The immutable binding stored at reservation, never the latest profile.
+            try {
+                $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'],
+                    self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+                $out = $this->gateway->consult($binding, (string)$row['dps_id']);
+            } catch (FiscalCredentialException $e) {
+                $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
+                    'responseSha256' => null, 'responseBody' => null];
+            }
+            if ((string)$out['outcome'] === 'accepted') {
+                // Positive authoritative receipt resolves any in-flight or ambiguous state.
+                $result = $this->record($row, $id, 'consult', $observed, $out, $uid, self::CONSULTABLE, null);
+            } elseif ((string)$out['outcome'] === 'absent') {
+                if ($status === 'submitting') {
+                    $note = 'wire_outcome_unknown';
+                } else {
+                    $result = $this->record($row, $id, 'consult', $observed, $out, $uid,
+                        ['uncertain', 'absent_after_consult'], null);
+                }
+            }
         }
-        $this->record($row, $id, 'consult', (int)$row['attempts'], $out, $uid, self::CONSULTABLE);
+        if ($result === null) {
+            // No state change: keep only the evidence of what was observed.
+            try {
+                $this->repo->event($this->eventOf($row, 'consult', $observed, $out, $uid, $note));
+            } catch (\Throwable $e) {
+                $this->logger->warning('librefinance_nfse consult evidence not stored',
+                    ['app' => 'librefinance_nfse', 'submissionId' => $id, 'exception' => $e::class]);
+            }
+        } elseif ($result === 'stale') {
+            throw new DomainException('submission_state_changed');
+        } elseif ($result === 'error') {
+            throw new DomainException('evidence_commit_failed');
+        }
         return ['submission' => $this->present($this->repo->find($spaceId, $companyId, $draftId) ?? $row),
-            'consulted' => true];
+            'consulted' => true, 'stateChanged' => $result === 'ok', 'note' => $note,
+            'unresolved' => $status === 'submitting' && $result !== 'ok'];
     }
 
     /**
-     * Persists one outcome (compare-and-set) and an append-only evidence event.
+     * Fenced state change plus its evidence event in one short local transaction.
      * @param array<string,mixed> $row @param array<string,mixed> $out @param list<string> $from
+     * @return string 'ok' | 'stale' (fence lost, nothing written) | 'error' (rolled back)
      */
-    private function record(array $row, int $id, string $kind, int $attempt, array $out, string $uid, array $from): void {
+    private function record(array $row, int $id, string $kind, int $fence, array $out, string $uid, array $from,
+        ?int $newAttempts): string {
         $outcome = (string)$out['outcome'];
-        $fields = ['http_status' => $out['httpStatus'] ?? null, 'response_sha256' => $out['responseSha256'] ?? null,
-            'response_body' => $out['responseBody'] ?? null, 'error_code' => $out['code'] ?? null];
-        if (is_string($out['fingerprint'] ?? null)) {
-            $fields['certificate_fingerprint'] = $out['fingerprint'];
-        }
-        $receipt = $out['receipt'] ?? null;
         $status = match ($outcome) {
             'accepted' => 'accepted', 'rejected' => 'rejected', 'absent' => 'absent_after_consult',
             'not_sent' => 'not_sent', default => 'uncertain',
         };
-        if ($outcome === 'accepted' && $receipt !== null) {
-            $fields += ['access_key' => (string)$receipt->chaveAcesso, 'nfse_number' => (string)$receipt->nfseNumber,
-                'issued_at' => (string)$receipt->dataEmissao, 'error_code' => null];
+        $fields = ['error_code' => $out['code'] ?? null];
+        // A consultation only overwrites the wire evidence of the submit when it is authoritative.
+        if ($kind === 'submit' || $outcome === 'accepted') {
+            $fields += ['http_status' => $out['httpStatus'] ?? null, 'response_sha256' => $out['responseSha256'] ?? null,
+                'response_body' => $out['responseBody'] ?? null];
+            if (($fields['response_sha256'] ?? null) === null) {
+                unset($fields['http_status'], $fields['response_sha256'], $fields['response_body']);
+            }
         }
-        if ($kind === 'consult' && in_array($outcome, ['uncertain'], true)) {
-            // A failed consultation changes nothing about what is known.
-            $status = (string)$row['status'] === 'signing' || (string)$row['status'] === 'submitting' ? 'uncertain' : (string)$row['status'];
+        if (is_string($out['fingerprint'] ?? null)) {
+            $fields['certificate_fingerprint'] = $out['fingerprint'];
         }
-        // Do not discard the earlier wire evidence when this step did not touch the wire.
-        if ($fields['response_sha256'] === null) {
-            unset($fields['http_status'], $fields['response_sha256'], $fields['response_body']);
+        $receipt = $out['receipt'] ?? null;
+        if ($outcome === 'accepted') {
+            if ($receipt === null) {
+                return 'error';
+            }
+            $fields['access_key'] = (string)$receipt->chaveAcesso;
+            $fields['nfse_number'] = (string)$receipt->nfseNumber;
+            $fields['issued_at'] = (string)$receipt->dataEmissao;
+            $fields['error_code'] = null;
         }
-        $moved = $this->repo->transition($id, $from, $status, $fields);
-        if (!$moved && $outcome === 'not_sent') {
-            $moved = $this->repo->transition($id, ['signing', 'submitting'], 'uncertain', ['error_code' => 'state_write_failed']);
+        try {
+            $ok = $this->repo->finalize($id, $from, $fence, $status, $fields, $newAttempts,
+                $this->eventOf($row, $kind, $fence, $out, $uid, null));
+        } catch (\Throwable $e) {
+            $this->logger->error('librefinance_nfse submission evidence commit failed; state unchanged',
+                ['app' => 'librefinance_nfse', 'submissionId' => $id, 'kind' => $kind, 'exception' => $e::class]);
+            return 'error';
         }
-        $this->repo->event($id, (int)$row['space_id'], (int)$row['company_id'], $kind, $attempt, $outcome,
-            isset($out['httpStatus']) ? (int)$out['httpStatus'] : null, $out['responseSha256'] ?? null,
-            $out['code'] ?? null, $uid);
         $this->logger->info('librefinance_nfse restricted submission', [
             'app' => 'librefinance_nfse', 'event' => 'fiscal_submission_' . $kind, 'uid' => $uid,
             'spaceId' => (int)$row['space_id'], 'companyId' => (int)$row['company_id'], 'submissionId' => $id,
-            'outcome' => $outcome, 'status' => $status, 'code' => $out['code'] ?? null, 'recorded' => $moved,
+            'outcome' => $outcome, 'status' => $status, 'code' => $out['code'] ?? null, 'recorded' => $ok,
         ]);
+        return $ok ? 'ok' : 'stale';
+    }
+
+    /**
+     * @param array<string,mixed> $row @param array<string,mixed> $out
+     * @return array<string,int|string|null>
+     */
+    private function eventOf(array $row, string $kind, int $attempt, array $out, string $uid, ?string $note): array {
+        return ['submission_id' => (int)$row['id'], 'space_id' => (int)$row['space_id'],
+            'company_id' => (int)$row['company_id'], 'kind' => $kind, 'attempt' => $attempt,
+            'outcome' => (string)$out['outcome'],
+            'http_status' => isset($out['httpStatus']) ? (int)$out['httpStatus'] : null,
+            'payload_sha256' => $out['responseSha256'] ?? null,
+            'error_code' => $note ?? ($out['code'] ?? null), 'created_by' => $uid];
     }
 
     private function dpsId(string $xml): ?string {

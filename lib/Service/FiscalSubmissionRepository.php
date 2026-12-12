@@ -10,9 +10,12 @@ use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\IDBConnection;
 
 /**
- * Durable submission identity and evidence. Every query is scoped by space and
- * company. State changes are conditional (compare-and-set on the current
- * status) so concurrent requests cannot both claim the same submission.
+ * Durable submission identity and evidence. Reads are scoped by space and
+ * company. Every state change is a compare-and-set fenced by the observed
+ * attempt AND status, so concurrent requests, stale workers and stale
+ * consultations cannot overwrite a newer or terminal state. No lock, lease or
+ * time-based ownership is used to decide whether a request may be on the wire:
+ * only the durable status/attempt fence is (see FiscalSubmissionService).
  */
 final class FiscalSubmissionRepository {
     public const SERIE = '00001';
@@ -52,15 +55,18 @@ final class FiscalSubmissionRepository {
     public function reserve(int $spaceId, int $companyId, int $draftId, string $requestHash,
         int $profileRevision, string $credentialRevision, string $issuerCnpj, string $environment,
         string $schemaRelease, string $uid): array {
-        for ($attempt = 0; $attempt < 5; $attempt++) {
+        // The DPS identity (issuer CNPJ + series + number) is global to the issuer, not
+        // to a workspace: number across ALL spaces/companies sharing the issuer. Only
+        // the aggregate maximum is read; no other tenant's row is returned. Bounded
+        // retries apply only to the exact uniqueness conflict.
+        for ($attempt = 0; $attempt < 8; $attempt++) {
             $existing = $this->find($spaceId, $companyId, $draftId, $requestHash);
             if ($existing !== null) {
                 return $existing;
             }
             $m = $this->db->getQueryBuilder();
             $m->select($m->func()->max('dps_number'))->from(self::TABLE)
-                ->where($m->expr()->eq('space_id', $m->createNamedParameter($spaceId, IQueryBuilder::PARAM_INT)))
-                ->andWhere($m->expr()->eq('company_id', $m->createNamedParameter($companyId, IQueryBuilder::PARAM_INT)))
+                ->where($m->expr()->eq('issuer_cnpj', $m->createNamedParameter($issuerCnpj)))
                 ->andWhere($m->expr()->eq('dps_serie', $m->createNamedParameter(self::SERIE)));
             $next = (int)$m->executeQuery()->fetchOne() + 1;
             $now = time();
@@ -101,26 +107,55 @@ final class FiscalSubmissionRepository {
     }
 
     /**
-     * Compare-and-set: applies $fields only if the row is currently in one of
-     * $from. Returns whether this caller won the transition.
+     * Fenced compare-and-set. $attempts is the attempt (fencing token) the caller
+     * observed; the row changes only if it still carries exactly that attempt AND
+     * one of the $from statuses. A stale worker or consultation therefore wins
+     * nothing. $newAttempts (optional) moves the fence forward.
      * @param list<string> $from
      * @param array<string,int|string|null> $fields
      */
-    public function transition(int $id, array $from, string $to, array $fields = [], bool $countAttempt = false): bool {
+    public function transition(int $id, array $from, int $attempts, string $to, array $fields = [],
+        ?int $newAttempts = null): bool {
         $q = $this->db->getQueryBuilder();
         $q->update(self::TABLE)->set('status', $q->createNamedParameter($to))
             ->set('updated_at', $q->createNamedParameter(time(), IQueryBuilder::PARAM_INT));
-        if ($countAttempt) {
-            $q->set('attempts', $q->createFunction('attempts + 1'));
+        if ($newAttempts !== null) {
+            $q->set('attempts', $q->createNamedParameter($newAttempts, IQueryBuilder::PARAM_INT));
         }
         foreach ($fields as $column => $value) {
-            $type = $value === null ? IQueryBuilder::PARAM_NULL
-                : (is_int($value) ? IQueryBuilder::PARAM_INT : IQueryBuilder::PARAM_STR);
-            $q->set($column, $q->createNamedParameter($value, $type));
+            $q->set($column, $q->createNamedParameter($value, self::typeOf($value)));
         }
         $q->where($q->expr()->eq('id', $q->createNamedParameter($id, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('attempts', $q->createNamedParameter($attempts, IQueryBuilder::PARAM_INT)))
             ->andWhere($q->expr()->in('status', $q->createNamedParameter($from, IQueryBuilder::PARAM_STR_ARRAY)));
         return $q->executeStatement() === 1;
+    }
+
+    /**
+     * State change and its append-only evidence event commit atomically (short
+     * local transaction, never held across network I/O). Returns false, with
+     * nothing written, when the fence no longer matches. If the event insert
+     * fails the state change is rolled back and the exception is rethrown, so the
+     * row stays recoverable by consultation without another POST.
+     * @param list<string> $from
+     * @param array<string,int|string|null> $fields
+     * @param array<string,int|string|null> $event
+     */
+    public function finalize(int $id, array $from, int $attempts, string $to, array $fields,
+        ?int $newAttempts, array $event): bool {
+        $this->db->beginTransaction();
+        try {
+            if (!$this->transition($id, $from, $attempts, $to, $fields, $newAttempts)) {
+                $this->db->rollBack();
+                return false;
+            }
+            $this->insertEvent($event + ['submission_id' => $id]);
+            $this->db->commit();
+            return true;
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
+        }
     }
 
     /** Sets the DPS identity once; it can never change afterwards. */
@@ -133,23 +168,29 @@ final class FiscalSubmissionRepository {
         return $q->executeStatement() === 1;
     }
 
-    public function event(int $submissionId, int $spaceId, int $companyId, string $kind, int $attempt,
-        string $outcome, ?int $httpStatus, ?string $payloadSha256, ?string $errorCode, string $uid): void {
-        $i = IQueryBuilder::PARAM_INT;
-        $n = IQueryBuilder::PARAM_NULL;
+    /**
+     * Standalone evidence (no state change), e.g. a failed consultation.
+     * @param array<string,int|string|null> $event
+     */
+    public function event(array $event): void {
+        $this->insertEvent($event);
+    }
+
+    /** @param array<string,int|string|null> $event */
+    private function insertEvent(array $event): void {
         $q = $this->db->getQueryBuilder();
-        $q->insert('lfn_submission_events')->values([
-            'submission_id' => $q->createNamedParameter($submissionId, $i),
-            'space_id' => $q->createNamedParameter($spaceId, $i),
-            'company_id' => $q->createNamedParameter($companyId, $i),
-            'kind' => $q->createNamedParameter($kind),
-            'attempt' => $q->createNamedParameter($attempt, $i),
-            'outcome' => $q->createNamedParameter($outcome),
-            'http_status' => $q->createNamedParameter($httpStatus, $httpStatus === null ? $n : $i),
-            'payload_sha256' => $q->createNamedParameter($payloadSha256, $payloadSha256 === null ? $n : IQueryBuilder::PARAM_STR),
-            'error_code' => $q->createNamedParameter($errorCode, $errorCode === null ? $n : IQueryBuilder::PARAM_STR),
-            'created_by' => $q->createNamedParameter($uid),
-            'created_at' => $q->createNamedParameter(time(), $i),
-        ])->executeStatement();
+        $values = [];
+        foreach (['submission_id', 'space_id', 'company_id', 'kind', 'attempt', 'outcome', 'http_status',
+            'payload_sha256', 'error_code', 'created_by'] as $column) {
+            $value = $event[$column] ?? null;
+            $values[$column] = $q->createNamedParameter($value, self::typeOf($value));
+        }
+        $values['created_at'] = $q->createNamedParameter(time(), IQueryBuilder::PARAM_INT);
+        $q->insert('lfn_submission_events')->values($values)->executeStatement();
+    }
+
+    private static function typeOf(int|string|null $value): int {
+        return $value === null ? IQueryBuilder::PARAM_NULL
+            : (is_int($value) ? IQueryBuilder::PARAM_INT : IQueryBuilder::PARAM_STR);
     }
 }

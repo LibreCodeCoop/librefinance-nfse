@@ -27,6 +27,21 @@ final class Application extends App implements IBootstrap {
                     $c->get(\OCP\IConfig::class)->getSystemValue(
                         \OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::CONFIG_KEY,false)===true);
             });
+        $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalEvidenceService::class,
+            static fn($c)=>new \OCA\LibreFinanceNfse\Service\FiscalEvidenceService(
+                $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceRepository::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceGateway::class),
+                $c->get(\OCP\IUserSession::class),
+                $c->get(\Psr\Log\LoggerInterface::class)));
+        // Same trusted, server-owned opt-in for evidence retrieval and cancellation; default off.
+        $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::class,
+            static function($c){
+                return new \OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport(
+                    $c->get(\OCP\IConfig::class)->getSystemValue(
+                        \OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::CONFIG_KEY,false)===true);
+            });
     }
     public function boot(IBootContext $context):void {}
 }

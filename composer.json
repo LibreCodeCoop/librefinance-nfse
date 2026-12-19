@@ -5,7 +5,7 @@
   "license": "AGPL-3.0-or-later",
   "require": {
     "php": "^8.3",
-    "librecodeoop/nfse-php": "dev-main#107b0971122c6d7dc293bf865b275b2607d4c619"
+    "librecodeoop/nfse-php": "dev-main#2d4827cbc987870c5c250a66322c49a004fec6cf"
   },
   "autoload": {
     "psr-4": {
@@ -24,12 +24,12 @@
         "source": {
           "type": "git",
           "url": "https://github.com/LibreCodeCoop/nfse-php.git",
-          "reference": "107b0971122c6d7dc293bf865b275b2607d4c619"
+          "reference": "2d4827cbc987870c5c250a66322c49a004fec6cf"
         },
         "dist": {
           "type": "zip",
-          "url": "https://api.github.com/repos/LibreCodeCoop/nfse-php/zipball/107b0971122c6d7dc293bf865b275b2607d4c619",
-          "reference": "107b0971122c6d7dc293bf865b275b2607d4c619",
+          "url": "https://api.github.com/repos/LibreCodeCoop/nfse-php/zipball/2d4827cbc987870c5c250a66322c49a004fec6cf",
+          "reference": "2d4827cbc987870c5c250a66322c49a004fec6cf",
           "shasum": ""
         },
         "require": {

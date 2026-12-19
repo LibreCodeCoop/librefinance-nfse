@@ -21,6 +21,8 @@ use OCP\IDBConnection;
  * authorization status. The XML is built and validated by nfse-php against its
  * pinned XSDs; that is NOT evidence of official schema compatibility.
  * No tax or recipient fact is inferred: every one must be supplied explicitly.
+ * Company settings of the issuer profile (provider contact, ISSQN details, tpRetISSQN,
+ * PIS/COFINS, IBS/CBS when enabled) take precedence over request facts.
  */
 final class DpsPreparationService {
     /** environment => [tpAmb, schema release, earliest fiscal date for that release] */
@@ -287,8 +289,17 @@ final class DpsPreparationService {
         if (!preg_match('/^[0-9]{9}$/D', $nbs)) {
             $codes[] = 'nbs_missing_or_invalid';
         }
-        $withholding = $facts['issWithholding'] ?? null;
-        $withholding = is_int($withholding) ? $withholding : (is_string($withholding) && ctype_digit($withholding) ? (int)$withholding : 0);
+        // tpRetISSQN is a company setting in akaunting-nfse (no per-invoice decision): the profile
+        // value wins and a differing request value is refused. Only a profile without it (a revision
+        // older than schema 4, or not configured) still takes the request's issWithholding.
+        $rawWithholding = $facts['issWithholding'] ?? null;
+        $requested = is_int($rawWithholding) ? $rawWithholding
+            : (is_string($rawWithholding) && ctype_digit($rawWithholding) ? (int)$rawWithholding : null);
+        $profileWithholding = isset($profile['issRetentionType']) ? (int)$profile['issRetentionType'] : null;
+        $withholding = $profileWithholding ?? $requested ?? 0;
+        if ($profileWithholding !== null && $rawWithholding !== null && $requested !== $profileWithholding) {
+            $codes[] = 'iss_withholding_profile_conflict';
+        }
         if (!in_array($withholding, [1, 2, 3], true)) {
             $codes[] = 'iss_withholding_missing_or_invalid';
         }
@@ -309,8 +320,28 @@ final class DpsPreparationService {
         $opCode = self::str($ibs['operationIndicator'] ?? null);
         $cst = self::str($ibs['cst'] ?? null);
         $class = self::str($ibs['classification'] ?? null);
-        if ($indFinal === null || $indDest === null || !preg_match('/^[0-9]{6}$/D', $opCode)
+        if (($profile['ibsCbsEnabled'] ?? false) === true) {
+            // Company IBS/CBS classification (akaunting-nfse updateFederal): the profile wins; a
+            // request may repeat it but never change it.
+            $fromProfile = [
+                'indFinal' => $profile['ibsCbsIndFinal'] === null ? null : (int)$profile['ibsCbsIndFinal'],
+                'recipientIndicator' => (int)$profile['ibsCbsIndDest'],
+                'operationIndicator' => (string)$profile['ibsCbsOperationIndicator'],
+                'cst' => (string)$profile['ibsCbsCst'], 'classification' => (string)$profile['ibsCbsClassification'],
+            ];
+            $given = ['indFinal' => $indFinal, 'recipientIndicator' => $indDest, 'operationIndicator' => $opCode,
+                'cst' => $cst, 'classification' => $class];
+            foreach ($fromProfile as $key => $value) {
+                if (array_key_exists($key, $ibs) && $ibs[$key] !== null && $given[$key] !== $value) {
+                    $codes[] = 'ibscbs_profile_conflict';
+                    break;
+                }
+            }
+            ['indFinal' => $indFinal, 'recipientIndicator' => $indDest, 'operationIndicator' => $opCode,
+                'cst' => $cst, 'classification' => $class] = $fromProfile;
+        } elseif ($indFinal === null || $indDest === null || !preg_match('/^[0-9]{6}$/D', $opCode)
             || !preg_match('/^[0-9]{3}$/D', $cst) || !preg_match('/^[0-9]{6}$/D', $class)) {
+            // IBS/CBS not enabled in the profile: per-draft facts, as before schema 4.
             $codes[] = 'ibscbs_classification_missing_or_invalid';
         }
 
@@ -376,6 +407,13 @@ final class DpsPreparationService {
         $amount = (int)$draft['amount_minor'];
         $value = intdiv($amount, 100) . '.' . str_pad((string)($amount % 100), 2, '0', STR_PAD_LEFT);
         $apuration = $profile['simplesApuration'];
+        // PIS/COFINS: only a valid TSTipoCST other than 00 is sent (alone: base, rates and amounts
+        // are not modelled). tpRetPisCofins is never sent; the profile accepts only 0 and 2, which
+        // InvoiceFederalPayloadResolver omits too, and the group never goes out without a CST.
+        $cstPisCofins = str_pad((string)($profile['pisCofinsCst'] ?? ''), 2, '0', STR_PAD_LEFT);
+        if ($cstPisCofins === '00' || !in_array($cstPisCofins, IssuerProfileService::PISCOFINS_CSTS, true)) {
+            $cstPisCofins = '';
+        }
         $dps = new DpsData(
             cnpjPrestador: (string)$profile['issuerCnpj'],
             municipioIbge: (string)$profile['municipalityCode'],
@@ -383,6 +421,9 @@ final class DpsPreparationService {
             valorServico: $value,
             aliquota: $rate,
             discriminacao: (string)$draft['description'],
+            // Provider contact as akaunting-nfse sends it: phone digits only, e-mail as stored.
+            prestadorTelefone: (string)preg_replace('/\D+/', '', (string)($profile['providerPhone'] ?? '')),
+            prestadorEmail: (string)($profile['providerEmail'] ?? ''),
             prestadorInscricaoMunicipal: (string)($profile['municipalRegistration'] ?? ''),
             tipoAmbiente: $env[0],
             versaoAplicativo: 'librefinance-nfse',
@@ -406,10 +447,20 @@ final class DpsPreparationService {
             opcaoSimplesNacional: (int)$profile['simplesOption'],
             regimeEspecialTributacao: (int)$profile['specialRegime'],
             tributacaoIssqn: (int)$profile['issqnTaxation'],
+            // ISSQN details of the profile; already cleared there unless they apply (IssqnPayloadResolver).
+            issqnPaisResultado: $profile['issqnTaxation'] === '3' ? (string)($profile['issqnResultCountry'] ?? '') : '',
+            issqnTipoImunidade: $profile['issqnTaxation'] === '2' && ($profile['issqnImmunityType'] ?? null) !== null
+                ? (int)$profile['issqnImmunityType'] : null,
+            issqnTipoSuspensao: $profile['issqnTaxation'] === '1' && ($profile['issqnSuspensionType'] ?? null) !== null
+                ? (int)$profile['issqnSuspensionType'] : null,
+            issqnNumeroProcessoSuspensao: $profile['issqnTaxation'] === '1'
+                ? (string)($profile['issqnSuspensionProcess'] ?? '') : '',
             tipoRetencaoIss: $withholding,
             totalTributosPercentualFederal: $totals['federal'],
             totalTributosPercentualEstadual: $totals['state'],
             totalTributosPercentualMunicipal: $totals['municipal'],
+            federalPiscofinsSituacaoTributaria: $cstPisCofins,
+            federalPiscofinsTipoRetencao: '',
             ibsCbsFinalidade: 0,
             ibsCbsIndFinal: $indFinal,
             ibsCbsCodigoIndicadorOperacao: $opCode,

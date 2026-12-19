@@ -38,9 +38,18 @@ final class IssuerProfileController extends Controller {
         // Raw values: only strings are accepted (absent or null keeps the latest revision's value, else the default), never coerced.
         $environment = $this->request->getParam('environment');
         $dpsSeries = $this->request->getParam('dpsSeries');
+        // Schema 4 fiscal settings, raw: absent/null keeps the latest revision's value; the service checks types.
+        $fiscal = [];
+        foreach (array_merge(array_keys(IssuerProfileService::FISCAL_FIELDS),
+            array_keys(IssuerProfileService::FISCAL_FLAGS)) as $key) {
+            $value = $this->request->getParam($key);
+            if ($value !== null) {
+                $fiscal[$key] = $value;
+            }
+        }
         return $this->respond(function () use ($spaceId, $companyId, $issuerCnpj, $municipalityCode, $serviceCode,
             $simplesOption, $simplesApuration, $specialRegime, $issqnTaxation, $credentialRef, $municipalRegistration,
-            $environment, $dpsSeries) {
+            $environment, $dpsSeries, $fiscal) {
             if ($environment !== null && !is_string($environment)) {
                 throw new DomainException('environment_invalid');
             }
@@ -49,7 +58,7 @@ final class IssuerProfileController extends Controller {
             }
             return $this->profiles->save($spaceId, $companyId, $issuerCnpj,
                 $municipalityCode, $serviceCode, $simplesOption, $simplesApuration, $specialRegime,
-                $issqnTaxation, $credentialRef, $municipalRegistration, $environment, $dpsSeries);
+                $issqnTaxation, $credentialRef, $municipalRegistration, $environment, $dpsSeries, $fiscal);
         }, 201);
     }
 

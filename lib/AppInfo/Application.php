@@ -57,6 +57,20 @@ final class Application extends App implements IBootstrap {
                     null,false,
                     $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::PRODUCTION_CONFIG_KEY,false)===true);
             });
+        // Municipal parameters (ADN parametrização) need the client certificate: same opt-ins, default off.
+        $context->registerService(\OCA\LibreFinanceNfse\Service\MunicipalParametersTransport::class,
+            static function($c){
+                $config=$c->get(\OCP\IConfig::class);
+                return new \OCA\LibreFinanceNfse\Service\MunicipalParametersTransport(
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::CONFIG_KEY,false)===true,
+                    null,
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::PRODUCTION_CONFIG_KEY,false)===true);
+            });
+        $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalLookupService::class,
+            static fn($c)=>new \OCA\LibreFinanceNfse\Service\FiscalLookupService(
+                $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\IbgeLocalityClient::class),
+                $c->get(\OCP\ICacheFactory::class)));
     }
     public function boot(IBootContext $context):void {}
 }

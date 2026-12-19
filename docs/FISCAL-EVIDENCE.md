@@ -56,19 +56,20 @@ The signed submission XML and its hash remain in `lfn_submissions`.
 
 With the trusted system value `librefinance_nfse_layout_files` set to boolean `true` (default off; no request
 can enable it), every **newly** preserved `nfse_xml` and `danfse_pdf` of a consultation is also saved in
-Nextcloud Files through the core `FinanceApi::storeModuleFile()`: as the person consulting, in the
-workspace's NFS-e file layout (root folder and path template configured in LibreFinance, kind `nfse`), and
-linked as evidence of `librefinance_nfse` / `draft:<draftId>`. Placeholder values: `date` (the issue date
-of the receipt), `nfse_number`, `chave_acesso` and `cnpj` (the issuer). A repeated consultation never
-writes the same artifact again.
+Nextcloud Files through the core `FinanceApi::storeModuleFile()`: as the person consulting, in the workspace's
+NFS-e file layout (root folder and the single placeholder template of kind `nfse`, configured in LibreFinance's
+file layout settings; the XML and the PDF differ only by extension), and linked as evidence of
+`librefinance_nfse` / `draft:<draftId>`. Placeholder values: `date` (the Brazilian calendar date of the issue),
+`nfse_number`, `chave_acesso`, `rps_number` (DPS number), `cnpj` (the issuer), `customer_name` and
+`customer_tax_id` (see [ARTIFACT-PATHS.md](ARTIFACT-PATHS.md)). Each write is recorded per artifact
+(`lfn_artifact_files`), so a repeated consultation never writes the same artifact again.
 
 The database artifact stays the authoritative evidence: a file that cannot be written never fails the
 consultation. The result reports one code per document in `document.layoutFiles` (`stored`,
-`file_root_not_configured`, `invalid_file_date`, `file_write_failed` or another core error code) and the
-failure is logged without content. Saving happens only for the artifact a consultation creates: a document
-whose save failed (or that was preserved while the option was off) is not written again by later
-consultations; download it from the artifact route instead. Consultations are interactive (the signed-in
-operator), so the file is always written as that person.
+`file_root_not_configured`, `file_root_unavailable`, `invalid_file_date`, `file_write_failed` or another core
+error code) and the failure is logged without content. A document whose save failed (or that was preserved
+while the option was off) is written by the backfill route `store-fiscal-files`; consultations are
+interactive (the signed-in operator), so the file is always written as that person.
 
 Documents of both environments use the same layout. Restricted-environment documents have no fiscal
 validity: only enable the option for a workspace whose NFS-e folder is meant for the environment its

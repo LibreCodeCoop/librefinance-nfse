@@ -123,6 +123,18 @@ final class InvoiceNfseController extends Controller {
             $documentId, $issuerCnpj), 200));
     }
 
+    /**
+     * Backfill: (re)store the Nextcloud files (NFS-e XML, DANFSe PDF) of the invoice's accepted NFS-e from its
+     * preserved evidence, where the workspace's `nfse` file layout (LibreFinance) says. Operator only; idempotent.
+     */
+    #[NoAdminRequired]
+    #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/invoices/{documentId}/nfse/store-files',
+        requirements: self::DOC)]
+    public function storeFiles(int $spaceId, int $companyId, int $documentId, string $issuerCnpj = ''): JSONResponse {
+        return $this->respond(fn(): JSONResponse => new JSONResponse($this->nfse->storeFiles($spaceId, $companyId,
+            $documentId, $issuerCnpj), 200));
+    }
+
     /** @return array<string,mixed> */
     private function facts(): array {
         $facts = $this->request->getParam('facts');
@@ -138,15 +150,16 @@ final class InvoiceNfseController extends Controller {
                 'space_not_found', 'module_not_found', 'company_not_found', 'document_not_found', 'draft_not_found',
                     'submission_not_found', 'invoice_nfse_not_found', 'contact_not_found' => 404,
                 'permission_denied', 'module_disabled', 'restricted_submission_disabled',
-                    'production_submission_disabled' => 403,
+                    'production_submission_disabled', 'artifact_files_disabled' => 403,
                 'authentication_required' => 401,
                 'consultation_required', 'submission_in_progress', 'submission_state_changed',
                     'submission_environment_mismatch', 'stale_profile_revision', 'stale_draft_revision',
                     'reservation_conflict', 'dps_identity_mismatch', 'idempotency_conflict', 'cancellation_conflict',
                     'access_key_mismatch', 'idempotency_key_conflict', 'submission_not_accepted', 'nfse_not_accepted',
                     'substitution_pending', 'invoice_nfse_conflict', 'invoice_nfse_other_company',
-                    'nfse_not_discardable', 'substitution_environment_mismatch' => 409,
-                'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed' => 503,
+                    'nfse_not_discardable', 'substitution_environment_mismatch', 'evidence_not_retrieved' => 409,
+                'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed',
+                    'core_file_store_unsupported' => 503,
                 default => 422,
             });
         }

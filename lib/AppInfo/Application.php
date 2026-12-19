@@ -45,7 +45,7 @@ final class Application extends App implements IBootstrap {
                 $c->get(\OCP\IUserSession::class),
                 $c->get(\Psr\Log\LoggerInterface::class),
                 // Trusted, server-owned opt-in (system value, boolean true only): also save retrieved
-                // NFS-e XML/PDF where the workspace's NFS-e file layout says. Default off.
+                // NFS-e XML/PDF in Nextcloud Files, where the workspace's `nfse` file layout says. Default off.
                 $c->get(\OCP\IConfig::class)->getSystemValue(
                     \OCA\LibreFinanceNfse\Service\FiscalEvidenceService::LAYOUT_FILES_CONFIG_KEY, false) === true));
         // Same trusted, server-owned opt-ins for evidence retrieval and cancellation; default off.

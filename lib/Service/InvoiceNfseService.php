@@ -220,6 +220,24 @@ final class InvoiceNfseService {
     }
 
     /**
+     * (Re)store the Nextcloud files of the invoice's accepted NFS-e (FiscalEvidenceService::storeFiles()).
+     * @return array<string,mixed> the backfill results and the invoice status (as status())
+     */
+    public function storeFiles(int $spaceId, int $companyId, int $documentId, string $issuerCnpj): array {
+        $cnpj = $this->authorizeOperator($spaceId, $companyId, $issuerCnpj);
+        $links = $this->syncAll($spaceId, $documentId);
+        $link = self::find($links, 'primary');
+        if ($link === null || (int)$link['company_id'] !== $companyId || $link['status'] !== 'accepted') {
+            throw new DomainException('nfse_not_accepted');
+        }
+        if ((string)$link['issuer_cnpj'] !== $cnpj) {
+            throw new DomainException('issuer_company_mismatch');
+        }
+        $result = $this->evidence->storeFiles($spaceId, $companyId, (int)$link['draft_id']);
+        return ['results' => $result['results'] ?? []] + $this->status($spaceId, $companyId, $documentId);
+    }
+
+    /**
      * NFS-e state of one invoice: current emission, pending substitution and full history. Read-only.
      * @return array<string,mixed>
      */
@@ -232,6 +250,8 @@ final class InvoiceNfseService {
         $active = $pending ?? $current;
         return ['documentId' => $documentId,
             'nfse' => $current === null ? null : $this->present($current),
+            // Nextcloud files of the current NFS-e (docs/ARTIFACT-PATHS.md); the path is for operators only.
+            'files' => $current === null ? [] : $this->files($spaceId, $companyId, (int)$current['draft_id']),
             'pendingSubstitution' => $pending === null ? null : $this->present($pending),
             'history' => array_map(fn(array $l): array => $this->present($l), $links),
             'actions' => [
@@ -241,6 +261,8 @@ final class InvoiceNfseService {
                 'substitute' => $pending === null && $current !== null && $current['status'] === 'accepted',
                 // Only while nothing reached SEFIN (draft covers no submission and reserved / not_sent).
                 'discard' => $active !== null && $active['status'] === 'draft',
+                // The current NFS-e stays accepted (and its files worth saving) while a substitution is pending.
+                'storeFiles' => $current !== null && $current['status'] === 'accepted',
             ]];
     }
 
@@ -726,6 +748,21 @@ final class InvoiceNfseService {
                 && in_array((string)$l['status'], ['accepted'], true),
             'createdBy' => (string)$l['created_by'], 'createdAt' => (int)$l['created_at'],
             'updatedAt' => (int)$l['updated_at']];
+    }
+
+    /** @return list<array<string,mixed>> */
+    private function files(int $spaceId, int $companyId, int $draftId): array {
+        try {
+            $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+            $operator = true;
+        } catch (DomainException) {
+            $operator = false;
+        }
+        return array_map(static fn(array $f): array => ['artifactId' => (int)$f['artifact_id'],
+            'kind' => (string)$f['kind'], 'status' => (string)$f['status'], 'path' => $operator ? $f['path'] : null,
+            'fileId' => $f['file_id'] === null ? null : (int)$f['file_id'], 'errorCode' => $f['error_code'],
+            'updatedAt' => (int)$f['updated_at']],
+            $this->evidenceRepo->listArtifactFiles($spaceId, $companyId, $draftId));
     }
 
     private function authorizeOperator(int $spaceId, int $companyId, string $issuerCnpj): string {

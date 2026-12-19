@@ -390,6 +390,29 @@ const invDoSubstitute=()=>invRun(async c=>{
   await api(invPath()+'/substitute','POST',{issuerCnpj:c.tax_id,...invSubst.value,facts:invFactsValue()})
   success.value='Rascunho de substituição criado; envie-o para concluir.'})
 watch(selectedCompanyId,()=>{invState.value=null})
+// Saved NFS-e files of the invoice: (re)store them, and download the preserved bytes (integrity-checked).
+const fileKindLabels={nfse_xml:'XML da NFS-e',danfse_pdf:'DANFSe (PDF)'}
+const invStoreFiles=()=>invRun(async c=>{
+  const r=await api(invPath()+'/store-files','POST',{issuerCnpj:c.tax_id})
+  const codes=Object.entries(r.results||{}).map(([k,v])=>(fileKindLabels[k]||k)+': '+v)
+  success.value='Arquivos processados. '+codes.join(' · ')})
+async function invDownload(f){
+  if(invBusy.value||!invState.value?.nfse)return
+  invBusy.value=true;error.value=''
+  try{
+    const r=await api(companyPath()+'/drafts/'+Number(invState.value.nfse.draftId)+'/fiscal-evidence/'+Number(f.artifactId))
+    const bin=atob(r.artifact.contentBase64)
+    const bytes=new Uint8Array(bin.length)
+    for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i)
+    const url=URL.createObjectURL(new Blob([bytes],{type:r.artifact.mediaType}))
+    const a=document.createElement('a')
+    a.href=url;a.download=(String(f.path||'').split('/').pop())||(f.kind==='danfse_pdf'?'danfse.pdf':'nfse.xml')
+    a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
+  }catch(e){error.value=e.response?.data?.error||e.message}
+  finally{invBusy.value=false}
+}
+// The folder and file name of the saved XML/PDF come from the core's file layout (kind NFS-e), one template for both.
+const fileLayoutHref=generateUrl('/apps/librefinance/')+'?view=fileSettings&spaceId='+props.spaceId
 onMounted(load)
 </script>
 <template>
@@ -668,6 +691,14 @@ onMounted(load)
         <button type="submit" :disabled="approxBusy">Registrar fonte</button>
       </form>
     </section>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="artifact-paths">
+      <h2>Arquivos da NFS-e no Nextcloud</h2>
+      <p>O XML e o DANFSe (PDF) das NFS-e aceitas são salvos pelo LibreFinance, na pasta e com o padrão de nome configurados em
+        <a :href="fileLayoutHref" data-test="artifact-paths-core-link">Financeiro e fiscal › Arquivos e número do comprovante</a>,
+        em “Onde os arquivos são salvos”, tipo <strong>NFS-e (PDF e XML)</strong>. Um único modelo vale para os dois arquivos; só a extensão muda.
+        Placeholders úteis: <code>{nfse_number}</code> <code>{chave_acesso}</code> <code>{rps_number}</code> <code>{cnpj}</code>
+        <code>{customer_name}</code> <code>{customer_tax_id}</code> e as datas da emissão (<code>{year}</code> <code>{month}</code> <code>{month_name}</code> <code>{day}</code>…).</p>
+    </section>
     <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="invoice-nfse">
       <h2>NFS-e de uma fatura de venda</h2>
       <form class="lfn-form" @submit.prevent="invLoad">
@@ -682,6 +713,10 @@ onMounted(load)
           <span v-if="invState.nfse.environment==='restricted'"> · produção restrita, sem validade fiscal</span></p>
         <p v-else>Nenhuma NFS-e ativa para esta fatura.</p>
         <p v-if="invState.pendingSubstitution">Substituição pendente: {{invState.pendingSubstitution.status}} (rascunho {{invState.pendingSubstitution.draftId}})</p>
+        <div v-if="invState.files && invState.files.length" data-test="invoice-nfse-files"><p>Arquivos no Nextcloud:</p><ul>
+          <li v-for="f in invState.files" :key="f.artifactId">{{fileKindLabels[f.kind]||f.kind}} · {{f.status==='stored'?'salvo':f.status}}
+            <code v-if="f.path">{{f.path}}</code><span v-if="f.errorCode"> ({{f.errorCode}})</span>
+            <button v-if="canEdit" type="button" :disabled="invBusy" @click="invDownload(f)">Baixar</button></li></ul></div>
         <details><summary>Histórico ({{invState.history.length}})</summary><ul>
           <li v-for="h in invState.history" :key="h.id">#{{h.id}} {{h.kind}} · {{h.status}} · {{h.accessKey || '—'}}</li></ul></details>
         <template v-if="canEdit">
@@ -692,6 +727,7 @@ onMounted(load)
           <button v-if="invState.actions.emit" type="button" :disabled="invBusy" @click="invEmit">Emitir a partir da fatura</button>
           <button v-if="invState.actions.submit" type="button" :disabled="invBusy" @click="invSubmit">Enviar</button>
           <button v-if="invState.actions.discard" type="button" :disabled="invBusy" @click="invDiscard">Descartar rascunho</button>
+          <button v-if="invState.actions.storeFiles" type="button" :disabled="invBusy" @click="invStoreFiles" data-test="invoice-nfse-store-files">Salvar XML e PDF no Nextcloud</button>
           <form v-if="invState.actions.cancel" class="lfn-form" @submit.prevent="invDoCancel">
             <label>Motivo do cancelamento<select v-model="invCancel.reasonCode"><option value="1">1 · Erro na emissão</option>
               <option value="2">2 · Serviço não prestado</option><option value="9">9 · Outros</option></select></label>

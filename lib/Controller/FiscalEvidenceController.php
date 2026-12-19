@@ -53,6 +53,17 @@ final class FiscalEvidenceController extends Controller {
         }
     }
 
+    /** Backfill: (re)store the Nextcloud files of an accepted NFS-e from its preserved evidence. Operator only. */
+    #[NoAdminRequired]
+    #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}/store-fiscal-files')]
+    public function storeFiles(int $spaceId, int $companyId, int $draftId): JSONResponse {
+        try {
+            return new JSONResponse($this->evidence->storeFiles($spaceId, $companyId, $draftId), 200);
+        } catch (DomainException $e) {
+            return $this->error($e);
+        }
+    }
+
     #[NoAdminRequired]
     #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}/cancel-fiscal-document')]
     public function cancel(int $spaceId, int $companyId, int $draftId, string $issuerCnpj = '',
@@ -97,12 +108,14 @@ final class FiscalEvidenceController extends Controller {
             'space_not_found', 'module_not_found', 'company_not_found', 'draft_not_found',
                 'submission_not_found', 'artifact_not_found' => 404,
             'permission_denied', 'module_disabled', 'restricted_submission_disabled',
-                'production_submission_disabled' => 403,
+                'production_submission_disabled', 'artifact_files_disabled' => 403,
             'authentication_required' => 401,
             'consultation_required', 'submission_in_progress', 'consultation_not_applicable',
                 'submission_not_accepted', 'access_key_mismatch', 'cancellation_conflict',
-                'idempotency_key_conflict', 'submission_state_changed', 'submission_environment_mismatch' => 409,
-            'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed' => 503,
+                'idempotency_key_conflict', 'submission_state_changed', 'submission_environment_mismatch',
+                'evidence_not_retrieved' => 409,
+            'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed',
+                'core_file_store_unsupported' => 503,
             'artifact_integrity_failed' => 500,
             default => 422,
         };

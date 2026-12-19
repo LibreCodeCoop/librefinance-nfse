@@ -40,11 +40,11 @@ revision)` is unique; each row keeps the actor (`created_by`), time, `mode`,
 `CategoryIssuancePolicyService::decisionForCategory($spaceId, $companyId, $categoryId)`
 returns `issue`, `do_not_issue` or `none`. Only `issue` permits a NEW NFS-e: no rule, or an
 `issue` rule on a category that no longer is an active income leaf, is `none` (as in
-Akaunting, where a missing rule or a disabled category blocks issuance). It is not yet
-called anywhere: the module creates drafts from typed facts only, not from a source
-document. The invoice and bulk emission slices must call it before planning a DPS.
+Akaunting, where a missing rule or a disabled category blocks issuance). The emission
+from a sales invoice calls it before creating a draft (see
+[EMIT-FROM-INVOICE.md](EMIT-FROM-INVOICE.md)); bulk emission must do the same.
 Akaunting's `forInvoice()` (the policy in force when the invoice was created) is not
-ported yet; it belongs to the invoice emission slice.
+ported: the current rule decides.
 
 "Do not issue" is not a legal exemption or tax determination.
 

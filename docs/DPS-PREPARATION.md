@@ -49,7 +49,13 @@ optant, then ignored), optional `approximateTaxes{federal,state,municipal}`
 (all three or none; the library rejects omission where the regime requires
 them; when omitted or `null`, the company's approximate tax source is used, see
 [APPROXIMATE-TAXES.md](APPROXIMATE-TAXES.md)), `ibsCbs{indFinal,operationIndicator,recipientIndicator,cst,classification}`
-and `recipient{document,name,address{municipalityCode,postalCode,street,number,complement,district}}`.
+and `recipient{document,name,address{municipalityCode,postalCode,street,number,complement,district}}`,
+optional `federalWithheld{irrf,csll,cp}` (decimal strings such as `"1.50"`; fill
+`vRetIRRF`, `vRetCSLL`, `vRetCP`; `federal_withheld_invalid` otherwise; CP together with
+IRRF or CSLL is refused with `federal_withheld_cp_combination_unsupported` because the pinned
+library writes `vRetCP` out of the XSD order). The `subst` group
+of a substitution DPS is never a request fact: it is built only for a draft registered as a
+substitution of an invoice's NFS-e ([EMIT-FROM-INVOICE.md](EMIT-FROM-INVOICE.md)).
 Issuer regime, special regime, ISSQN taxation, registration, municipality and
 service come only from the profile revision; amount, description and
 competence from the draft.

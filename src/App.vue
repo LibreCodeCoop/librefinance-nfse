@@ -353,6 +353,43 @@ watch(()=>pf.value.simplesOption,(option)=>{if(option!=='3')pf.value.simplesApur
 watch(()=>pf.value.uf,(uf,old)=>{if(String(uf).toUpperCase()!==String(old||'').toUpperCase())loadMunicipalities()})
 // The server keeps an establishment confirmation only for an unchanged CNPJ and municipality.
 watch(()=>pf.value.municipalityCode,(code)=>{if(code!==(pf.value.providerEstablishment?.municipalityCode??code))pf.value.providerEstablishmentConfirmed=false})
+// NFS-e from a sales invoice (by invoice id): emit, see status, submit, discard, cancel, substitute.
+const invId=ref('')
+const invState=ref(null)
+const invFacts=ref('')
+const invAuth=ref({restricted:false,production:false})
+const invCancel=ref({reasonCode:'1',reason:''})
+const invSubst=ref({reasonCode:'01',reason:''})
+const invBusy=ref(false)
+function invPath(){return companyPath()+'/invoices/'+Number(invId.value)+'/nfse'}
+async function invRun(work){
+  if(invBusy.value)return
+  const company=selectedIssuer()
+  if(!company||!/^[1-9][0-9]*$/.test(String(invId.value).trim())){error.value='Selecione a empresa e informe o ID da fatura.';return}
+  invBusy.value=true;error.value='';success.value=''
+  try{await work(company);invState.value=await api(invPath())}
+  catch(e){error.value=e.response?.data?.error||e.message;try{invState.value=await api(invPath())}catch(_){}}
+  finally{invBusy.value=false}
+}
+function invFactsValue(){return invFacts.value.trim()===''?{}:JSON.parse(invFacts.value)}
+const invLoad=()=>invRun(async()=>{})
+const invEmit=()=>invRun(async c=>{await api(invPath(),'POST',{issuerCnpj:c.tax_id,facts:invFactsValue()});success.value='Rascunho criado a partir da fatura.'})
+const invSubmit=()=>invRun(async c=>{
+  await api(invPath()+'/submit','POST',{issuerCnpj:c.tax_id,expectedProfileRevision:readiness.value?.revision||0,
+    facts:invFactsValue(),authorizeRestrictedSubmission:invAuth.value.restricted===true,
+    authorizeProductionSubmission:invAuth.value.production===true})
+  success.value='Envio registrado; confira o estado.'})
+const invDiscard=()=>invRun(async c=>{
+  await api(invPath()+'/discard','POST',{issuerCnpj:c.tax_id})
+  success.value='Rascunho descartado; a fatura pode ser emitida novamente.'})
+const invDoCancel=()=>invRun(async c=>{
+  await api(invPath()+'/cancel','POST',{issuerCnpj:c.tax_id,...invCancel.value,
+    authorizeRestrictedCancellation:invAuth.value.restricted===true,authorizeProductionCancellation:invAuth.value.production===true})
+  success.value='Cancelamento registrado; confira o estado.'})
+const invDoSubstitute=()=>invRun(async c=>{
+  await api(invPath()+'/substitute','POST',{issuerCnpj:c.tax_id,...invSubst.value,facts:invFactsValue()})
+  success.value='Rascunho de substituição criado; envie-o para concluir.'})
+watch(selectedCompanyId,()=>{invState.value=null})
 onMounted(load)
 </script>
 <template>
@@ -630,6 +667,43 @@ onMounted(load)
         <p class="lfn-hint">Informe 0 apenas quando a fonte sustentar o zero. A ausência de fonte não é um zero confirmado.</p>
         <button type="submit" :disabled="approxBusy">Registrar fonte</button>
       </form>
+    </section>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="invoice-nfse">
+      <h2>NFS-e de uma fatura de venda</h2>
+      <form class="lfn-form" @submit.prevent="invLoad">
+        <label>ID da fatura<input v-model.trim="invId" inputmode="numeric" pattern="[1-9][0-9]*" required></label>
+        <button type="submit" :disabled="invBusy">Consultar</button>
+      </form>
+      <template v-if="invState">
+        <p v-if="invState.nfse" data-test="invoice-nfse-status">Estado: <strong>{{invState.nfse.status}}</strong>
+          ({{invState.nfse.environment || 'sem envio'}}) · rascunho {{invState.nfse.draftId}}
+          <span v-if="invState.nfse.nfseNumber"> · NFS-e {{invState.nfse.nfseNumber}}</span>
+          <span v-if="invState.nfse.accessKey"> · chave {{invState.nfse.accessKey}}</span>
+          <span v-if="invState.nfse.environment==='restricted'"> · produção restrita, sem validade fiscal</span></p>
+        <p v-else>Nenhuma NFS-e ativa para esta fatura.</p>
+        <p v-if="invState.pendingSubstitution">Substituição pendente: {{invState.pendingSubstitution.status}} (rascunho {{invState.pendingSubstitution.draftId}})</p>
+        <details><summary>Histórico ({{invState.history.length}})</summary><ul>
+          <li v-for="h in invState.history" :key="h.id">#{{h.id}} {{h.kind}} · {{h.status}} · {{h.accessKey || '—'}}</li></ul></details>
+        <template v-if="canEdit">
+          <label class="lfn-form">Fatos fiscais (JSON opcional: nationalTaxCode, nbs, issRate, ibsCbs, recipient.address…)
+            <textarea v-model="invFacts" rows="3" spellcheck="false"></textarea></label>
+          <p class="lfn-form"><label><input type="checkbox" v-model="invAuth.restricted"> Autorizo o envio/cancelamento</label>
+            <label><input type="checkbox" v-model="invAuth.production"> Autorizo em produção (validade fiscal)</label></p>
+          <button v-if="invState.actions.emit" type="button" :disabled="invBusy" @click="invEmit">Emitir a partir da fatura</button>
+          <button v-if="invState.actions.submit" type="button" :disabled="invBusy" @click="invSubmit">Enviar</button>
+          <button v-if="invState.actions.discard" type="button" :disabled="invBusy" @click="invDiscard">Descartar rascunho</button>
+          <form v-if="invState.actions.cancel" class="lfn-form" @submit.prevent="invDoCancel">
+            <label>Motivo do cancelamento<select v-model="invCancel.reasonCode"><option value="1">1 · Erro na emissão</option>
+              <option value="2">2 · Serviço não prestado</option><option value="9">9 · Outros</option></select></label>
+            <label>Justificativa (15 a 255 caracteres)<input v-model.trim="invCancel.reason" required minlength="15" maxlength="255"></label>
+            <button type="submit" :disabled="invBusy">Cancelar NFS-e</button></form>
+          <form v-if="invState.actions.substitute" class="lfn-form" @submit.prevent="invDoSubstitute">
+            <label>Motivo da substituição<select v-model="invSubst.reasonCode">
+              <option v-for="c in ['01','02','03','04','05','99']" :key="c" :value="c">{{c}}</option></select></label>
+            <label>Justificativa (15 a 255 caracteres)<input v-model.trim="invSubst.reason" required minlength="15" maxlength="255"></label>
+            <button type="submit" :disabled="invBusy">Criar substituição</button></form>
+        </template>
+      </template>
     </section>
     <section class="lfn-panel">
       <h2>Rascunhos pendentes</h2>

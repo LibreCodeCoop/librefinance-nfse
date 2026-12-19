@@ -2297,10 +2297,29 @@ $t->checkModule('policies: tax association catalog keeps the akaunting codes',$a
     static fn(array $v):bool=>($v['identities']??null)===['issqn','pis','cofins','csll','irrf','cp','ibs','cbs']
         &&($v['roles']??null)===['provider_due','withheld_by_payer','estimated_disclosure']
         &&($v['dpsWithheldFields']??null)===['irrf'=>'vRetIRRF','csll'=>'vRetCSLL','cp'=>'vRetCP']);
-// Until the core exposes FinanceApi::taxRules() the code is checked for format only (update when it does).
-$t->checkModule('policies: no tax association yet and no core tax catalog',$a,$app,'GET',$taxPath.$pq,null,200,
-    static fn(array $v):bool=>($v['associations']??null)===[]&&($v['taxCatalogAvailable']??null)===false
-        &&array_key_exists('taxes',$v)&&$v['taxes']===null);
+// Without FinanceApi::taxRules() the code is checked for format only; with it, the code must name a core tax rule.
+$hasRules=method_exists(\OCA\LibreFinance\PublicAPI\FinanceApi::class,'taxRules');
+if(!$hasRules){
+    $t->checkModule('policies: no tax association yet and no core tax catalog',$a,$app,'GET',$taxPath.$pq,null,200,
+        static fn(array $v):bool=>($v['associations']??null)===[]&&($v['taxCatalogAvailable']??null)===false
+            &&array_key_exists('taxes',$v)&&$v['taxes']===null);
+}else{
+    $t->checkModule('policies: no tax association yet, core tax catalog available',$a,$app,'GET',$taxPath.$pq,null,200,
+        static fn(array $v):bool=>($v['associations']??null)===[]&&($v['taxCatalogAvailable']??null)===true
+            &&is_array($v['taxes']??null));
+}
+// Core tax rules for every code associated below (codes that must stay unknown get none).
+$policyRules=[];
+if($hasRules){
+    foreach(['irrf'=>'withholding','csll'=>'withholding','cp'=>'withholding','pis'=>'withholding',
+        'cofins'=>'sales','iss'=>'withholding','ibs'=>'sales','est'=>'sales','now'=>'sales'] as $name=>$kind){
+        $code=strtoupper($name.'_'.$tag);
+        $policyRules[$code]=(int)($t->checkModule('policies: core tax rule '.$code,$a,'librefinance_invoicing','POST',
+            $base.'/tax-rules',['code'=>$code,'label'=>'Synthetic '.$name,'country'=>'BR','kind'=>$kind,'rateBps'=>100,
+                'inclusive'=>false,'validFrom'=>'2026-01-01','validThrough'=>null,
+                'sourceRef'=>'synthetic:policies-nfse'],201)['id']??0);
+    }
+}
 foreach(['malformed tax code'=>[['taxCode'=>'x'],'tax_code_invalid'],
     'unknown identity'=>[['identity'=>'icms'],'fiscal_identity_invalid'],
     'unknown role'=>[['role'=>'retained'],'fiscal_role_invalid'],
@@ -2322,6 +2341,14 @@ foreach([['csll','csll','withheld_by_payer'],['cp','cp','withheld_by_payer'],['p
     ['est','cbs','estimated_disclosure']] as [$name,$identity,$role]){
     $t->checkModule('policies: '.$identity.' '.$role.' association created',$a,$app,'POST',$taxPath,
         $assoc($tc($name),$identity,$role),201);
+}
+if($hasRules){
+    $t->checkModule('policies: a tax code absent from the core tax catalog is refused',$a,$app,'POST',$taxPath,
+        $assoc($tc('norule'),'pis','provider_due'),422,static fn(array $v):bool=>($v['error']??null)==='tax_not_found');
+    $t->checkModule('policies: the core tax catalog lists the associated codes',$a,$app,'GET',$taxPath.$pq,null,200,
+        static fn(array $v):bool=>($v['taxCatalogAvailable']??null)===true
+            &&array_diff(array_keys($policyRules),array_column($v['taxes']??[],'code'))===[]
+            &&!in_array($tc('norule'),array_column($v['taxes']??[],'code'),true));
 }
 $irrfRev=$taxPath.'/'.(int)$irrf['id'];
 $revBody=['issuerCnpj'=>$cnpj,'identity'=>'irrf','role'=>'provider_due','effectiveFrom'=>$tomorrow,
@@ -2403,9 +2430,15 @@ try{
         $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',[$line($tc('pis'),-1,0)]))==='tax_line_invalid'
         &&$pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',[['taxCode'=>$tc('pis')]]))==='tax_line_invalid'
         &&$pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-02-30',[]))==='competence_invalid');
-    $pexpect('document amounts fail closed until the core exposes tax rules',
-        method_exists(\OCA\LibreFinance\PublicAPI\FinanceApi::class,'taxRules')
-        ||$pcode(static fn()=>$taxes->documentFiscalAmounts($id,$cid,1,'2026-06-01'))==='tax_rules_unavailable');
+    if(!$hasRules){
+        $pexpect('document amounts fail closed until the core exposes tax rules',
+            $pcode(static fn()=>$taxes->documentFiscalAmounts($id,$cid,1,'2026-06-01'))==='tax_rules_unavailable'
+            &&$pcode(static fn()=>$taxes->ruleInclusiveMap($id))==='tax_rules_unavailable');
+    }else{
+        $inclusive=$taxes->ruleInclusiveMap($id);
+        $pexpect('the core tax rules are read with their inclusive flag',$policyRules!==[]&&!in_array(0,$policyRules,true)
+            &&array_intersect_key($inclusive,array_flip($policyRules))==array_fill_keys($policyRules,false));
+    }
     $docLines=new \ReflectionMethod(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class,'documentTaxLines');
     $dl=static fn(array $lines)=>$docLines->invoke(null,$lines,[7=>'PIS_X']);
     $pexpect('a document tax line without a single tax rule is unresolvable unless it carries no tax',
@@ -2424,10 +2457,394 @@ try{
     $policyUserSession->setUser(null);
 }
 $pexpect('all policy assertions executed',$policyChecks>=22);
+// ---- NFS-e from a sales invoice (emit, re-emit, substitute, cancel, status); synthetic data, no wire ----
+$invoiceChecks=0;
+$iexpect=static function(string $label,bool $cond) use ($expect,&$invoiceChecks):void{
+    $invoiceChecks++;$expect('invoice: '.$label,$cond);
+};
+$icode=static function(callable $work):string{
+    try{$work();return 'no_error';}catch(\DomainException $e){return $e->getMessage();}
+};
+$inv='librefinance_invoicing';
+$nfseOf=static fn(int $doc):string=>$cip.'/invoices/'.$doc.'/nfse';
+$iprof=$t->checkModule('invoice: issuer profile readable',$a,$app,'GET',$ip,null,200,
+    static fn(array $v):bool=>is_array($v['profile']??null));
+$iprof=$iprof['profile'];
+$irev=(int)$iprof['revision'];$ienv=(string)$iprof['environment'];
+$t->checkModule('invoice: issuer profile complete for the emission checks',$a,$app,'GET',$ready,null,200,
+    static fn(array $v):bool=>($v['profileComplete']??null)===true);
+// Operator classification facts; the taker comes from the invoice contact, not from here.
+$ifacts=$facts;unset($ifacts['recipient']);
+if(($iprof['ibsCbsEnabled']??false)===true){unset($ifacts['ibsCbs']);}
+if(($iprof['issRetentionType']??null)!==null){unset($ifacts['issWithholding']);}
+$icat=static function(string $code) use ($t,$a,$base):int{
+    return (int)$t->check('invoice: create income category '.$code,$a,'POST',$base.'/categories',
+        ['code'=>$code,'name'=>'Synthetic invoice category '.$code,'kind'=>'income'],201)['id'];
+};
+[$catIssue,$catRefuse,$catNone]=[$icat('NFSEI_'.$tag),$icat('NFSER_'.$tag),$icat('NFSEN_'.$tag)];
+$t->checkModule('invoice: issue rule for the emission category',$a,$app,'POST',$catPath,
+    ['issuerCnpj'=>$cnpj,'categoryId'=>$catIssue,'mode'=>'issue','justification'=>$why],201);
+$t->checkModule('invoice: do_not_issue rule for the refused category',$a,$app,'POST',$catPath,
+    ['issuerCnpj'=>$cnpj,'categoryId'=>$catRefuse,'mode'=>'do_not_issue','justification'=>$why],201);
+$taker=(int)$t->check('invoice: customer with a CNPJ',$a,'POST',$base.'/contacts',
+    ['name'=>'Synthetic Taker '.$tag,'kind'=>'both','taxId'=>'11.222.333/0001-81'],201)['id'];
+$noDoc=(int)$t->check('invoice: customer without a usable document',$a,'POST',$base.'/contacts',
+    ['name'=>'Synthetic Taker without document '.$tag,'kind'=>'both','taxId'=>'123'],201)['id'];
+$mkInvoice=static function(string $suffix,int $contact,?int $category,bool $issue,?array $lines=null) use ($t,$a,$inv,$base,$tag):int{
+    $doc=(int)$t->checkModule('invoice: sales invoice '.$suffix,$a,$inv,'POST',$base.'/invoices',
+        ['number'=>'NFSE-'.$suffix.'-'.strtoupper($tag),'kind'=>'invoice','contactId'=>$contact,
+            'issueOn'=>'2026-12-10','dueOn'=>'2026-12-20','country'=>'BR',
+            'lines'=>$lines??[['description'=>'Synthetic consulting service','quantity'=>1,'unitPriceMinor'=>10000,'taxRuleId'=>null]]],
+        201)['id'];
+    if($issue){
+        $t->checkModule('invoice: issue invoice '.$suffix,$a,$inv,'POST',$base.'/invoices/'.$doc.'/issue',null,200);
+    }
+    if($category!==null){
+        $ver=(int)($t->requestModule($a,$inv,'GET',$base.'/invoices/'.$doc,null)['body']['invoice']['version']??-1);
+        $t->checkModule('invoice: classify invoice '.$suffix,$a,$inv,'PUT',$base.'/invoices/'.$doc.'/category',
+            ['categoryId'=>$category,'expectedVersion'=>$ver],200);
+    }
+    return $doc;
+};
+$docA=$mkInvoice('A',$taker,$catIssue,true);
+$docRefuse=$mkInvoice('R',$taker,$catRefuse,true);
+$docNone=$mkInvoice('N',$taker,$catNone,true);
+$docDraft=$mkInvoice('D',$taker,$catIssue,false);
+$docNoDoc=$mkInvoice('T',$noDoc,$catIssue,true);
+$emitBody=['issuerCnpj'=>$cnpj,'facts'=>$ifacts];
+$t->checkModule('invoice: a draft invoice is not emitted',$a,$app,'POST',$nfseOf($docDraft),$emitBody,422,
+    static fn(array $v):bool=>($v['error']??null)==='invoice_not_issued');
+$t->checkModule('invoice: category policy do_not_issue refuses the emission',$a,$app,'POST',$nfseOf($docRefuse),$emitBody,422,
+    static fn(array $v):bool=>($v['error']??null)==='category_issuance_refused');
+$t->checkModule('invoice: a category without rule does not authorize the emission',$a,$app,'POST',$nfseOf($docNone),$emitBody,422,
+    static fn(array $v):bool=>($v['error']??null)==='category_issuance_not_authorized');
+$t->checkModule('invoice: a taker without CPF/CNPJ is refused',$a,$app,'POST',$nfseOf($docNoDoc),$emitBody,422,
+    static fn(array $v):bool=>($v['error']??null)==='taker_document_missing_or_invalid');
+$t->checkModule('invoice: an unknown invoice is not found',$a,$app,'POST',$nfseOf(99999999),$emitBody,404,
+    static fn(array $v):bool=>($v['error']??null)==='document_not_found');
+$t->checkModule('invoice: a foreign company is refused',$a,$app,'POST',
+    $base.'/companies/99999999/invoices/'.$docA.'/nfse',$emitBody,404);
+$t->checkModule('invoice: outsider cannot emit',$b,$app,'POST',$nfseOf($docA),$emitBody,404);
+$created=$t->checkModule('invoice: emission creates a draft from the invoice',$a,$app,'POST',$nfseOf($docA),$emitBody,201,
+    static fn(array $v):bool=>($v['replayed']??null)===false&&($v['nfse']['status']??null)==='draft'
+        &&($v['nfse']['kind']??null)==='emission'&&($v['nfse']['active']??null)===true
+        &&($v['nfse']['competence']??null)==='2026-12-10'&&($v['nfse']['amountMinor']??null)===10000
+        &&($v['nfse']['facts']['recipient']['document']??null)==='11222333000181'
+        &&($v['nfse']['facts']['recipient']['name']??null)==='Synthetic Taker '.$tag
+        &&($v['nfse']['facts']['nationalTaxCode']??null)==='010101'&&($v['nfse']['draftId']??0)>0);
+$first=$created['nfse'];
+$t->checkModule('invoice: emission is idempotent per invoice',$a,$app,'POST',$nfseOf($docA),$emitBody,200,
+    static fn(array $v):bool=>($v['replayed']??null)===true&&($v['nfse']['id']??null)===$first['id']);
+$t->checkModule('invoice: a request cannot replace the taker',$a,$app,'POST',$nfseOf($docA),
+    ['issuerCnpj'=>$cnpj,'facts'=>['recipient'=>['document'=>'00000000000191','name'=>'Other']]],200,
+    static fn(array $v):bool=>($v['nfse']['facts']['recipient']['document']??null)==='11222333000181');
+$t->checkModule('invoice: the draft is an ordinary draft of the company',$a,$app,'GET',
+    $base.'/drafts?afterId='.($first['draftId']-1),null,200,
+    static fn(array $v):bool=>count(array_filter($v['drafts']??[],static fn(array $d):bool=>$d['id']===$first['draftId']
+        &&$d['company_id']===$cid&&$d['competence']==='2026-12-10'&&$d['amount_minor']===10000
+        &&$d['description']==='Synthetic consulting service'))===1);
+$t->checkModule('invoice: status of the invoice',$a,$app,'GET',$nfseOf($docA),null,200,
+    static fn(array $v):bool=>($v['nfse']['id']??null)===$first['id']
+        &&array_key_exists('pendingSubstitution',$v)&&$v['pendingSubstitution']===null
+        &&($v['actions']??null)===['emit'=>false,'submit'=>true,'cancel'=>false,'substitute'=>false,'discard'=>true]);
+$t->checkModule('invoice: status list for a set of invoices',$a,$app,'GET',
+    $cip.'/invoice-nfse?ids='.$docA.','.$docNone,null,200,
+    static fn(array $v):bool=>count($v['invoices']??[])===2&&$v['invoices'][0]['status']==='draft'
+        &&$v['invoices'][0]['nfseId']===$first['id']&&$v['invoices'][1]['status']===null);
+$t->checkModule('invoice: malformed id list refused',$a,$app,'GET',$cip.'/invoice-nfse?ids=1,x',null,422,
+    static fn(array $v):bool=>($v['error']??null)==='invalid_document_id');
+$t->checkModule('invoice: outsider cannot read the status',$b,$app,'GET',$nfseOf($docA),null,404);
+$isub=['issuerCnpj'=>$cnpj,'expectedProfileRevision'=>$irev];
+$t->checkModule('invoice: submission needs the literal authorization',$a,$app,'POST',$nfseOf($docA).'/submit',
+    array_replace($isub,['authorizeRestrictedSubmission'=>'true']),422,
+    static fn(array $v):bool=>($v['error']??null)==='explicit_authorization_required');
+$t->checkModule('invoice: submission stays gated by the environment opt-in (default off)',$a,$app,'POST',
+    $nfseOf($docA).'/submit',array_replace($isub,['authorizeRestrictedSubmission'=>true,'authorizeProductionSubmission'=>true]),403,
+    static fn(array $v):bool=>($v['error']??null)===$ienv.'_submission_disabled');
+$t->checkModule('invoice: a draft NFS-e cannot be cancelled',$a,$app,'POST',$nfseOf($docA).'/cancel',
+    ['issuerCnpj'=>$cnpj,'reasonCode'=>'1','reason'=>'Synthetic cancellation reason','authorizeRestrictedCancellation'=>true],409,
+    static fn(array $v):bool=>($v['error']??null)==='nfse_not_accepted');
+$t->checkModule('invoice: a draft NFS-e cannot be substituted',$a,$app,'POST',$nfseOf($docA).'/substitute',
+    ['issuerCnpj'=>$cnpj,'reasonCode'=>'01','reason'=>'Synthetic substitution reason'],409,
+    static fn(array $v):bool=>($v['error']??null)==='nfse_not_accepted');
+// Service-level lifecycle: the real link state machine over real submission/cancellation rows, written by
+// synthetic doubles in place of the wire (FiscalSubmissionService/FiscalEvidenceService are covered above).
+$idb=\OCP\Server::get(\OCP\IDBConnection::class);
+$iint=\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT;
+$isession=\OCP\Server::get(\OCP\IUserSession::class);
+$isession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+$isubs=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::class);
+$ievi=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceRepository::class);
+try{
+    $wire=new class($isubs,$a){
+        public string $outcome='accepted';public string $key='';public string $env='restricted';
+        /** @var list<array<string,mixed>> */ public array $calls=[];
+        public function __construct(private object $repo,private string $uid){}
+        public function submit(int $s,int $c,int $d,string $cnpj,string $env,mixed $auth,string $hash,int $rev,
+            string $date,array $facts,mixed $pauth=null,?string $required=null):array{
+            $this->calls[]=['draft'=>$d,'facts'=>$facts,'date'=>$date,'auth'=>$auth,'env'=>$env];
+            $row=$this->repo->reserve($s,$c,$d,$hash,$rev,'synthetic-rev',$cnpj,$this->env,'20261208',$this->uid,'00077');
+            $fields=$this->outcome==='accepted'
+                ?['access_key'=>$this->key,'nfse_number'=>'77','issued_at'=>'2026-12-10T10:00:00-03:00']:['error_code'=>'E0001'];
+            $this->repo->transition((int)$row['id'],['reserved'],(int)$row['attempts'],$this->outcome,$fields);
+            return ['submission'=>['status'=>$this->outcome],'replayed'=>false,'submitted'=>true,'recorded'=>true];
+        }
+    };
+    $evd=new class($ievi,$isubs,$a){
+        /** @var list<array<string,mixed>> */ public array $calls=[];
+        public function __construct(private object $repo,private object $subs,private string $uid){}
+        public function cancel(int $s,int $c,int $d,string $cnpj,string $env,mixed $auth,string $key,string $code,
+            string $reason,string $idem,mixed $pauth=null):array{
+            $this->calls[]=['draft'=>$d,'env'=>$env,'key'=>$key,'code'=>$code];
+            $can=$this->repo->reserveCancellation($this->subs->find($s,$c,$d),hash('sha256',$idem),
+                hash('sha256',$key.$code.$reason),$code,$reason,$this->uid);
+            $this->repo->transition((int)$can['id'],['reserved'],(int)$can['attempts'],'registered');
+            return ['cancellation'=>['status'=>'registered'],'replayed'=>false,'submitted'=>true,'recorded'=>true];
+        }
+    };
+    $mkInv=static fn(object $subs,object $evi)=>new \OCA\LibreFinanceNfse\Service\InvoiceNfseService(
+        \OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),$idb,
+        \OCP\Server::get(\OCA\LibreFinanceNfse\Service\IssuerProfileService::class),
+        \OCP\Server::get(\OCA\LibreFinanceNfse\Service\CategoryIssuancePolicyService::class),
+        \OCP\Server::get(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class),
+        \OCP\Server::get(\OCA\LibreFinanceNfse\Service\DraftService::class),
+        $isubs,$ievi,$subs,$evi,$isession);
+    $svc=$mkInv($wire,$evd);
+    $wire->env=$ienv; // a substitution must stay in the environment of the original (the profile's)
+    $key1='3304557'.str_pad('1',43,'0',STR_PAD_LEFT);$key2='3304557'.str_pad('2',43,'0',STR_PAD_LEFT);
+    $wire->outcome='rejected';
+    $r=$svc->submit($id,$cid,$docA,$cnpj,true,$irev,[],null);
+    $iexpect('submission receives the invoice facts and competence',
+        ($wire->calls[0]['draft']??null)===$first['draftId']&&($wire->calls[0]['date']??null)==='2026-12-10'
+        &&($wire->calls[0]['facts']['recipient']['document']??null)==='11222333000181'
+        &&($wire->calls[0]['facts']['nationalTaxCode']??null)==='010101'&&($wire->calls[0]['auth']??null)===true);
+    $iexpect('a rejected submission closes the emission',($r['nfse']['status']??null)==='rejected'&&($r['nfse']['active']??null)===false);
+    $st=$svc->status($id,$cid,$docA);
+    $iexpect('after a rejection the invoice may be emitted again',$st['nfse']===null&&$st['actions']['emit']===true
+        &&count($st['history'])===1);
+    $again=$svc->create($id,$cid,$docA,$cnpj,$ifacts);
+    $iexpect('re-emission after rejection creates a new draft',($again['replayed']??null)===false
+        &&$again['nfse']['id']!==$first['id']&&$again['nfse']['draftId']!==$first['draftId']&&$again['nfse']['status']==='draft');
+    $wire->outcome='accepted';$wire->key=$key1;
+    $r=$svc->submit($id,$cid,$docA,$cnpj,true,$irev,[],null);
+    $iexpect('an accepted submission links number, key and DPS environment',($r['nfse']['status']??null)==='accepted'
+        &&($r['nfse']['accessKey']??null)===$key1&&($r['nfse']['nfseNumber']??null)==='77'
+        &&($r['nfse']['environment']??null)===$ienv&&($r['nfse']['productionFiscalValidity']??null)===($ienv==='production'));
+    $iexpect('one active NFS-e per invoice: emission replays the accepted one',
+        ($svc->create($id,$cid,$docA,$cnpj,$ifacts)['nfse']['id']??null)===$again['nfse']['id']);
+    $iexpect('substitution reason code and text are validated',
+        $icode(static fn()=>$svc->substitute($id,$cid,$docA,$cnpj,'07','Synthetic substitution reason',[]))==='invalid_substitution_reason'
+        &&$icode(static fn()=>$svc->substitute($id,$cid,$docA,$cnpj,'01','too short',[]))==='invalid_substitution_reason');
+    $sub=$svc->substitute($id,$cid,$docA,$cnpj,'01','Synthetic substitution reason',[]);
+    $iexpect('substitution creates a pending replacement referencing the access key',
+        ($sub['nfse']['kind']??null)==='substitution'&&($sub['nfse']['status']??null)==='draft'
+        &&($sub['nfse']['replacesAccessKey']??null)===$key1&&($sub['nfse']['replacesId']??null)===$again['nfse']['id']
+        &&($sub['nfse']['substitutionReasonCode']??null)==='01');
+    $iexpect('one pending substitution at a time',
+        $icode(static fn()=>$svc->substitute($id,$cid,$docA,$cnpj,'99','Synthetic substitution reason',[]))==='substitution_pending');
+    $iexpect('no cancellation while a substitution is pending',
+        $icode(static fn()=>$svc->cancel($id,$cid,$docA,$cnpj,'',true,'1','Synthetic cancellation reason','',null))==='substitution_pending'
+        &&$evd->calls===[]);
+    $sdraft=$isubs->draft($id,$cid,(int)$sub['nfse']['draftId']);
+    $sprep=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class)->prepare($id,$cid,
+        (int)$sub['nfse']['draftId'],$cnpj,(string)($sdraft['request_hash']??''),$irev,$ienv,
+        $ienv==='production'?'20260209':'20261208','2026-12-10',$sub['nfse']['facts']);
+    $iexpect('the substitution DPS carries the subst group (chSubstda, cMotivo, xMotivo)',($sprep['prepared']??null)===true
+        &&preg_match('#<subst>\s*<chSubstda>'.$key1.'</chSubstda>\s*<cMotivo>01</cMotivo>\s*<xMotivo>Synthetic substitution reason</xMotivo>\s*</subst>#',
+            (string)($sprep['xml']??''))===1);
+    $oprep=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class)->prepare($id,$cid,
+        $first['draftId'],$cnpj,(string)($isubs->draft($id,$cid,$first['draftId'])['request_hash']??''),$irev,$ienv,
+        $ienv==='production'?'20260209':'20261208','2026-12-10',$first['facts']+['federalWithheld'=>['irrf'=>'1.50','csll'=>'0.80']]);
+    $iexpect('an ordinary draft has no subst group and carries withheld federal amounts',($oprep['prepared']??null)===true
+        &&!str_contains((string)$oprep['xml'],'<subst>')&&preg_match('#<vRetIRRF>1\.50</vRetIRRF>#',(string)$oprep['xml'])===1
+        &&preg_match('#<vRetCSLL>0\.80</vRetCSLL>#',(string)$oprep['xml'])===1&&!str_contains((string)$oprep['xml'],'<vRetCP>'));
+    $bad=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class)->prepare($id,$cid,
+        $first['draftId'],$cnpj,(string)($isubs->draft($id,$cid,$first['draftId'])['request_hash']??''),$irev,$ienv,
+        $ienv==='production'?'20260209':'20261208','2026-12-10',$first['facts']+['federalWithheld'=>['irrf'=>'1.5','pis'=>'1.00']]);
+    $cpMix=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class)->prepare($id,$cid,
+        $first['draftId'],$cnpj,(string)($isubs->draft($id,$cid,$first['draftId'])['request_hash']??''),$irev,$ienv,
+        $ienv==='production'?'20260209':'20261208','2026-12-10',$first['facts']+['federalWithheld'=>['irrf'=>'1.50','cp'=>'11.00']]);
+    $iexpect('malformed withheld federal amounts are refused',in_array('federal_withheld_invalid',$bad['codes']??[],true)
+        &&in_array('federal_withheld_cp_combination_unsupported',$cpMix['codes']??[],true));
+    $wire->key=$key2;
+    $r=$svc->submit($id,$cid,$docA,$cnpj,true,$irev,[],null);
+    $st=$svc->status($id,$cid,$docA);
+    $hist=array_column($st['history'],null,'id');
+    $iexpect('submit targets the pending substitution',(end($wire->calls)['draft']??null)===$sub['nfse']['draftId']);
+    $iexpect('an accepted substitution becomes current and the original is substituted',
+        ($st['nfse']['id']??null)===$sub['nfse']['id']&&($st['nfse']['accessKey']??null)===$key2
+        &&$st['pendingSubstitution']===null&&($hist[$again['nfse']['id']]['status']??null)==='substituted'
+        &&($hist[$again['nfse']['id']]['active']??null)===false&&$st['actions']['cancel']===true);
+    $c=$svc->cancel($id,$cid,$docA,$cnpj,'',true,'1','Synthetic cancellation reason','',null);
+    $iexpect('cancellation goes to the current access key in its environment',
+        ($evd->calls[0]['key']??null)===$key2&&($evd->calls[0]['env']??null)===$ienv
+        &&($evd->calls[0]['draft']??null)===$sub['nfse']['draftId']);
+    $iexpect('a registered cancellation closes the NFS-e',($c['nfse']['status']??null)==='cancelled'&&($c['nfse']['active']??null)===false);
+    $iexpect('a cancelled NFS-e cannot be cancelled again',
+        $icode(static fn()=>$svc->cancel($id,$cid,$docA,$cnpj,'',true,'1','Synthetic cancellation reason','',null))==='nfse_not_accepted');
+    $ls=$svc->statuses($id,$cid,(string)$docA);
+    $iexpect('the list reports the last NFS-e of an invoice without an active one',
+        ($ls['invoices'][0]['status']??null)==='cancelled'&&($svc->status($id,$cid,$docA)['actions']['emit']??null)===true);
+    // Production cancellation stays gated exactly like production submission (real FiscalEvidenceService).
+    $docP=$mkInvoice('P',$taker,$catIssue,true);
+    $wire->env='production';$wire->outcome='accepted';$wire->key='3304557'.str_pad('3',43,'0',STR_PAD_LEFT);
+    $svc->create($id,$cid,$docP,$cnpj,$ifacts);
+    $pr=$svc->submit($id,$cid,$docP,$cnpj,true,$irev,[],null);
+    $iexpect('a production NFS-e is accepted with fiscal validity',($pr['nfse']['environment']??null)==='production'
+        &&($pr['nfse']['productionFiscalValidity']??null)===true);
+    $realEvi=$mkInv($wire,\OCP\Server::get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceService::class));
+    $pcancel=static fn(mixed $pauth)=>$icode(static fn()=>$realEvi->cancel($id,$cid,$docP,$cnpj,'',true,'1',
+        'Synthetic cancellation reason','',$pauth));
+    $iexpect('production cancellation needs the literal production authorization',
+        $pcancel(null)==='production_authorization_required'&&$pcancel('true')==='production_authorization_required'
+        &&$pcancel(1)==='production_authorization_required');
+    $iexpect('production cancellation needs the production opt-in (default off)',$pcancel(true)==='production_submission_disabled');
+    $iexpect('refused production cancellations reserved nothing and keep the NFS-e accepted',
+        $ievi->findCancellation($id,$cid,(int)$pr['nfse']['draftId'])===null
+        &&($svc->status($id,$cid,$docP)['nfse']['status']??null)==='accepted');
+    $iexpect('the environment of the NFS-e cannot be overridden',
+        $icode(static fn()=>$realEvi->cancel($id,$cid,$docP,$cnpj,'restricted',true,'1','Synthetic cancellation reason','',true))
+            ==='submission_environment_mismatch');
+    $iexpect('a substitution stays in the environment of the original',$ienv==='production'
+        ||$icode(static fn()=>$svc->substitute($id,$cid,$docP,$cnpj,'01','Synthetic substitution reason',[]))
+            ==='substitution_environment_mismatch');
+    // Discard: a draft emission is discarded and the invoice emitted again; GETs only derive (no write).
+    $wire->env=$ienv;
+    $irow=static function(int $lid) use ($idb,$iint):array{
+        $q=$idb->getQueryBuilder();
+        $q->select('status','slot','updated_at','submission_id')->from('lfn_invoice_nfse')
+            ->where($q->expr()->eq('id',$q->createNamedParameter($lid,$iint)));
+        return $q->executeQuery()->fetchAssociative()?:[];
+    };
+    $docX=$mkInvoice('X',$taker,$catIssue,true);
+    $x1=$svc->create($id,$cid,$docX,$cnpj,$ifacts);
+    $iexpect('the status offers discard for a draft emission',
+        ($svc->status($id,$cid,$docX)['actions']['discard']??null)===true);
+    $xd=$svc->discard($id,$cid,$docX,$cnpj);
+    $iexpect('a discarded draft frees the invoice',array_key_exists('nfse',$xd)&&$xd['nfse']===null&&($xd['actions']['emit']??null)===true
+        &&($xd['history'][0]['status']??null)==='discarded'&&($xd['history'][0]['active']??null)===false
+        &&($irow($x1['nfse']['id'])['slot']??null)==='closed:'.$x1['nfse']['id']);
+    $iexpect('nothing left to discard',
+        $icode(static fn()=>$svc->discard($id,$cid,$docX,$cnpj))==='invoice_nfse_not_found');
+    $x2=$svc->create($id,$cid,$docX,$cnpj,$ifacts);
+    $iexpect('a new emission follows a discarded draft',($x2['replayed']??null)===false
+        &&$x2['nfse']['id']!==$x1['nfse']['id']&&$x2['nfse']['draftId']!==$x1['nfse']['draftId']
+        &&$x2['nfse']['status']==='draft');
+    // A rejection recorded behind the link's back: reads report it, but leave the row untouched.
+    $wire->outcome='rejected';
+    $x2draft=$isubs->draft($id,$cid,(int)$x2['nfse']['draftId']);
+    $wire->submit($id,$cid,(int)$x2['nfse']['draftId'],$cnpj,'',true,(string)($x2draft['request_hash']??''),$irev,
+        '2026-12-10',[]);
+    $xBefore=$irow($x2['nfse']['id']);
+    $xs=$svc->status($id,$cid,$docX);
+    $xl=$svc->statuses($id,$cid,(string)$docX);
+    $iexpect('GET status derives the rejection without writing',($xBefore['status']??null)==='draft'
+        &&array_key_exists('nfse',$xs)&&$xs['nfse']===null&&($xs['actions']['emit']??null)===true&&($xs['actions']['discard']??null)===false
+        &&(end($xs['history'])['status']??null)==='rejected'&&($xl['invoices'][0]['status']??null)==='rejected'
+        &&$irow($x2['nfse']['id'])===$xBefore);
+    $t->check('invoice: grant viewer for the read-only and write checks',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+    try{
+        $vget=$t->requestModule($b,$app,'GET',$nfseOf($docX),null);
+        $vlist=$t->requestModule($b,$app,'GET',$cip.'/invoice-nfse?ids='.$docX,null);
+        $iexpect('a viewer reads the status (derived) and the row stays unchanged',($vget['code']??0)===200
+            &&array_key_exists('nfse',$vget['body']??[])&&$vget['body']['nfse']===null&&($vlist['code']??0)===200
+            &&($vlist['body']['invoices'][0]['status']??null)==='rejected'&&$irow($x2['nfse']['id'])===$xBefore);
+        $vemit=$t->requestModule($b,$app,'POST',$nfseOf($docX),$emitBody);
+        $vdisc=$t->requestModule($b,$app,'POST',$nfseOf($docX).'/discard',['issuerCnpj'=>$cnpj]);
+        $iexpect('a viewer cannot emit nor discard (403) and nothing was written',($vemit['code']??0)===403
+            &&($vdisc['code']??0)===403&&count($svc->status($id,$cid,$docX)['history'])===2
+            &&$irow($x2['nfse']['id'])===$xBefore);
+    }finally{
+        $t->check('invoice: revoke viewer after the read-only and write checks',$a,'DELETE',$base.'/members/'.$b,null,200);
+    }
+    $x3=$svc->create($id,$cid,$docX,$cnpj,$ifacts);
+    $iexpect('a write path persists the derived rejection before re-emitting',($irow($x2['nfse']['id'])['status']??null)==='rejected'
+        &&($x3['replayed']??null)===false&&$x3['nfse']['id']!==$x2['nfse']['id']);
+    $wire->outcome='accepted';$wire->key='3304557'.str_pad('4',43,'0',STR_PAD_LEFT);
+    $svc->submit($id,$cid,$docX,$cnpj,true,$irev,[],null);
+    $iexpect('an accepted NFS-e cannot be discarded',
+        $icode(static fn()=>$svc->discard($id,$cid,$docX,$cnpj))==='nfse_not_discardable'
+        &&($svc->status($id,$cid,$docX)['actions']['discard']??null)===false
+        &&($svc->status($id,$cid,$docX)['nfse']['status']??null)==='accepted');
+    $xhttp=$t->requestModule($a,$app,'POST',$nfseOf($docX).'/discard',['issuerCnpj'=>$cnpj]);
+    $iexpect('the discard route refuses an accepted NFS-e (409)',($xhttp['code']??0)===409
+        &&($xhttp['body']['error']??null)==='nfse_not_discardable');
+    // Submission re-reads the invoice: a commercially cancelled invoice is no longer submitted.
+    $docV=$mkInvoice('V',$taker,$catIssue,true);
+    $svc->create($id,$cid,$docV,$cnpj,$ifacts);
+    $vver=(int)($t->requestModule($a,$inv,'GET',$base.'/invoices/'.$docV,null)['body']['invoice']['version']??-1);
+    $t->checkModule('invoice: cancel the core invoice after the emission',$a,$inv,'POST',$base.'/invoices/'.$docV.'/cancel',
+        ['expectedVersion'=>$vver,'reason'=>'Synthetic commercial cancellation'],200);
+    $vcalls=count($wire->calls);
+    $iexpect('submission refuses an invoice that is no longer issued',
+        $icode(static fn()=>$svc->submit($id,$cid,$docV,$cnpj,true,$irev,[],null))==='invoice_not_issued'
+        &&count($wire->calls)===$vcalls);
+    // Taxed invoices: need the core's FinanceApi::taxRules() (else they fail closed).
+    $hasRules=method_exists(\OCA\LibreFinance\PublicAPI\FinanceApi::class,'taxRules');
+    $itaxes=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class);
+    $irule=static function(string $name,string $kind,int $bps,bool $inclusive,string $identity,string $role)
+        use ($t,$a,$inv,$base,$tag,$itaxes,$id,$cid,$cnpj):int{
+        $code=strtoupper('I'.$name.'_'.$tag);
+        $rule=(int)($t->checkModule('invoice: core tax rule '.$code,$a,$inv,'POST',$base.'/tax-rules',
+            ['code'=>$code,'label'=>'Synthetic '.$name,'country'=>'BR','kind'=>$kind,'rateBps'=>$bps,
+                'inclusive'=>$inclusive,'validFrom'=>'2026-01-01','validThrough'=>null,
+                'sourceRef'=>'synthetic:invoice-nfse'],201)['id']??0);
+        $itaxes->create($id,$cid,$cnpj,$code,$identity,$role,'2026-01-01','Synthetic confirmation of '.$code);
+        return $rule;
+    };
+    $tline=static fn(string $d,int $rule):array=>['description'=>$d,'quantity'=>1,'unitPriceMinor'=>10000,'taxRuleId'=>$rule];
+    $rIss=$irule('ISS','sales',500,true,'issqn','provider_due');
+    $rCp=$irule('CP','withholding',1100,false,'cp','withheld_by_payer');
+    $rIrrf=$irule('IRRF','withholding',150,false,'irrf','withheld_by_payer');
+    $rPis=$irule('PIS','withholding',65,false,'pis','withheld_by_payer');
+    $docI=$mkInvoice('I',$taker,$catIssue,true,[$tline('Synthetic taxed service',$rIss)]);
+    $docC=$mkInvoice('C',$taker,$catIssue,true,[$tline('Synthetic service with CP',$rCp),$tline('Synthetic service with IRRF',$rIrrf)]);
+    $docW=$mkInvoice('W',$taker,$catIssue,true,[$tline('Synthetic service with PIS',$rPis)]);
+    $draftCount=static function() use ($idb,$iint,$id):int{
+        $q=$idb->getQueryBuilder();
+        $q->select($q->func()->count('*','n'))->from('lfn_drafts')
+            ->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$iint)));
+        return (int)$q->executeQuery()->fetchOne();
+    };
+    $drafts0=$draftCount();
+    $cCode=$icode(static fn()=>$svc->create($id,$cid,$docC,$cnpj,$ifacts));
+    $iexpect('withheld CP with IRRF is refused at emission, before any draft or link',
+        $cCode===($hasRules?'federal_withheld_cp_combination_unsupported':'tax_rules_unavailable')
+        &&$draftCount()===$drafts0&&$svc->status($id,$cid,$docC)['history']===[]);
+    $wCode=$icode(static fn()=>$svc->create($id,$cid,$docW,$cnpj,$ifacts));
+    $iexpect('withheld PIS/COFINS are refused at emission',
+        $wCode===($hasRules?'pis_cofins_withheld_unsupported':'tax_rules_unavailable')
+        &&$draftCount()===$drafts0&&$svc->status($id,$cid,$docW)['history']===[]);
+    if(!$hasRules){
+        $iexpect('an inclusive tax invoice fails closed without the core tax rules',
+            $icode(static fn()=>$svc->create($id,$cid,$docI,$cnpj,$ifacts))==='tax_rules_unavailable');
+        $iexpect('derived ISS withholding (skipped: no core tax rules)',true);
+    }else{
+        $ii=$svc->create($id,$cid,$docI,$cnpj,array_replace($ifacts,['issWithholding'=>2]));
+        $iexpect('an inclusive tax line counts its tax in vServ (vServ = gross)',($ii['nfse']['amountMinor']??null)===10000
+            &&(int)$idb->executeQuery('SELECT `amount_minor` FROM `*PREFIX*lfn_drafts` WHERE `id` = ?',
+                [(int)$ii['nfse']['draftId']])->fetchOne()===10000);
+        $wire->outcome='rejected';
+        $svc->submit($id,$cid,$docI,$cnpj,true,$irev,['issWithholding'=>2],null);
+        $sent=end($wire->calls)['facts']??[];
+        $iexpect('ISS withholding derived from the invoice taxes is not overridden by request facts',
+            !array_key_exists('_derived',$sent)&&!array_key_exists('_derived',$ii['nfse']['facts'])
+            &&(($iprof['issRetentionType']??null)!==null
+                ||(($sent['issWithholding']??null)===1&&($ii['nfse']['derivedFacts']??null)===['issWithholding'])));
+    }
+}finally{
+    $isession->setUser(null);
+    foreach(['lfn_fiscal_cancellations','lfn_submission_events','lfn_submissions','lfn_invoice_nfse'] as $table){
+        $q=$idb->getQueryBuilder();
+        $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$iint)))->executeStatement();
+    }
+}
+$iexpect('all invoice emission assertions executed',$invoiceChecks>=40);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
 if(($fiscalChecks??0)>=24){echo 'LF_NFSE_FISCAL_SETTINGS_PASS'.PHP_EOL;}
 if(($policyChecks??0)>=23){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
 if(($approxChecks??0)>=13){echo 'LF_NFSE_APPROXIMATE_PASS'.PHP_EOL;}
+if(($invoiceChecks??0)>=41){echo 'LF_NFSE_INVOICE_PASS'.PHP_EOL;}
 $t->finish();

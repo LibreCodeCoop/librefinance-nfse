@@ -9,6 +9,7 @@ namespace OCA\LibreFinanceNfse\Service;
 use DomainException;
 use LibreCodeCoop\NfsePHP\Config\EnvironmentConfig;
 use LibreCodeCoop\NfsePHP\Dto\DpsData;
+use LibreCodeCoop\NfsePHP\Dto\SubstitutionData;
 use LibreCodeCoop\NfsePHP\Xml\DpsSchemaValidator;
 use LibreCodeCoop\NfsePHP\Xml\XmlBuilder;
 use OCA\LibreFinance\PublicAPI\FinanceApi;
@@ -26,6 +27,8 @@ use OCP\IDBConnection;
  * Approximate taxes (totTrib): explicit request facts are used as given; when the request omits
  * them, the company's approximate tax source governing the national service code, Simples option
  * and competence is used (ApproximateTaxSourceService); with neither, nothing is filled in.
+ * Optional fact federalWithheld {irrf, csll, cp} fills vRetIRRF/vRetCSLL/vRetCP. A substitute DPS
+ * (subst group) is only built for a draft registered as a substitution in lfn_invoice_nfse.
  */
 final class DpsPreparationService {
     /** environment => [tpAmb, schema release, earliest fiscal date for that release] */
@@ -273,6 +276,21 @@ final class DpsPreparationService {
         return $q->executeQuery()->fetchAssociative() ?: null;
     }
 
+    /**
+     * The substitution registered for this draft by the invoice emission (lfn_invoice_nfse), if any.
+     * @return array<string,mixed>|null
+     */
+    private function substitutionFor(int $spaceId, int $companyId, int $draftId): ?array {
+        $q = $this->db->getQueryBuilder();
+        $q->select('replaces_access_key', 'subst_reason_code', 'subst_reason')->from('lfn_invoice_nfse')
+            ->where($q->expr()->eq('space_id', $q->createNamedParameter($spaceId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('company_id', $q->createNamedParameter($companyId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('draft_id', $q->createNamedParameter($draftId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('kind', $q->createNamedParameter('substitution')));
+        $row = $q->executeQuery()->fetchAssociative();
+        return $row === false || $row['replaces_access_key'] === null ? null : $row;
+    }
+
     private static function str(mixed $v): string {
         return is_string($v) ? trim($v) : '';
     }
@@ -425,6 +443,42 @@ final class DpsPreparationService {
         }
         $approximate += $totals;
 
+        // Withheld federal amounts (vRetIRRF, vRetCSLL, vRetCP), as the invoice emission derives them from
+        // the company's tax associations (akaunting-nfse FederalTaxFactAggregator); decimal strings, optional.
+        $withheldFed = ['irrf' => '', 'csll' => '', 'cp' => ''];
+        if (($facts['federalWithheld'] ?? null) !== null) {
+            $given = $facts['federalWithheld'];
+            if (!is_array($given) || array_diff(array_keys($given), array_keys($withheldFed)) !== []) {
+                $codes[] = 'federal_withheld_invalid';
+            } else {
+                foreach ($withheldFed as $key => $_) {
+                    $withheldFed[$key] = self::str($given[$key] ?? null);
+                    if ($withheldFed[$key] !== '' && !preg_match('/^(?:0|[1-9][0-9]{0,12})\.[0-9]{2}$/D', $withheldFed[$key])) {
+                        $codes[] = 'federal_withheld_invalid';
+                    }
+                }
+                $nonZero = static fn(string $v): bool => $v !== '' && preg_match('/^0\.00$/D', $v) !== 1;
+                if ($nonZero($withheldFed['cp']) && ($nonZero($withheldFed['irrf']) || $nonZero($withheldFed['csll']))) {
+                    // The pinned XmlBuilder writes vRetCP after vRetIRRF/vRetCSLL, against the XSD order
+                    // (vRetCP, vRetIRRF, vRetCSLL): refuse clearly instead of failing schema validation.
+                    $codes[] = 'federal_withheld_cp_combination_unsupported';
+                }
+            }
+        }
+
+        // Substitution (subst: chSubstda, cMotivo, xMotivo) is never a request fact: only a replacement
+        // registered by InvoiceNfseService for this exact draft makes the DPS a substitute.
+        $substitution = null;
+        $subst = $this->substitutionFor($spaceId, $companyId, (int)$draft['id']);
+        if ($subst !== null) {
+            try {
+                $substitution = new SubstitutionData((string)$subst['replaces_access_key'],
+                    (string)$subst['subst_reason_code'], (string)($subst['subst_reason'] ?? ''));
+            } catch (\InvalidArgumentException $e) {
+                $codes[] = 'substitution_invalid';
+            }
+        }
+
         if ($codes !== [] || $env === null) {
             return [$codes, null, null];
         }
@@ -485,6 +539,9 @@ final class DpsPreparationService {
             totalTributosPercentualMunicipal: $totals['municipal'],
             federalPiscofinsSituacaoTributaria: $cstPisCofins,
             federalPiscofinsTipoRetencao: '',
+            federalValorIrrf: $withheldFed['irrf'],
+            federalValorCsll: $withheldFed['csll'],
+            federalValorCp: $withheldFed['cp'],
             ibsCbsFinalidade: 0,
             ibsCbsIndFinal: $indFinal,
             ibsCbsCodigoIndicadorOperacao: $opCode,
@@ -493,6 +550,7 @@ final class DpsPreparationService {
             ibsCbsClassificacaoTributaria: $class,
             codigoTributacaoMunicipal: $municipalCode,
             codigoNbs: $nbs,
+            substituicao: $substitution,
             regimeApuracaoSimplesNacional: $apuration === null ? null : (int)$apuration,
         );
         return [[], $dps, $approximate];

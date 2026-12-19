@@ -1356,7 +1356,7 @@ PHP;
 
     // Packaged classes under test (the pinned library is already loaded above)
     foreach(['FiscalSubmissionRepository','FiscalEvidenceTransport','FiscalEvidenceGateway','FiscalEvidenceRepository',
-        'FiscalEvidenceService'] as $class){
+        'NfseFileValues','FiscalEvidenceService'] as $class){
         require_once dirname(__DIR__).'/lib/Service/'.$class.'.php';
     }
     $etcls='OCA\\LibreFinanceNfse\\Service\\FiscalEvidenceTransport';
@@ -1387,7 +1387,8 @@ PHP;
     $evJson=static fn(string $xml):string=>json_encode(['tipoAmbiente'=>2,'versaoAplicativo'=>'synthetic',
         'dataHoraProcessamento'=>'2026-12-11T10:00:00-03:00','eventoXmlGZipB64'=>base64_encode(gzencode($xml))]);
     $nfseXmlFor=static fn(string $dpsId):string=>'<?xml version="1.0" encoding="UTF-8"?><NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS'
-        .$nfseKey.'"><nNFSe>77</nNFSe><DPS><infDPS Id="'.$dpsId.'"><tpAmb>2</tpAmb></infDPS></DPS></infNFSe></NFSe>';
+        .$nfseKey.'"><nNFSe>77</nNFSe><DPS><infDPS Id="'.$dpsId.'"><tpAmb>2</tpAmb><toma><CNPJ>11222333000181</CNPJ>'
+        .'<xNome>Synthetic Recipient / Ação Ltda.</xNome></toma></infDPS></DPS></infNFSe></NFSe>';
     $nfseJsonFor=static fn(string $xml):string=>json_encode(['chaveAcesso'=>$nfseKey,
         'nfseXmlGZipB64'=>base64_encode(gzencode($xml)),'dataHoraProcessamento'=>'2026-12-10T10:00:00-03:00']);
     $ebind=$sbind();
@@ -1526,10 +1527,15 @@ PHP;
         }
         /** @var list<array<string,mixed>> */ public array $stored=[];
         public ?string $fileError=null;
-        public function storeModuleFile(int $s,string $m,string $kind,string $subjectId,array $values,string $ext,string $content):array{
-            $this->stored[]=['space'=>$s,'module'=>$m,'kind'=>$kind,'subjectId'=>$subjectId,'values'=>$values,'ext'=>$ext,'content'=>$content];
+        // FinanceApi::storeModuleFile(): the core renders the workspace's `nfse` layout; this double records the call.
+        public function storeModuleFile(int $s,string $m,string $kind,string $subjectId,array $values,string $ext,
+            string $content):array{
+            $this->stored[]=['space'=>$s,'module'=>$m,'kind'=>$kind,'subjectId'=>$subjectId,'values'=>$values,
+                'ext'=>$ext,'content'=>$content];
             if($this->fileError!==null){throw new \DomainException($this->fileError);}
-            return ['path'=>'/synthetic','evidence'=>[]];
+            $n=count($this->stored);
+            return ['path'=>'/Synthetic NFS-e/'.($values['date']??'').'/'.($values['nfse_number']??'').'.'.$ext,
+                'evidence'=>['fileId'=>7000+$n,'evidenceId'=>'synthetic-ev-'.$n]];
         }
     };
     $fin->companies[$id.':'.$cid]=$cnpj;
@@ -1670,11 +1676,12 @@ PHP;
             ($c4['submission']['status']??null)==='accepted'&&($c4['submission']['accessKey']??null)===$nfseKey
             &&($c4['submission']['nfseNumber']??null)==='77'&&$fake->log===$docLog);
         $xmlStored=array_values(array_filter($fin->stored,static fn(array $f):bool=>$f['ext']==='xml'));
-        $eexpect('opt-in: the new NFS-e XML is saved once through the core file layout API, bound to its draft',
+        $eexpect('opt-in: the new NFS-e XML is saved once through the core nfse file layout, bound to its draft',
             count($xmlStored)===1&&$xmlStored[0]['kind']==='nfse'&&$xmlStored[0]['module']==='librefinance_nfse'
             &&$xmlStored[0]['subjectId']==='draft:'.$did&&$xmlStored[0]['content']===$nfseXml
             &&($xmlStored[0]['values']['nfse_number']??null)==='77'&&($xmlStored[0]['values']['chave_acesso']??null)===$nfseKey
-            &&($xmlStored[0]['values']['cnpj']??null)===$cnpj&&preg_match('/^\d{4}-\d{2}-\d{2}$/D',(string)($xmlStored[0]['values']['date']??''))===1
+            &&($xmlStored[0]['values']['cnpj']??null)===$cnpj&&($xmlStored[0]['values']['date']??null)==='2026-12-10'
+            &&($xmlStored[0]['values']['customer_name']??null)==='Synthetic Recipient / Ação Ltda.'
             &&($c4['document']['layoutFiles']['nfse_xml']??null)==='stored');
         $after=$subRepo->find($id,$cid,$did)??[];
         $eexpect('historical submission identity, DPS and signed evidence are preserved',
@@ -1706,19 +1713,177 @@ PHP;
         $eexpect('consultation never POSTs',!in_array('POST /SefinNacional/nfse',$fake->log,true));
         $eexpect('repeated consultation never saves the same NFS-e XML again',
             count(array_filter($fin->stored,static fn(array $f):bool=>$f['ext']==='xml'))===1);
-        $saveRef=new \ReflectionMethod($escls,'saveLayoutFile');
+        $saveRef=new \ReflectionMethod($escls,'storeArtifactFile');
         $saveRef->setAccessible(true);
-        $saveRow=['space_id'=>$id,'draft_id'=>$did,'id'=>$sid];
+        $saveRow=['space_id'=>$id,'company_id'=>$cid,'draft_id'=>$did,'id'=>$sid,'issuer_cnpj'=>$cnpj];
+        $artBase=2000000000+random_int(1,1000000)*10;
+        $saveFacts=['issued'=>'2026-12-10T10:00:00-03:00','number'=>'77','key'=>$nfseKey,'xml'=>''];
         $fin->fileError='file_root_not_configured';
         $eexpect('a missing NFS-e folder is reported, never thrown',
-            $saveRef->invoke($svc,$saveRow,['date'=>'2026-12-10'],'xml','<x/>')==='file_root_not_configured');
+            $saveRef->invoke($svc,$saveRow,$artBase+1,'nfse_xml','<x/>',$saveFacts,'lfevtest')==='file_root_not_configured');
         $fin->fileError=null;
         $storedBefore=count($fin->stored);
         $eexpect('saving NFS-e files is off by default',
             $saveRef->invoke(new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger()),
-                $saveRow,['date'=>'2026-12-10'],'xml','<x/>')==='skipped'
-            &&$saveRef->invoke($svc,$saveRow,['date'=>'20/11/2026'],'xml','<x/>')==='invalid_file_date'
+                $saveRow,$artBase+2,'nfse_xml','<x/>',$saveFacts,'lfevtest')==='skipped'
+            &&$saveRef->invoke($svc,$saveRow,$artBase+3,'nfse_xml','<x/>',array_replace($saveFacts,['issued'=>'20/11/2026']),'lfevtest')==='invalid_file_date'
             &&count($fin->stored)===$storedBefore);
+        // ---- NFS-e files in Nextcloud (docs/ARTIFACT-PATHS.md): the core's single `nfse` layout, values, backfill ----
+        $artifactChecks=0;
+        $artexpect=static function(string $label,bool $cond) use ($expect,&$artifactChecks):void{
+            $artifactChecks++;$expect('artifacts: '.$label,$cond);
+        };
+        $fvcls='OCA\\LibreFinanceNfse\\Service\\NfseFileValues';
+        $artexpect('the XML and the PDF go to the core kind nfse with their own extension only',
+            $escls::CORE_STORE_METHOD==='storeModuleFile'&&$escls::FILE_KIND==='nfse'
+            &&$fvcls::KINDS===['nfse_xml'=>'xml','danfse_pdf'=>'pdf']);
+        $tomaXml='<NFSe><infNFSe><nNFSe>987</nNFSe><DPS><infDPS Id="x"><toma><CPF>12345678909</CPF>'
+            .'<xNome>Cliente / Árvore: Ltda.</xNome></toma></infDPS></DPS></infNFSe></NFSe>';
+        $fv=$fvcls::of(['issuer_cnpj'=>'11.222.333/0001-81','dps_number'=>'42'],'2026-10-05T23:30:00-03:00','','ABC123XYZ',$tomaXml);
+        $artexpect('values: CNPJ digits, number and taker from the XML, DPS number as rps_number, nothing pre-sanitized',
+            $fv===['date'=>'2026-10-05','cnpj'=>'11222333000181','nfse_number'=>'987','chave_acesso'=>'ABC123XYZ',
+                'rps_number'=>'42','customer_name'=>'Cliente / Árvore: Ltda.','customer_tax_id'=>'12345678909']);
+        $fvBare=$fvcls::of(['issuer_cnpj'=>$cnpj,'dps_number'=>0],'2026-10-05','77',$nfseKey);
+        $artexpect('unknown values are null (the core leaves them empty or uses {x?fallback})',
+            $fvBare===['date'=>'2026-10-05','cnpj'=>$cnpj,'nfse_number'=>'77','chave_acesso'=>$nfseKey,'rps_number'=>null,
+                'customer_name'=>null,'customer_tax_id'=>null]);
+        $oddXml='<NFSe><infNFSe><DPS><infDPS><toma><CNPJ>11222333000181</CNPJ><xNome>  Nome'."\t\n".'com&#8238;quebra '
+            .str_repeat('x',300).'</xNome></toma></infDPS></DPS></infNFSe></NFSe>';
+        $fvOdd=$fvcls::of(['issuer_cnpj'=>$cnpj],'2026-10-05','77',$nfseKey,$oddXml);
+        $artexpect('only what the core would refuse is normalized: control and format characters, more than 255 characters',
+            str_starts_with((string)$fvOdd['customer_name'],'Nome comquebra x')&&mb_strlen((string)$fvOdd['customer_name'])===255
+            &&preg_match('/[\p{Cc}\p{Cf}]/u',(string)$fvOdd['customer_name'])===0&&$fvOdd['customer_tax_id']==='11222333000181');
+        $artexpect('dates are the Brazilian calendar day of the issue, as YYYY-MM-DD',
+            $fvcls::brazilDate('2026-10-06T01:30:00Z')==='2026-10-05'&&$fvcls::brazilDate('2026-10-05T23:30:00')==='2026-10-05'
+            &&$fvcls::brazilDate('2026-10-05')==='2026-10-05'
+            &&$scode(static fn()=>$fvcls::brazilDate('05/10/2026'))==='invalid_file_date'
+            &&$scode(static fn()=>$fvcls::brazilDate('2026-02-30'))==='invalid_file_date');
+        $sidRow=$subRepo->find($id,$cid,$did)??[];
+        $xmlCall=array_values(array_filter($fin->stored,static fn(array $f):bool=>$f['ext']==='xml'))[0]??[];
+        $artexpect('the consultation passed every known value to storeModuleFile',
+            ($xmlCall['values']??null)===['date'=>'2026-12-10','cnpj'=>$cnpj,'nfse_number'=>'77','chave_acesso'=>$nfseKey,
+                'rps_number'=>(string)(int)($sidRow['dps_number']??0),'customer_name'=>'Synthetic Recipient / Ação Ltda.',
+                'customer_tax_id'=>'11222333000181']);
+        $xmlFile=$evRepo->artifactFile((int)$xmlArt['id'])??[];
+        $artexpect('the consultation recorded the stored XML with the path, file id and evidence id the core returned',
+            ($xmlFile['status']??null)==='stored'&&(int)($xmlFile['submission_id']??0)===$sid
+            &&($xmlFile['path']??null)==='/Synthetic NFS-e/2026-12-10/77.xml'
+            &&(int)($xmlFile['file_id']??0)>7000&&str_starts_with((string)($xmlFile['evidence_id']??''),'synthetic-ev-')
+            &&!array_key_exists('template',$xmlFile));
+        $b1=$svc->storeFiles($id,$cid,$did);
+        $storedN=count($fin->stored);
+        $b2=$svc->storeFiles($id,$cid,$did);
+        $artexpect('the backfill writes what is missing once; a repeated backfill writes nothing',
+            ($b1['results']['nfse_xml']??null)==='already_stored'
+            &&in_array($b1['results']['danfse_pdf']??null,['stored','already_stored'],true)
+            &&($b2['results']??null)===['nfse_xml'=>'already_stored','danfse_pdf'=>'already_stored']&&count($fin->stored)===$storedN);
+        $pdfArt=$evRepo->latestArtifact($sid,'danfse_pdf')??['id'=>0];
+        $pdfCalls=array_values(array_filter($fin->stored,static fn(array $f):bool=>$f['ext']==='pdf'));
+        $artexpect('the PDF shares the nfse kind, subject and values of the XML; only the extension differs',
+            $pdfCalls!==[]&&($pdfCalls[0]['kind']??null)==='nfse'&&($pdfCalls[0]['module']??null)==='librefinance_nfse'
+            &&($pdfCalls[0]['subjectId']??null)==='draft:'.$did&&($pdfCalls[0]['values']??null)===($xmlCall['values']??[])
+            &&str_starts_with((string)($pdfCalls[0]['content']??''),'%PDF'));
+        $drop=$edb->getQueryBuilder();
+        $drop->delete('lfn_artifact_files')
+            ->where($drop->expr()->eq('artifact_id',$drop->createNamedParameter((int)$pdfArt['id'],$eint)))->executeStatement();
+        $fin->fileError='file_root_unavailable';
+        $b3=$svc->storeFiles($id,$cid,$did);
+        $failedFile=$evRepo->artifactFile((int)$pdfArt['id'])??[];
+        $fin->fileError=null;
+        $b4=$svc->storeFiles($id,$cid,$did);
+        $retried=$evRepo->artifactFile((int)$pdfArt['id'])??[];
+        $lastStored=$fin->stored[count($fin->stored)-1]??[];
+        $artexpect('a failed pre-write error is reported with the core code',
+            ($b3['results']['danfse_pdf']??null)==='file_root_unavailable');
+        $artexpect('a failed pre-write error is recorded as failed with its code',
+            ($failedFile['status']??null)==='failed'&&($failedFile['error_code']??null)==='file_root_unavailable'
+            &&(int)($failedFile['attempts']??0)===1);
+        $artexpect('the next backfill retries the failed write and stores it',
+            ($b4['results']['danfse_pdf']??null)==='stored'&&($retried['status']??null)==='stored'
+            &&($lastStored['ext']??null)==='pdf');
+        $artexpect('the retry reuses the row: attempts counts both tries',
+            (int)($retried['id']??0)===(int)($failedFile['id']??-1)&&(int)($retried['attempts']??0)===2);
+        $artexpect('the stored retry clears the error code and records the path',
+            is_array($retried)&&array_key_exists('error_code',$retried)&&$retried['error_code']===null
+            &&($retried['path']??null)==='/Synthetic NFS-e/2026-12-10/77.pdf');
+        $fin->fileError='something_internal';
+        $odd=$saveRef->invoke($svc,$saveRow,$artBase+5,'nfse_xml','<x/>',$saveFacts,'lfevtest');
+        $fin->fileError=null;
+        $artexpect('an unknown core error becomes file_write_failed; a known one keeps its code',
+            $odd==='file_write_failed'&&($evRepo->artifactFile($artBase+5)['error_code']??null)==='file_write_failed'
+            &&($evRepo->artifactFile($artBase+1)['error_code']??null)==='file_root_not_configured');
+        $n5=count($fin->stored);
+        $artexpect('a file_write_failed row is never retried automatically (file_write_uncertain, no core call)',
+            $saveRef->invoke($svc,$saveRow,$artBase+5,'nfse_xml','<x/>',$saveFacts,'lfevtest')==='file_write_uncertain'
+            &&count($fin->stored)===$n5&&($evRepo->artifactFile($artBase+5)['status']??null)==='failed');
+        $finLost=new class($fin,$edb,$eint,$artBase+7){
+            public function __construct(private object $inner,private object $db,private int $pint,private int $art){}
+            public function requireModule(int $s,string $m,string $role='viewer'):void{$this->inner->requireModule($s,$m,$role);}
+            public function requireCompanyCnpj(int $s,string $m,int $c,string $cnpj):void{$this->inner->requireCompanyCnpj($s,$m,$c,$cnpj);}
+            // The core writes the file, then the claim is superseded: recording the outcome cannot match it.
+            public function storeModuleFile(int $s,string $m,string $kind,string $subjectId,array $values,string $ext,
+                string $content):array{
+                $out=$this->inner->storeModuleFile($s,$m,$kind,$subjectId,$values,$ext,$content);
+                $q=$this->db->getQueryBuilder();
+                $q->update('lfn_artifact_files')->set('attempts',$q->createNamedParameter(99,$this->pint))
+                    ->where($q->expr()->eq('artifact_id',$q->createNamedParameter($this->art,$this->pint)))->executeStatement();
+                return $out;
+            }
+        };
+        $svcLost=new $escls($finLost,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger(),true);
+        $n7=count($fin->stored);
+        $lostCode=$saveRef->invoke($svcLost,$saveRow,$artBase+7,'nfse_xml','<x/>',$saveFacts,'lfevtest');
+        $artexpect('a written file whose record fails is still stored, never marked failed',
+            $lostCode==='stored'&&count($fin->stored)===$n7+1
+            &&($evRepo->artifactFile($artBase+7)['status']??null)==='writing');
+        $finOld=new class($fin){
+            public function __construct(private object $inner){}
+            public function requireModule(int $s,string $m,string $role='viewer'):void{$this->inner->requireModule($s,$m,$role);}
+            public function requireCompanyCnpj(int $s,string $m,int $c,string $cnpj):void{$this->inner->requireCompanyCnpj($s,$m,$c,$cnpj);}
+        };
+        $svcOld=new $escls($finOld,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger(),true);
+        $n0=count($fin->stored);
+        $artexpect('a core without storeModuleFile: no file, a clear code',
+            $scode(static fn()=>$svcOld->storeFiles($id,$cid,$did))==='core_file_store_unsupported'
+            &&$saveRef->invoke($svcOld,$saveRow,$artBase+4,'nfse_xml','<x/>',$saveFacts,'lfevtest')==='core_file_store_unsupported'
+            &&$evRepo->artifactFile($artBase+4)===null&&count($fin->stored)===$n0);
+        $artexpect('the backfill is off with the server opt-in and refused for another draft',
+            $scode(static fn()=>(new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger()))
+                ->storeFiles($id,$cid,$did))==='artifact_files_disabled'
+            &&$scode(static fn()=>$svc->storeFiles($id,$cid,$did+1000000))==='draft_not_found');
+        $fin->role='viewer';
+        $vshow=$svc->show($id,$cid,$did);
+        $artexpect('a viewer cannot backfill and sees the file status without paths',
+            $scode(static fn()=>$svc->storeFiles($id,$cid,$did))==='permission_denied'
+            &&($vshow['files']??[])!==[]&&array_filter($vshow['files'],static fn(array $f):bool=>$f['path']!==null)===[]);
+        $fin->role='operator';
+        $oshow=$svc->show($id,$cid,$did);
+        $artexpect('an operator sees the stored paths of the draft files',
+            count(array_filter($oshow['files']??[],static fn(array $f):bool=>$f['status']==='stored'&&is_string($f['path'])))>=2);
+        $claimMeta=['space_id'=>$id,'company_id'=>$cid,'draft_id'=>$did,'submission_id'=>$sid,'artifact_id'=>$artBase+6,
+            'kind'=>'danfse_pdf'];
+        $held=$evRepo->claimArtifactFile($claimMeta,'lfevtest')??[];
+        $n1=count($fin->stored);
+        $busyCode=$saveRef->invoke($svc,$saveRow,$artBase+6,'danfse_pdf','%PDF-1.4 synthetic',$saveFacts,'lfevtest');
+        $age=$edb->getQueryBuilder();
+        $age->update('lfn_artifact_files')->set('updated_at',$age->createNamedParameter(time()-$ercls::FILE_CLAIM_STALE_AFTER-60,$eint))
+            ->where($age->expr()->eq('artifact_id',$age->createNamedParameter($artBase+6,$eint)))->executeStatement();
+        $takenCode=$saveRef->invoke($svc,$saveRow,$artBase+6,'danfse_pdf','%PDF-1.4 synthetic',$saveFacts,'lfevtest');
+        $artexpect('a fresh claim blocks a second writer; a stale claim is taken over once',
+            ($held['status']??null)==='writing'&&$busyCode==='file_write_in_progress'&&$takenCode==='stored'
+            &&count($fin->stored)===$n1+1&&(int)($evRepo->artifactFile($artBase+6)['attempts']??0)===2
+            &&$evRepo->claimArtifactFile($claimMeta,'lfevtest')===null);
+        $artexpect('the superseded writer cannot overwrite the outcome',
+            $evRepo->finishArtifactFile((int)($held['id']??0),(int)($held['attempts']??0),'failed',['error_code'=>'late'])===false
+            &&($evRepo->artifactFile($artBase+6)['status']??null)==='stored');
+        $t->checkModule('artifacts: module-level path templates are gone',$a,$app,'GET',
+            $base.'/companies/'.$cid.'/artifact-paths?issuerCnpj='.$cnpj,null,404);
+        $t->checkModule('artifacts: the backfill route is off by default (server opt-in)',$a,$app,'POST',
+            $base.'/companies/'.$cid.'/drafts/'.$did.'/store-fiscal-files',null,403,
+            static fn(array $v):bool=>($v['error']??null)==='artifact_files_disabled');
+        $t->checkModule('artifacts: the backfill route refuses an outsider',$b,$app,'POST',
+            $base.'/companies/'.$cid.'/drafts/'.$did.'/store-fiscal-files',null,404);
+        $artexpect('all artifact assertions executed',$artifactChecks>=23);
 
         // Authorized retrieval and integrity
         $show=$svc->show($id,$cid,$did);
@@ -1836,7 +2001,8 @@ PHP;
         $eexpect('no credential files remain in the temporary area after evidence work',
             glob(sys_get_temp_dir().'/lfn-evi-*')===[]&&glob(sys_get_temp_dir().'/lfn-sub-*')===[]);
     }finally{
-        foreach(['lfn_fiscal_artifacts','lfn_fiscal_cancellations','lfn_submission_events','lfn_submissions'] as $table){
+        foreach(['lfn_artifact_files','lfn_fiscal_artifacts','lfn_fiscal_cancellations',
+            'lfn_submission_events','lfn_submissions'] as $table){
             $q=$edb->getQueryBuilder();
             $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$eint)))->executeStatement();
         }
@@ -2546,7 +2712,8 @@ $t->checkModule('invoice: the draft is an ordinary draft of the company',$a,$app
 $t->checkModule('invoice: status of the invoice',$a,$app,'GET',$nfseOf($docA),null,200,
     static fn(array $v):bool=>($v['nfse']['id']??null)===$first['id']
         &&array_key_exists('pendingSubstitution',$v)&&$v['pendingSubstitution']===null
-        &&($v['actions']??null)===['emit'=>false,'submit'=>true,'cancel'=>false,'substitute'=>false,'discard'=>true]);
+        &&($v['actions']??null)===['emit'=>false,'submit'=>true,'cancel'=>false,'substitute'=>false,'discard'=>true,
+            'storeFiles'=>false]&&($v['files']??null)===[]);
 $t->checkModule('invoice: status list for a set of invoices',$a,$app,'GET',
     $cip.'/invoice-nfse?ids='.$docA.','.$docNone,null,200,
     static fn(array $v):bool=>count($v['invoices']??[])===2&&$v['invoices'][0]['status']==='draft'
@@ -2567,6 +2734,8 @@ $t->checkModule('invoice: a draft NFS-e cannot be cancelled',$a,$app,'POST',$nfs
 $t->checkModule('invoice: a draft NFS-e cannot be substituted',$a,$app,'POST',$nfseOf($docA).'/substitute',
     ['issuerCnpj'=>$cnpj,'reasonCode'=>'01','reason'=>'Synthetic substitution reason'],409,
     static fn(array $v):bool=>($v['error']??null)==='nfse_not_accepted');
+$t->checkModule('invoice: files of a draft NFS-e cannot be stored',$a,$app,'POST',$nfseOf($docA).'/store-files',
+    ['issuerCnpj'=>$cnpj],409,static fn(array $v):bool=>($v['error']??null)==='nfse_not_accepted');
 // Service-level lifecycle: the real link state machine over real submission/cancellation rows, written by
 // synthetic doubles in place of the wire (FiscalSubmissionService/FiscalEvidenceService are covered above).
 $idb=\OCP\Server::get(\OCP\IDBConnection::class);
@@ -2592,7 +2761,24 @@ try{
     };
     $evd=new class($ievi,$isubs,$a){
         /** @var list<array<string,mixed>> */ public array $calls=[];
-        public function __construct(private object $repo,private object $subs,private string $uid){}
+        /** @var list<int> drafts whose files were (re)stored */ public array $stored=[];
+        public int $artifactBase;
+        public function __construct(private object $repo,private object $subs,private string $uid){
+            $this->artifactBase=2100000000+random_int(1,1000000)*10;
+        }
+        // FiscalEvidenceService::storeFiles(): records one stored XML file row, as the real backfill does.
+        public function storeFiles(int $s,int $c,int $d):array{
+            $this->stored[]=$d;
+            $row=$this->subs->find($s,$c,$d)??[];
+            $claim=$this->repo->claimArtifactFile(['space_id'=>$s,'company_id'=>$c,'draft_id'=>$d,
+                'submission_id'=>(int)($row['id']??0),'artifact_id'=>$this->artifactBase+count($this->stored),
+                'kind'=>'nfse_xml'],$this->uid);
+            if($claim!==null){
+                $this->repo->finishArtifactFile((int)$claim['id'],(int)$claim['attempts'],'stored',
+                    ['path'=>'/Synthetic NFS-e/'.$d.'.xml','error_code'=>null]);
+            }
+            return ['results'=>['nfse_xml'=>'stored','danfse_pdf'=>'not_retrieved'],'files'=>[]];
+        }
         public function cancel(int $s,int $c,int $d,string $cnpj,string $env,mixed $auth,string $key,string $code,
             string $reason,string $idem,mixed $pauth=null):array{
             $this->calls[]=['draft'=>$d,'env'=>$env,'key'=>$key,'code'=>$code];
@@ -2630,6 +2816,15 @@ try{
     $iexpect('an accepted submission links number, key and DPS environment',($r['nfse']['status']??null)==='accepted'
         &&($r['nfse']['accessKey']??null)===$key1&&($r['nfse']['nfseNumber']??null)==='77'
         &&($r['nfse']['environment']??null)===$ienv&&($r['nfse']['productionFiscalValidity']??null)===($ienv==='production'));
+    $st=$svc->status($id,$cid,$docA);
+    $iexpect('an accepted NFS-e offers saving its files; none are saved yet',
+        ($st['actions']['storeFiles']??null)===true&&($st['files']??null)===[]);
+    $sf=$svc->storeFiles($id,$cid,$docA,$cnpj);
+    $iexpect('saving the invoice files backfills the current NFS-e draft and lists the file with its path for operators',
+        $evd->stored===[$again['nfse']['draftId']]&&($sf['results']??null)===['nfse_xml'=>'stored','danfse_pdf'=>'not_retrieved']
+        &&($sf['documentId']??null)===$docA&&count($sf['files']??[])===1&&($sf['files'][0]['status']??null)==='stored'
+        &&($sf['files'][0]['path']??null)==='/Synthetic NFS-e/'.$again['nfse']['draftId'].'.xml'
+        &&($sf['files'][0]['kind']??null)==='nfse_xml');
     $iexpect('one active NFS-e per invoice: emission replays the accepted one',
         ($svc->create($id,$cid,$docA,$cnpj,$ifacts)['nfse']['id']??null)===$again['nfse']['id']);
     $iexpect('substitution reason code and text are validated',
@@ -2640,6 +2835,8 @@ try{
         ($sub['nfse']['kind']??null)==='substitution'&&($sub['nfse']['status']??null)==='draft'
         &&($sub['nfse']['replacesAccessKey']??null)===$key1&&($sub['nfse']['replacesId']??null)===$again['nfse']['id']
         &&($sub['nfse']['substitutionReasonCode']??null)==='01');
+    $iexpect('the accepted original still offers its files while a substitution is pending',
+        ($svc->status($id,$cid,$docA)['actions']['storeFiles']??null)===true);
     $iexpect('one pending substitution at a time',
         $icode(static fn()=>$svc->substitute($id,$cid,$docA,$cnpj,'99','Synthetic substitution reason',[]))==='substitution_pending');
     $iexpect('no cancellation while a substitution is pending',
@@ -2834,17 +3031,18 @@ try{
     }
 }finally{
     $isession->setUser(null);
-    foreach(['lfn_fiscal_cancellations','lfn_submission_events','lfn_submissions','lfn_invoice_nfse'] as $table){
+    foreach(['lfn_artifact_files','lfn_fiscal_cancellations','lfn_submission_events','lfn_submissions','lfn_invoice_nfse'] as $table){
         $q=$idb->getQueryBuilder();
         $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$iint)))->executeStatement();
     }
 }
-$iexpect('all invoice emission assertions executed',$invoiceChecks>=40);
+$iexpect('all invoice emission assertions executed',$invoiceChecks>=43);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
 if(($fiscalChecks??0)>=24){echo 'LF_NFSE_FISCAL_SETTINGS_PASS'.PHP_EOL;}
 if(($policyChecks??0)>=23){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
 if(($approxChecks??0)>=13){echo 'LF_NFSE_APPROXIMATE_PASS'.PHP_EOL;}
-if(($invoiceChecks??0)>=41){echo 'LF_NFSE_INVOICE_PASS'.PHP_EOL;}
+if(($invoiceChecks??0)>=44){echo 'LF_NFSE_INVOICE_PASS'.PHP_EOL;}
+if(($artifactChecks??0)>=24){echo 'LF_NFSE_ARTIFACTS_PASS'.PHP_EOL;}
 $t->finish();

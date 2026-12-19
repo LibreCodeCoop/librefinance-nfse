@@ -308,6 +308,46 @@ async function saveTaxAssociation(){
 }
 function when(ts){return new Date(ts*1000).toLocaleString('pt-BR')}
 watch(selectedCompanyId,loadPolicies)
+// Approximate tax sources (Lei 12.741/2012, akaunting-nfse "fontes e versões"), operator only, append-only.
+const sourceKindLabels={independent_estimate:'Estimativa de instituição independente',taxpayer_declaration:'Declaração fundamentada do contribuinte',documented_zero:'Zero documentado'}
+const simplesLabels={1:'1 · Não optante',2:'2 · MEI',3:'3 · ME/EPP (Simples Nacional)'}
+const approxSources=ref([])
+const approxMeta=ref(null)
+const emptyApprox=()=>({nationalServiceCode:'',simplesOption:'',competenceFrom:today,competenceUntil:'',sourceKind:'',
+  sourceName:'',sourceVersion:'',sourceReference:'',federalPercent:'',statePercent:'',municipalPercent:''})
+const approxForm=ref(emptyApprox())
+const approxBusy=ref(false)
+let approxSeq=0
+async function loadApproximate(page=1){
+  const seq=++approxSeq
+  if(page===1){approxSources.value=[];approxMeta.value=null}
+  const company=selectedIssuer()
+  if(!company||!canEdit.value)return
+  try{
+    const r=await api(companyPath()+'/approximate-taxes'+issuerQuery(company)+'&limit=20&page='+page)
+    if(seq!==approxSeq)return
+    approxSources.value=r.sources;approxMeta.value=r.meta
+  }catch(e){if(seq===approxSeq)error.value=e.response?.data?.error||e.message}
+}
+async function saveApproximate(){
+  if(approxBusy.value)return
+  const company=selectedIssuer()
+  if(!company)return
+  const v=approxForm.value
+  if(v.sourceKind==='documented_zero'&&[v.federalPercent,v.statePercent,v.municipalPercent].some(p=>Number(String(p).replace(',','.'))!==0)){
+    error.value='Zero documentado exige os três percentuais iguais a zero.';return}
+  approxBusy.value=true;error.value='';success.value=''
+  const seq=approxSeq
+  try{
+    await api(companyPath()+'/approximate-taxes','POST',{issuerCnpj:company.tax_id,...v})
+    if(seq!==approxSeq)return
+    success.value='Fonte de tributos aproximados registrada. As versões anteriores foram preservadas.'
+    approxForm.value=emptyApprox()
+    await loadApproximate()
+  }catch(e){if(seq===approxSeq)error.value=e.response?.data?.error||e.message}
+  finally{approxBusy.value=false}
+}
+watch(selectedCompanyId,()=>loadApproximate())
 // The apuration regime only applies to ME/EPP; the select is disabled otherwise, so clear it.
 watch(()=>pf.value.simplesOption,(option)=>{if(option!=='3')pf.value.simplesApuration=''})
 watch(()=>pf.value.uf,(uf,old)=>{if(String(uf).toUpperCase()!==String(old||'').toUpperCase())loadMunicipalities()})
@@ -552,6 +592,43 @@ onMounted(load)
         <label>Justificativa (12 a 4000 caracteres)<textarea v-model="taxForm.justification" required minlength="12" maxlength="4000"></textarea></label>
         <button type="submit" :disabled="policyBusy">{{taxForm.associationId?'Confirmar retificação':'Confirmar associação'}}</button>
         <button v-if="taxForm.associationId" type="button" @click="resetTaxForm">Cancelar</button>
+      </form>
+    </section>
+    <section v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="approximate-taxes">
+      <h2>Tributos aproximados (Lei 12.741)</h2>
+      <p>Fontes dos percentuais aproximados de tributos informados ao consumidor (grupo totTrib da DPS). São estimativas, não a apuração do ISSQN, de retenções ou do IBS/CBS, e não são copiadas dos impostos da fatura. Para cada DPS vale a fonte da empresa com o mesmo código de tributação nacional, a mesma opção pelo Simples Nacional e vigência que inclua a competência (a de início mais recente). Sem fonte, nenhum percentual é preenchido. Novas versões não alteram as anteriores. O módulo não verifica a idoneidade da fonte: isso cabe ao responsável tributário.</p>
+      <div class="lfn-table"><table>
+        <thead><tr><th>Serviço</th><th>Simples</th><th>Vigência</th><th>Natureza</th><th>Fonte e versão</th><th>Federal</th><th>Estadual</th><th>Municipal</th></tr></thead>
+        <tbody>
+          <tr v-for="s in approxSources" :key="s.id"><td>{{s.nationalServiceCode}}</td><td>{{simplesLabels[s.simplesOption]||s.simplesOption}}</td>
+            <td>{{s.competenceFrom}} a {{s.competenceUntil||'(sem fim)'}}</td><td>{{sourceKindLabels[s.sourceKind]||s.sourceKind}}</td>
+            <td>{{s.sourceName}} · {{s.sourceVersion}}<br><small>{{s.sourceReference}} · {{s.createdBy}} em {{when(s.createdAt)}}</small></td>
+            <td>{{s.federalPercent}}%</td><td>{{s.statePercent}}%</td><td>{{s.municipalPercent}}%</td></tr>
+          <tr v-if="!approxSources.length"><td colspan="8">Nenhuma fonte cadastrada.</td></tr>
+        </tbody>
+      </table></div>
+      <p v-if="approxMeta && approxMeta.lastPage>1">Página {{approxMeta.currentPage}} de {{approxMeta.lastPage}} ({{approxMeta.total}} fontes)
+        <button type="button" :disabled="approxMeta.currentPage<=1" @click="loadApproximate(approxMeta.currentPage-1)">Anterior</button>
+        <button type="button" :disabled="approxMeta.currentPage>=approxMeta.lastPage" @click="loadApproximate(approxMeta.currentPage+1)">Próxima</button></p>
+      <form class="lfn-form" @submit.prevent="saveApproximate" data-test="approximate-tax-form">
+        <h3>Nova fonte ou versão</h3>
+        <label>Código de tributação nacional (cTribNac)<input v-model.trim="approxForm.nationalServiceCode" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="Ex.: 010101"></label>
+        <label>Opção pelo Simples Nacional<select v-model="approxForm.simplesOption" required>
+          <option value="" disabled>Selecione</option>
+          <option v-for="(label,key) in simplesLabels" :key="key" :value="String(key)">{{label}}</option></select></label>
+        <label>Competência inicial<input v-model="approxForm.competenceFrom" type="date" required></label>
+        <label>Competência final (opcional)<input v-model="approxForm.competenceUntil" type="date" :min="approxForm.competenceFrom"></label>
+        <label>Natureza da fonte<select v-model="approxForm.sourceKind" required>
+          <option value="" disabled>Selecione</option>
+          <option v-for="(label,key) in sourceKindLabels" :key="key" :value="key">{{label}}</option></select></label>
+        <label>Nome da fonte (3 a 160 caracteres)<input v-model.trim="approxForm.sourceName" required minlength="3" maxlength="160"></label>
+        <label>Versão (até 80 caracteres)<input v-model.trim="approxForm.sourceVersion" required maxlength="80"></label>
+        <label>Referência documental verificável (5 a 255 caracteres)<input v-model.trim="approxForm.sourceReference" required minlength="5" maxlength="255"></label>
+        <label>Percentual federal<input v-model.trim="approxForm.federalPercent" required inputmode="decimal" pattern="(0|[1-9][0-9]{0,2})([.,][0-9]{1,2})?" placeholder="Ex.: 13,45"></label>
+        <label>Percentual estadual<input v-model.trim="approxForm.statePercent" required inputmode="decimal" pattern="(0|[1-9][0-9]{0,2})([.,][0-9]{1,2})?" placeholder="Ex.: 0,00"></label>
+        <label>Percentual municipal<input v-model.trim="approxForm.municipalPercent" required inputmode="decimal" pattern="(0|[1-9][0-9]{0,2})([.,][0-9]{1,2})?" placeholder="Ex.: 2,00"></label>
+        <p class="lfn-hint">Informe 0 apenas quando a fonte sustentar o zero. A ausência de fonte não é um zero confirmado.</p>
+        <button type="submit" :disabled="approxBusy">Registrar fonte</button>
       </form>
     </section>
     <section class="lfn-panel">

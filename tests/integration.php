@@ -2123,7 +2123,10 @@ $t->checkModule('policies: append-only history with actor, time, previous mode a
 $t->checkModule('policies: outsider cannot read category rules',$b,$app,'GET',$catPath.$pq,null,404);
 $t->checkModule('policies: outsider cannot record a category rule',$b,$app,'POST',$catPath,$rule,404);
 // Tax fiscal associations
-$from='2026-01-01';$tomorrow=date('Y-m-d',strtotime('+1 day'));$yesterday=date('Y-m-d',strtotime('-1 day'));
+// "today" is the Brazil date, as in the service
+$brNow=new \DateTimeImmutable('now',new \DateTimeZone('America/Sao_Paulo'));
+$from='2026-01-01';$today=$brNow->format('Y-m-d');
+$tomorrow=$brNow->modify('+1 day')->format('Y-m-d');$yesterday=$brNow->modify('-1 day')->format('Y-m-d');
 $assoc=static fn(string $code,string $identity,string $role):array=>['issuerCnpj'=>$cnpj,'taxCode'=>$code,
     'identity'=>$identity,'role'=>$role,'effectiveFrom'=>$from,'justification'=>'Synthetic confirmation of '.$code];
 $tc=static fn(string $name):string=>strtoupper($name.'_'.$tag);
@@ -2207,7 +2210,7 @@ try{
     $pexpect('an issue rule on an archived category no longer permits issuance',$cats->decisionForCategory($id,$cid,$l2Id)==='none');
     $line=static fn(string $code,int $tax,int $held):array=>['taxCode'=>$code,'taxMinor'=>$tax,'withheldMinor'=>$held];
     $lines=[$line($tc('irrf'),0,150),$line(strtolower($tc('irrf')),0,50),$line($tc('csll'),0,100),$line($tc('cp'),0,1100),
-        $line($tc('pis'),0,65),$line($tc('cofins'),300,0),$line($tc('iss'),0,500),$line($tc('ibs'),10,0),$line('NOPE_'.$tag,40,0)];
+        $line($tc('pis'),0,65),$line($tc('cofins'),300,0),$line($tc('iss'),0,500),$line($tc('ibs'),10,0)];
     $amounts=$taxes->fiscalAmounts($id,$cid,'2026-06-01',$lines);
     $pexpect('withheld federal amounts feed vRetIRRF, vRetCSLL and vRetCP',
         ($amounts['dps']??null)===['vRetIRRF'=>200,'vRetCSLL'=>100,'vRetCP'=>1100]);
@@ -2215,10 +2218,16 @@ try{
         ($amounts['pisCofinsWithheldMinor']??null)===['pis'=>65,'cofins'=>0]&&($amounts['dueMinor']['cofins']??null)===300
         &&($amounts['dueMinor']['pis']??null)===0);
     $pexpect('ISS withheld flag and amount',($amounts['iss']??null)===['withheld'=>true,'withheldMinor'=>500,'dueMinor'=>0]);
-    $pexpect('IBS is never promoted and unassociated taxes are reported',
-        !str_contains(json_encode($amounts['dueMinor']),'ibs')&&($amounts['unclassifiedTaxCodes']??null)===['NOPE_'.strtoupper($tag)]);
-    $pexpect('before any effective start every tax is unclassified',
-        count($taxes->fiscalAmounts($id,$cid,'2025-12-31',$lines)['unclassifiedTaxCodes'])===8);
+    $pexpect('IBS is never promoted',
+        !str_contains(json_encode($amounts['dueMinor']),'ibs')&&!array_key_exists('unclassifiedTaxCodes',$amounts));
+    $pexpect('a tax code without an association fails the whole aggregation',
+        $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',[...$lines,$line('NOPE_'.$tag,40,0)]))
+            ==='tax_unclassified');
+    $pexpect('before any effective start the taxes are unclassified',
+        $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2025-12-31',$lines))==='tax_unclassified');
+    $pexpect('a sum beyond PHP_INT_MAX is refused',
+        $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',
+            [$line($tc('pis'),0,PHP_INT_MAX),$line($tc('pis'),0,1)]))==='amount_out_of_range');
     $pexpect('the superseding revision governs from its start: withheld IRRF now contradicts provider_due',
         $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,$tomorrow,[$line($tc('irrf'),0,150)]))==='tax_role_mismatch');
     $pexpect('the superseding revision classifies IRRF due from its start',
@@ -2234,13 +2243,27 @@ try{
     $pexpect('document amounts fail closed until the core exposes tax rules',
         method_exists(\OCA\LibreFinance\PublicAPI\FinanceApi::class,'taxRules')
         ||$pcode(static fn()=>$taxes->documentFiscalAmounts($id,$cid,1,'2026-06-01'))==='tax_rules_unavailable');
+    $docLines=new \ReflectionMethod(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class,'documentTaxLines');
+    $dl=static fn(array $lines)=>$docLines->invoke(null,$lines,[7=>'PIS_X']);
+    $pexpect('a document tax line without a single tax rule is unresolvable unless it carries no tax',
+        $dl([['taxRuleId'=>null,'taxMinor'=>0,'withheldMinor'=>0],['taxRuleId'=>7,'taxMinor'=>0,'withheldMinor'=>65]])
+            ===[['taxCode'=>'PIS_X','taxMinor'=>0,'withheldMinor'=>65]]
+        &&$pcode(static fn()=>$dl([['taxRuleId'=>null,'taxMinor'=>12,'withheldMinor'=>0]]))==='tax_line_unresolvable'
+        &&$pcode(static fn()=>$dl([['taxRuleId'=>null,'taxMinor'=>0,'withheldMinor'=>3]]))==='tax_line_unresolvable');
+    $pexpect('a revision may keep the start of a revision that has not begun yet',
+        ($taxes->revise($id,$cid,$cnpj,(int)$irrf2['id'],'irrf','provider_due',$tomorrow,
+            'Synthetic correction before the start')['revision']??null)===3);
+    $started=$taxes->create($id,$cid,$cnpj,$tc('now'),'pis','provider_due',$today,'Synthetic association from today');
+    $pexpect('a revision may not reuse the start of a revision already in force (today)',
+        $pcode(static fn()=>$taxes->revise($id,$cid,$cnpj,(int)$started['id'],'pis','withheld_by_payer',$today,
+            'Synthetic same-day reclassification'))==='effective_from_invalid');
 }finally{
     $policyUserSession->setUser(null);
 }
-$pexpect('all policy assertions executed',$policyChecks>=17);
+$pexpect('all policy assertions executed',$policyChecks>=22);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
 if(($fiscalChecks??0)>=24){echo 'LF_NFSE_FISCAL_SETTINGS_PASS'.PHP_EOL;}
-if(($policyChecks??0)>=18){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
+if(($policyChecks??0)>=23){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
 $t->finish();

@@ -84,9 +84,10 @@ final class TaxAssociationService {
     }
 
     /**
-     * Supersede the CURRENT association of a tax code. The new start may not precede the
-     * superseded one nor today (no retroactive change of an elapsed period); the earlier
-     * revision keeps governing the dates before it.
+     * Supersede the CURRENT association of a tax code. The new start may not precede today
+     * (Brazil date: no retroactive change of an elapsed period) and must follow the superseded
+     * one's start; it may equal it only while that start is still in the future (the superseded
+     * revision never governed a day). The earlier revision keeps governing the dates before it.
      * @return array<string,mixed>
      */
     public function revise(int $spaceId, int $companyId, string $issuerCnpj, int $associationId, string $identity,
@@ -103,7 +104,10 @@ final class TaxAssociationService {
         if ((int)$head['id'] !== (int)$previous['id']) {
             throw new DomainException('revision_conflict');
         }
-        if ($effectiveFrom < (string)$previous['effective_from'] || $effectiveFrom < date('Y-m-d')) {
+        $previousFrom = (string)$previous['effective_from'];
+        $today = self::today();
+        if ($effectiveFrom < $today || $effectiveFrom < $previousFrom
+            || ($effectiveFrom === $previousFrom && $previousFrom <= $today)) {
             throw new DomainException('effective_from_invalid');
         }
         $revision = (int)$previous['revision'] + 1;
@@ -134,8 +138,9 @@ final class TaxAssociationService {
      * {taxCode:string, taxMinor:int, withheldMinor:int} (a FinanceApi::documents() line once its
      * taxRuleId is resolved to the rule code). withheld_by_payer takes the line's withheldMinor,
      * provider_due its taxMinor; a line whose amounts contradict the role is refused. IBS/CBS and
-     * ISSQN due are not federal line taxes and are only reported, never promoted. Lines without an
-     * association are listed in unclassifiedTaxCodes: an emission must stop on them.
+     * ISSQN due are not federal line taxes and are only reported, never promoted. A line whose code
+     * has no association on the date fails the whole aggregation with tax_unclassified, and a sum
+     * beyond PHP_INT_MAX with amount_out_of_range (akaunting-nfse FederalTaxFactAggregator).
      *
      * @param list<array{taxCode:string,taxMinor:int,withheldMinor:int}> $lines
      * @return array<string,mixed>
@@ -150,7 +155,6 @@ final class TaxAssociationService {
         $withheld = $due;
         $issWithheld = 0;
         $issDue = 0;
-        $unclassified = [];
         $associations = [];
         foreach ($lines as $line) {
             $code = is_array($line) && is_string($line['taxCode'] ?? null) ? strtoupper(trim($line['taxCode'])) : '';
@@ -161,8 +165,7 @@ final class TaxAssociationService {
             }
             $association = $associations[$code] ??= $this->associationFor($spaceId, $companyId, $code, $date) ?? false;
             if ($association === false) {
-                $unclassified[$code] = true;
-                continue;
+                throw new DomainException('tax_unclassified');
             }
             $identity = $association['identity'];
             $role = $association['role'];
@@ -174,13 +177,13 @@ final class TaxAssociationService {
             }
             $isWithheld = $role === 'withheld_by_payer';
             if ($identity === 'issqn' && $isWithheld) {
-                $issWithheld += $held;
+                $issWithheld = self::add($issWithheld, $held);
             } elseif ($identity === 'issqn') {
-                $issDue += $tax;
+                $issDue = self::add($issDue, $tax);
             } elseif (isset($due[$identity]) && $isWithheld) {
-                $withheld[$identity] += $held;
+                $withheld[$identity] = self::add($withheld[$identity], $held);
             } elseif (isset($due[$identity])) {
-                $due[$identity] += $tax;
+                $due[$identity] = self::add($due[$identity], $tax);
             }
             // IBS and CBS are never promoted from invoice-line taxes (independent legal assessment).
         }
@@ -191,13 +194,28 @@ final class TaxAssociationService {
         return ['date' => $date, 'dueMinor' => $due, 'withheldMinor' => $withheld,
             'iss' => ['withheld' => $issWithheld > 0, 'withheldMinor' => $issWithheld, 'dueMinor' => $issDue],
             'pisCofinsWithheldMinor' => ['pis' => $withheld['pis'], 'cofins' => $withheld['cofins']],
-            'dps' => $dps, 'unclassifiedTaxCodes' => array_keys($unclassified)];
+            'dps' => $dps];
+    }
+
+    /** Sum of two non-negative minor-unit amounts; amount_out_of_range instead of a float overflow. */
+    private static function add(int $sum, int $amount): int {
+        if ($sum < 0 || $amount < 0 || $amount > PHP_INT_MAX - $sum) {
+            throw new DomainException('amount_out_of_range');
+        }
+        return $sum + $amount;
+    }
+
+    /** Today's date in Brazil (the fiscal calendar), whatever the server time zone. */
+    private static function today(): string {
+        return (new \DateTimeImmutable('now', new \DateTimeZone('America/Sao_Paulo')))->format('Y-m-d');
     }
 
     /**
      * fiscalAmounts() of a core sales invoice. Needs FinanceApi::taxRules() to resolve each line's
      * taxRuleId to its code; until the core offers it this fails closed with tax_rules_unavailable.
-     * A line without a tax rule carries no tax and is skipped.
+     * A line without a tax rule carries no tax and is skipped; one with tax or withheld amounts but
+     * no single rule (the core stores a null taxRuleId for multi-component tax lines) cannot be
+     * classified and fails with tax_line_unresolvable.
      * @return array<string,mixed>
      */
     public function documentFiscalAmounts(int $spaceId, int $companyId, int $documentId, string $date): array {
@@ -208,16 +226,29 @@ final class TaxAssociationService {
         $codes = array_column($rules, 'code', 'id');
         $document = $this->finance->documents($spaceId, DraftService::MODULE, [$documentId], 'invoice')['documents'][0]
             ?? throw new DomainException('document_not_found');
+        return $this->fiscalAmounts($spaceId, $companyId, $date, self::documentTaxLines($document['lines'], $codes));
+    }
+
+    /**
+     * Core document lines to fiscalAmounts() lines, each taxRuleId resolved through $codes (id => code).
+     * @param list<array<string,mixed>> $documentLines
+     * @param array<int,string> $codes
+     * @return list<array{taxCode:string,taxMinor:int,withheldMinor:int}>
+     */
+    private static function documentTaxLines(array $documentLines, array $codes): array {
         $lines = [];
-        foreach ($document['lines'] as $line) {
+        foreach ($documentLines as $line) {
             if ($line['taxRuleId'] === null) {
+                if ((int)$line['taxMinor'] !== 0 || (int)$line['withheldMinor'] !== 0) {
+                    throw new DomainException('tax_line_unresolvable');
+                }
                 continue;
             }
             $code = $codes[$line['taxRuleId']] ?? throw new DomainException('tax_not_found');
             $lines[] = ['taxCode' => (string)$code, 'taxMinor' => (int)$line['taxMinor'],
                 'withheldMinor' => (int)$line['withheldMinor']];
         }
-        return $this->fiscalAmounts($spaceId, $companyId, $date, $lines);
+        return $lines;
     }
 
     /**
@@ -290,7 +321,7 @@ final class TaxAssociationService {
             }
             throw $e;
         }
-        return (int)$this->db->lastInsertId('*PREFIX*lfn_tax_associations');
+        return $q->getLastInsertId();
     }
 
     private function authorize(int $spaceId, int $companyId, string $issuerCnpj): void {

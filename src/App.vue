@@ -282,8 +282,12 @@ async function savePolicy(){
   finally{policyBusy.value=false}
 }
 function resetTaxForm(){taxForm.value={associationId:0,taxCode:'',identity:'',role:'',effectiveFrom:today,justification:''}}
-function startRevision(a){taxForm.value={associationId:a.current.id,taxCode:a.taxCode,identity:a.current.identity,
-  role:a.current.role,effectiveFrom:a.current.effectiveFrom>today?a.current.effectiveFrom:today,justification:''}}
+// The server refuses a revision starting before today (Brazil) or on/before the current start once that has begun.
+const brazilToday=()=>new Date().toLocaleDateString('sv-SE',{timeZone:'America/Sao_Paulo'})
+function dayAfter(ymd){const d=new Date(ymd+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+1);return d.toISOString().slice(0,10)}
+function startRevision(a){const t=brazilToday(),next=dayAfter(a.current.effectiveFrom)
+  taxForm.value={associationId:a.current.id,taxCode:a.taxCode,identity:a.current.identity,
+  role:a.current.role,effectiveFrom:next>t?next:t,justification:''}}
 async function saveTaxAssociation(){
   if(policyBusy.value)return
   const company=selectedIssuer()

@@ -73,8 +73,11 @@ Validation: `tax_code_invalid`, `fiscal_identity_invalid`, `fiscal_role_invalid`
 `effective_from_invalid` (real `YYYY-MM-DD`), `justification_invalid` (12..4000).
 A revision must target the current revision of its tax code (otherwise 409
 `revision_conflict`; unknown or another company's id: 404 `tax_association_not_found`) and
-its `effectiveFrom` may not precede the superseded revision's start nor today: an elapsed
-period is never reclassified (Akaunting rule). Storage `lfn_tax_associations` is
+its `effectiveFrom` may not precede today (the Brazil date, `America/Sao_Paulo`, whatever
+the server time zone) and must come after the superseded revision's start; it may equal
+that start only while it is still in the future (the superseded revision never governed a
+day). An elapsed period is never reclassified (Akaunting rule). The revision form
+prefills the later of today and the day after the current start. Storage `lfn_tax_associations` is
 append-only, `(space_id, company_id, tax_code, revision)` unique, `supersedes_id` links
 the chain. On a date, the governing revision is the one with the latest
 `effectiveFrom` on or before it.
@@ -85,14 +88,20 @@ the chain. On a date, the governing revision is the one with the latest
 document's tax lines `{taxCode, taxMinor, withheldMinor}` and returns, in minor units:
 `dueMinor` and `withheldMinor` per federal identity (pis, cofins, csll, irrf, cp),
 `iss{withheld, withheldMinor, dueMinor}`, `pisCofinsWithheldMinor`, `dps{vRetIRRF,
-vRetCSLL, vRetCP}` and `unclassifiedTaxCodes`. As in Akaunting: `withheld_by_payer`
+vRetCSLL, vRetCP}`. As in Akaunting: `withheld_by_payer`
 uses the line's withheld amount, `provider_due` its tax amount; a line contradicting
 its role (`tax_role_mismatch`) or classified `estimated_disclosure`
 (`tax_role_not_line_tax`) is refused; IBS/CBS are never promoted from invoice lines.
-An emission must stop while `unclassifiedTaxCodes` is not empty.
+A tax code without an association on the date fails the whole aggregation with
+`tax_unclassified` (FederalTaxFactAggregator), so an emission cannot proceed on it; a
+negative amount is `tax_line_invalid` and a sum beyond `PHP_INT_MAX` is
+`amount_out_of_range`.
 
 `documentFiscalAmounts($spaceId, $companyId, $documentId, $date)` reads the invoice with
-`FinanceApi::documents()` and resolves each line's `taxRuleId` to its code. It fails
+`FinanceApi::documents()` and resolves each line's `taxRuleId` to its code. A line
+without a `taxRuleId` is skipped only when it carries no tax and no withholding; with
+either it fails with `tax_line_unresolvable` (the core stores a null `taxRuleId` for
+multi-component tax lines, which cannot be classified to one fiscal identity). It fails
 closed with `tax_rules_unavailable` until the core exposes tax rules (below).
 
 DPS preparation (`docs/DPS-PREPARATION.md`) does not take withheld federal amounts

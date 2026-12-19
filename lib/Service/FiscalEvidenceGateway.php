@@ -18,8 +18,9 @@ use LibreCodeCoop\NfsePHP\Xml\DpsSigner;
 
 /**
  * Adapter over the pinned nfse-php NfseClient for evidence retrieval and
- * cancellation. Restricted environment only (fixed official host, no
- * caller-supplied endpoint). Secret material comes solely from
+ * cancellation, for the environment of the credential binding (restricted or
+ * production), each with its fixed official host and its own server-owned
+ * opt-in (no caller-supplied endpoint). Secret material comes solely from
  * FiscalCredentialResolver::withMaterial, lives in memory plus short-lived 0600
  * files in a private 0700 directory (required by the pinned signer and TLS
  * transport) and is removed before returning. Only stable codes leave this
@@ -31,12 +32,18 @@ use LibreCodeCoop\NfsePHP\Xml\DpsSigner;
 final class FiscalEvidenceGateway {
     public const CANCEL_EVENT_TYPE = 101101;
     private const AMBIGUOUS_CLIENT_STATUSES = [408, 409, 425, 429];
+    /** environment => DPS schema release of the official host (see FiscalSubmissionGateway). */
+    public const SCHEMA_RELEASES = [
+        'restricted' => '20261208', // EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261208 (vendor loads lazily)
+        'production' => '20260209', // EnvironmentConfig::SCHEMA_RELEASE_PRODUCTION_20260209
+    ];
 
     public function __construct(private FiscalCredentialResolver $resolver,
         private FiscalEvidenceTransport $transport) {}
 
-    public function enabled(): bool {
-        return $this->transport->enabled();
+    /** Whether the server-owned opt-in of the environment is on (restricted by default). */
+    public function enabled(string $environment = 'restricted'): bool {
+        return $this->transport->enabledFor($environment);
     }
 
     /**
@@ -47,8 +54,7 @@ final class FiscalEvidenceGateway {
      * @throws FiscalCredentialException
      */
     public function retrieve(FiscalCredentialBinding $binding, string $dpsId): array {
-        $this->requireRestricted($binding);
-        $session = $this->transport->session(false);
+        $session = $this->openSession($binding, false);
         $result = $this->resolver->withMaterial($binding,
             function (FiscalCredentialMaterial $m, array $meta) use ($binding, $dpsId, $session): array {
                 $out = $this->withFiles($m, $binding, $session, function (NfseClient $client) use ($dpsId, $session): array {
@@ -104,8 +110,7 @@ final class FiscalEvidenceGateway {
      * @throws FiscalCredentialException
      */
     public function lookupCancellation(FiscalCredentialBinding $binding, string $accessKey): array {
-        $this->requireRestricted($binding);
-        $session = $this->transport->session(false);
+        $session = $this->openSession($binding, false);
         $result = $this->resolver->withMaterial($binding,
             function (FiscalCredentialMaterial $m, array $meta) use ($binding, $accessKey, $session): array {
                 return $this->withFiles($m, $binding, $session, function (NfseClient $client) use ($accessKey, $session): array {
@@ -144,8 +149,7 @@ final class FiscalEvidenceGateway {
      */
     public function cancel(FiscalCredentialBinding $binding, string $accessKey, string $reasonCode,
         string $reason, callable $beforeNetwork): array {
-        $this->requireRestricted($binding);
-        $session = $this->transport->session(true);
+        $session = $this->openSession($binding, true);
         $signedXml = null;
         $fingerprint = null;
         $result = $this->resolver->withMaterial($binding,
@@ -203,14 +207,23 @@ final class FiscalEvidenceGateway {
         }
     }
 
-    private function requireRestricted(FiscalCredentialBinding $b): void {
-        if ($b->environment !== 'restricted' || $b->purpose !== 'dps-signing') {
-            throw new DomainException('restricted_environment_required');
+    /**
+     * Environment gate: a known environment, the signing purpose and that environment's own
+     * opt-in. Returns a fresh transport session bound to exactly that environment.
+     */
+    private function openSession(FiscalCredentialBinding $b, bool $allowEventPost): FiscalEvidenceTransport {
+        if (!isset(self::SCHEMA_RELEASES[$b->environment])) {
+            throw new DomainException('environment_invalid');
         }
-        if (!$this->transport->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
+        if ($b->purpose !== 'dps-signing') {
+            throw new DomainException('invalid_credential_scope');
         }
-        $this->transport->requireRuntime();
+        if (!$this->transport->enabledFor($b->environment)) {
+            throw new DomainException($b->environment . '_submission_disabled');
+        }
+        $session = $this->transport->session($allowEventPost, $b->environment);
+        $session->requireRuntime();
+        return $session;
     }
 
     /** @return array<string,mixed> */
@@ -289,7 +302,10 @@ final class FiscalEvidenceGateway {
                     return $signed;
                 }
             };
-            $env = new EnvironmentConfig(true, null, 30, EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261208);
+            $env = new EnvironmentConfig($b->environment === 'restricted', null, 30, self::SCHEMA_RELEASES[$b->environment]);
+            if ($env->baseUrl !== FiscalEvidenceTransport::BASES[$b->environment]) {
+                throw new DomainException('environment_invalid');
+            }
             $cert = new CertConfig($b->issuerCnpj, $pfxPath, 'unused', $certPath, $keyPath);
             $client = new NfseClient($env, $cert, $store, $signer, null, $session->asHttpTransport());
             return $operation($client);

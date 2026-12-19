@@ -68,7 +68,9 @@ async function create(){
   finally{busy.value=false}
 }
 const emptyProfile=()=>({simplesOption:'',simplesApuration:'',specialRegime:'',issqnTaxation:'',
-  serviceCode:'',municipalityCode:'',municipalRegistration:'',credentialRef:''})
+  serviceCode:'',municipalityCode:'',municipalRegistration:'',credentialRef:'',environment:'restricted',dpsSeries:'00001'})
+const environmentLabels={restricted:'produção restrita',production:'produção'}
+function environmentLabel(env){return environmentLabels[env]||env}
 const pf=ref(emptyProfile())
 const readiness=ref(null)
 const numbering=ref(null)
@@ -95,7 +97,7 @@ async function loadProfile(){
     if(p){pf.value={simplesOption:p.simplesOption,simplesApuration:p.simplesApuration||'',
       specialRegime:p.specialRegime,issqnTaxation:p.issqnTaxation,serviceCode:p.serviceCode,
       municipalityCode:p.municipalityCode,municipalRegistration:p.municipalRegistration||'',
-      credentialRef:p.credentialRef}}
+      credentialRef:p.credentialRef,environment:p.environment||'restricted',dpsSeries:p.dpsSeries||'00001'}}
     readiness.value=r
     if(canEdit.value){
       const n=await api(path+'/dps-numbering'+query)
@@ -111,12 +113,14 @@ async function saveProfile(){
     const selected=companies.value.find(c=>c.id===Number(selectedCompanyId.value))
     if(!selected)throw new Error('Selecione uma empresa prestadora cadastrada.')
     const v=pf.value
+    const series=String(v.dpsSeries).trim()
+    if(!/^\d{1,5}$/.test(series)||Number(series)<1||Number(series)>49999)throw new Error('Série da DPS inválida: informe um número de 1 a 49999.')
     const startSeq=profileSeq // selection generation that started this save
     await api(companyPath()+'/issuer-profile','POST',{issuerCnpj:selected.tax_id,
       municipalityCode:v.municipalityCode,serviceCode:v.serviceCode,simplesOption:v.simplesOption,
       simplesApuration:v.simplesOption==='3'?(v.simplesApuration||null):null,specialRegime:v.specialRegime,
       issqnTaxation:v.issqnTaxation,credentialRef:v.credentialRef,
-      municipalRegistration:v.municipalRegistration||null})
+      municipalRegistration:v.municipalRegistration||null,environment:v.environment,dpsSeries:series})
     // Completion only affects the UI if the same company selection is still active.
     if(startSeq===profileSeq&&selected.id===Number(selectedCompanyId.value)){
       success.value='Perfil salvo como nova revisão. Nenhuma nota fiscal foi emitida.'
@@ -207,6 +211,11 @@ onMounted(load)
         <label>Código de serviço<input v-model.trim="pf.serviceCode" required maxlength="15"></label>
         <label>Inscrição municipal (opcional)<input v-model.trim="pf.municipalRegistration" maxlength="15"></label>
         <label>Referência de credencial<input v-model.trim="pf.credentialRef" required maxlength="128" autocomplete="off" placeholder="nc-secret:1:2:identificador"></label>
+        <label>Ambiente da SEFIN<select v-model="pf.environment" required data-test="profile-environment">
+          <option value="restricted">Produção restrita (testes, sem validade fiscal)</option>
+          <option value="production">Produção (notas com validade fiscal)</option></select></label>
+        <label>Série da DPS<input v-model.trim="pf.dpsSeries" required inputmode="numeric" maxlength="5" pattern="[0-9]{1,5}" placeholder="00001" data-test="profile-dps-series"></label>
+        <p v-if="pf.environment==='production'" class="lfn-notice">Produção: as notas enviadas têm validade fiscal. O envio só é possível se o administrador habilitar a produção no servidor e se cada envio for autorizado explicitamente.</p>
         <button :disabled="profileBusy||profileLoading" type="submit">Salvar nova revisão do perfil</button>
       </fieldset></form>
       <dl v-else-if="!canEdit && Number(selectedCompanyId)" data-test="issuer-profile-readonly" :aria-busy="profileLoading">
@@ -218,6 +227,8 @@ onMounted(load)
         <dt>Código de serviço</dt><dd>{{pf.serviceCode||'—'}}</dd>
         <dt>Inscrição municipal</dt><dd>{{pf.municipalRegistration||'—'}}</dd>
         <dt>Referência de credencial</dt><dd>{{pf.credentialRef||'—'}}</dd>
+        <dt>Ambiente da SEFIN</dt><dd>{{environmentLabel(pf.environment)}}</dd>
+        <dt>Série da DPS</dt><dd>{{pf.dpsSeries||'—'}}</dd>
       </dl>
       <p v-else-if="!canEdit">Seu perfil permite apenas consulta. Selecione uma empresa acima para ver o perfil e a prontidão.</p>
       <p v-else>Selecione uma empresa prestadora acima.</p>
@@ -230,10 +241,10 @@ onMounted(load)
       </div>
       <div v-if="numbering" data-test="dps-numbering">
         <h3>Numeração de DPS</h3>
-        <p>Série {{numbering.serie}} (produção restrita) · próximo número: <strong>{{numbering.nextNumber}}</strong>.</p>
+        <p>Ambiente: {{environmentLabel(numbering.environment)}} · série {{numbering.serie}} · próximo número: <strong>{{numbering.nextNumber}}</strong>.</p>
         <p>Se esta empresa já emitiu notas por outro sistema, sincronize: o LibreFinance consulta na SEFIN quais números já foram usados e passa a usar o seguinte. Nenhuma nota é emitida.</p>
-        <button type="button" :disabled="syncBusy||!numbering.restrictedSubmissionEnabled" @click="syncNumbering">Sincronizar numeração com a SEFIN</button>
-        <p v-if="!numbering.restrictedSubmissionEnabled">Envio à produção restrita desativado pelo administrador.</p>
+        <button type="button" :disabled="syncBusy||!numbering.submissionEnabled" @click="syncNumbering">Sincronizar numeração com a SEFIN</button>
+        <p v-if="!numbering.submissionEnabled">Envio para {{environmentLabel(numbering.environment)}} desativado pelo administrador.</p>
         <form class="lfn-form" @submit.prevent="saveLastIssued">
           <label>Último número de DPS emitido (informar manualmente)<input v-model.trim="lastIssued" inputmode="numeric" maxlength="10" placeholder="Ex.: 14"></label>
           <button type="submit" :disabled="syncBusy">Salvar número</button>

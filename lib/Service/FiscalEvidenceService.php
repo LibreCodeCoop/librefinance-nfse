@@ -10,11 +10,13 @@ use DomainException;
 use Psr\Log\LoggerInterface;
 
 /**
- * Fiscal evidence retrieval and cancellation of a restricted-environment
- * submission. Default OFF (the same trusted, server-owned opt-in as submission).
- * Nothing here asserts official authorization, production validity or official
- * schema compatibility: artifacts are preserved exactly as the restricted gateway
- * returned them and are only hashed and linked to the originating submission.
+ * Fiscal evidence retrieval and cancellation of a submission, in the SEFIN
+ * environment the submission was reserved for (restricted or production).
+ * Default OFF per environment (the same trusted, server-owned opt-ins as
+ * submission); production cancellation additionally requires an explicit
+ * production authorization. Nothing here asserts official schema compatibility:
+ * artifacts are preserved exactly as the gateway returned them and are only
+ * hashed and linked to the originating submission.
  *
  * Preserves every F1 submission, identity and historical record: this service
  * never rewrites a submission except the same fenced ambiguous -> accepted /
@@ -25,7 +27,9 @@ use Psr\Log\LoggerInterface;
  * further attempt, and a POST is never repeated automatically.
  */
 final class FiscalEvidenceService {
-    public const ENVIRONMENT = 'restricted';
+    public const ENVIRONMENTS = ['restricted', 'production'];
+    /** environment => tpAmb of the signed cancellation event */
+    public const TP_AMB = ['restricted' => '2', 'production' => '1'];
     public const LAYOUT_FILES_CONFIG_KEY = 'librefinance_nfse_layout_files';
     public const REASON_CODES = ['1', '2', '9'];
     public const CANCEL_SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
@@ -42,8 +46,8 @@ final class FiscalEvidenceService {
      * @param object $session getUser()?->getUID()
      * @param bool $layoutFiles server-owned opt-in (default off): also save each newly retrieved NFS-e XML and
      *        printable PDF in Nextcloud Files, where the workspace's NFS-e file layout says, through
-     *        $finance->storeModuleFile(). Until production issuing exists these are restricted-environment
-     *        (non-fiscal) documents, so the folder must be one meant for that.
+     *        $finance->storeModuleFile(). Documents of both environments use the same layout: restricted-environment
+     *        documents have no fiscal validity, so the folder must be one meant for that.
      */
     public function __construct(private object $finance, private FiscalSubmissionRepository $subs,
         private FiscalEvidenceRepository $repo, private FiscalEvidenceGateway $gateway,
@@ -62,11 +66,23 @@ final class FiscalEvidenceService {
             'submission' => $row === null ? null : $this->presentSubmission($row),
             'artifacts' => array_map(fn(array $a): array => $this->presentArtifact($a),
                 $this->repo->listArtifacts($spaceId, $companyId, $draftId)),
-            'cancellation' => $cancel === null ? null : $this->presentCancellation($cancel),
-            'restrictedEvidenceEnabled' => $this->gateway->enabled(),
-            'restrictedOnly' => true, 'productionFiscalValidity' => false,
-            'officialSchemaVerified' => false, 'authorizationStatus' => null,
-        ];
+            'cancellation' => $cancel === null ? null
+                : $this->presentCancellation($cancel, (string)($row['environment'] ?? 'restricted')),
+            'restrictedEvidenceEnabled' => $this->gateway->enabled('restricted'),
+            'productionEvidenceEnabled' => $this->gateway->enabled('production'),
+        ] + $this->environmentFlags($row);
+    }
+
+    /**
+     * Environment-derived presentation flags: only an accepted production document has fiscal validity.
+     * @param ?array<string,mixed> $row @return array<string,mixed>
+     */
+    private function environmentFlags(?array $row): array {
+        $env = $row === null ? null : (string)$row['environment'];
+        // No submission yet: nothing can be in production, so keep the original restrictedOnly: true.
+        return ['environment' => $env, 'restrictedOnly' => $env === null || $env === 'restricted',
+            'productionFiscalValidity' => $env === 'production' && (string)$row['status'] === 'accepted',
+            'officialSchemaVerified' => false, 'authorizationStatus' => null];
     }
 
     /** @return array<string,mixed> */
@@ -102,10 +118,12 @@ final class FiscalEvidenceService {
         }
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, (string)$draft['issuer_cnpj']);
         $uid = $this->uid();
-        if (!$this->gateway->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
-        }
         $row = $this->subs->find($spaceId, $companyId, $draftId);
+        // Always in the environment the submission was reserved for.
+        $env = $row === null ? 'restricted' : (string)$row['environment'];
+        if (!$this->gateway->enabled($env)) {
+            throw new DomainException($env . '_submission_disabled');
+        }
         if ($row === null) {
             throw new DomainException('submission_not_found');
         }
@@ -129,33 +147,38 @@ final class FiscalEvidenceService {
         }
         $fresh = $this->repo->findCancellation($spaceId, $companyId, $draftId);
         return ['submission' => $this->presentSubmission($row), 'document' => $doc, 'cancelConsultation' => $can,
-            'cancellation' => $fresh === null ? null : $this->presentCancellation($fresh),
+            'cancellation' => $fresh === null ? null : $this->presentCancellation($fresh, $env),
             'artifacts' => array_map(fn(array $a): array => $this->presentArtifact($a),
                 $this->repo->listArtifacts($spaceId, $companyId, $draftId)),
-            'restrictedOnly' => true, 'productionFiscalValidity' => false,
-            'officialSchemaVerified' => false, 'authorizationStatus' => null];
+        ] + $this->environmentFlags($row);
     }
 
     /**
-     * Cancel an accepted restricted-environment document. Explicit authorization (literal
-     * JSON true), restricted environment, trusted opt-in, idempotency key, exact document.
+     * Cancel an accepted document in the environment it was issued in. Explicit authorization
+     * (literal JSON true), plus explicit production authorization (literal JSON true) for a
+     * production document, that environment's trusted opt-in, idempotency key, exact document.
      * @return array<string,mixed>
      */
     public function cancel(int $spaceId, int $companyId, int $draftId, string $issuerCnpj, string $environment,
         mixed $authorized, string $expectedAccessKey, string $reasonCode, string $reason,
-        string $idempotencyKey): array {
+        string $idempotencyKey, mixed $productionAuthorized = null): array {
         $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
         $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
         $uid = $this->uid();
-        if ($environment !== self::ENVIRONMENT) {
+        if (!in_array($environment, self::ENVIRONMENTS, true)) {
+            // Same code as before production existed, for clients of the restricted-only route.
             throw new DomainException('restricted_environment_required');
         }
         if ($authorized !== true) {
             throw new DomainException('explicit_authorization_required');
         }
-        if (!$this->gateway->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
+        if ($environment === 'production' && $productionAuthorized !== true) {
+            // A production cancellation (a write) needs BOTH the server opt-in and this explicit request flag.
+            throw new DomainException('production_authorization_required');
+        }
+        if (!$this->gateway->enabled($environment)) {
+            throw new DomainException($environment . '_submission_disabled');
         }
         $reason = trim($reason);
         $length = preg_match_all('/./us', $reason);
@@ -179,6 +202,10 @@ final class FiscalEvidenceService {
         if ($row === null) {
             throw new DomainException('submission_not_found');
         }
+        if ((string)$row['environment'] !== $environment) {
+            // The event goes to the environment that issued the document, as the caller stated it.
+            throw new DomainException('submission_environment_mismatch');
+        }
         if ((string)$row['status'] !== 'accepted' || $row['access_key'] === null) {
             throw new DomainException('submission_not_accepted');
         }
@@ -190,7 +217,7 @@ final class FiscalEvidenceService {
 
         $existing = $this->repo->findCancellation($spaceId, $companyId, $draftId);
         // Immutable credential binding stored with the submission, never the latest profile.
-        $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'], self::ENVIRONMENT,
+        $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'], $environment,
             'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
 
         // The row may come from a concurrent winner of the reservation: identity, idempotency
@@ -206,7 +233,7 @@ final class FiscalEvidenceService {
             throw new DomainException('consultation_required');
         }
         if (!in_array($st, self::CANCEL_SUBMITTABLE, true)) {
-            return ['cancellation' => $this->presentCancellation($can), 'replayed' => true, 'submitted' => false];
+            return ['cancellation' => $this->presentCancellation($can, $environment), 'replayed' => true, 'submitted' => false];
         }
         $observed = (int)$can['attempts'];
         $attempt = $observed + 1;
@@ -214,8 +241,8 @@ final class FiscalEvidenceService {
             throw new DomainException('submission_in_progress');
         }
         $key = (string)$row['access_key'];
-        $before = function (string $signed) use ($id, $attempt, $key, $reasonCode, $reason): void {
-            if (!$this->eventMatches($signed, $key, $reasonCode, $reason)) {
+        $before = function (string $signed) use ($id, $attempt, $key, $reasonCode, $reason, $environment): void {
+            if (!$this->eventMatches($signed, $key, $reasonCode, $reason, $environment)) {
                 throw new DomainException('event_identity_mismatch');
             }
             // Evidence first, wire second, fenced by this attempt.
@@ -235,7 +262,7 @@ final class FiscalEvidenceService {
         if ($recorded === 'ok') {
             $this->publishRequestArtifact($row, $fresh, $uid);
         }
-        return ['cancellation' => $this->presentCancellation($fresh), 'replayed' => false, 'submitted' => true,
+        return ['cancellation' => $this->presentCancellation($fresh, $environment), 'replayed' => false, 'submitted' => true,
             'recorded' => $recorded === 'ok'];
     }
 
@@ -248,7 +275,7 @@ final class FiscalEvidenceService {
         $status = (string)$row['status'];
         try {
             $binding = new FiscalCredentialBinding((int)$row['space_id'], (int)$row['company_id'], (string)$row['issuer_cnpj'],
-                self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+                (string)$row['environment'], 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
             $out = $this->gateway->retrieve($binding, (string)$row['dps_id']);
         } catch (FiscalCredentialException $e) {
             $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
@@ -394,7 +421,7 @@ final class FiscalEvidenceService {
         }
         try {
             $binding = new FiscalCredentialBinding((int)$row['space_id'], (int)$row['company_id'], (string)$row['issuer_cnpj'],
-                self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+                (string)$row['environment'], 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
             $out = $this->gateway->lookupCancellation($binding, $key);
         } catch (FiscalCredentialException $e) {
             $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'xml' => null, 'httpStatus' => null,
@@ -527,8 +554,9 @@ final class FiscalEvidenceService {
                 ['app' => 'librefinance_nfse', 'cancellationId' => $id, 'kind' => $kind, 'exception' => $e::class]);
             return 'error';
         }
-        $this->logger->info('librefinance_nfse restricted cancellation', [
+        $this->logger->info('librefinance_nfse fiscal cancellation', [
             'app' => 'librefinance_nfse', 'event' => 'fiscal_' . $kind, 'uid' => $uid,
+            'environment' => (string)$row['environment'],
             'spaceId' => (int)$row['space_id'], 'companyId' => (int)$row['company_id'], 'cancellationId' => $id,
             'outcome' => $outcome, 'status' => $status, 'code' => $out['code'] ?? null, 'recorded' => $ok]);
         return $ok ? 'ok' : 'stale';
@@ -617,8 +645,16 @@ final class FiscalEvidenceService {
         }
     }
 
-    /** The signed event is for exactly this key, is a cancellation, restricted and carries a signature. */
-    private function eventMatches(string $signed, string $key, string $reasonCode, string $reason): bool {
+    /**
+     * The signed event is for exactly this key, is a cancellation, carries the tpAmb of the environment
+     * (2 restricted, 1 production) and a signature.
+     */
+    private function eventMatches(string $signed, string $key, string $reasonCode, string $reason,
+        string $environment = 'restricted'): bool {
+        $tpAmb = self::TP_AMB[$environment] ?? null;
+        if ($tpAmb === null) {
+            return false;
+        }
         $previous = libxml_use_internal_errors(true);
         try {
             $doc = new \DOMDocument();
@@ -633,7 +669,7 @@ final class FiscalEvidenceService {
             return $ch !== null && trim($ch->textContent) === $key
                 && $cm !== null && trim($cm->textContent) === $reasonCode
                 && $xm !== null && trim($xm->textContent) === $reason
-                && $amb !== null && trim($amb->textContent) === '2'
+                && $amb !== null && trim($amb->textContent) === $tpAmb
                 && $xp->query('//*[local-name()="e101101"]')->length === 1
                 && $xp->query('/*/*[local-name()="Signature"]')->length === 1;
         } finally {
@@ -673,7 +709,7 @@ final class FiscalEvidenceService {
     }
 
     /** @param array<string,mixed> $c @return array<string,mixed> */
-    private function presentCancellation(array $c): array {
+    private function presentCancellation(array $c, string $environment): array {
         $status = (string)$c['status'];
         return ['id' => (int)$c['id'], 'submissionId' => (int)$c['submission_id'], 'status' => $status,
             'accessKey' => (string)$c['access_key'], 'eventType' => FiscalEvidenceGateway::CANCEL_EVENT_TYPE,
@@ -683,7 +719,9 @@ final class FiscalEvidenceService {
             'responseSha256' => $c['response_sha256'], 'errorCode' => $c['error_code'],
             'consultationRequired' => in_array($status, self::CANCEL_AMBIGUOUS, true),
             'retryAllowed' => in_array($status, self::CANCEL_SUBMITTABLE, true),
-            'restrictedOnly' => true, 'productionFiscalValidity' => false, 'authorizationStatus' => null,
+            'environment' => $environment, 'restrictedOnly' => $environment === 'restricted',
+            // A cancellation event never confers fiscal validity of its own.
+            'productionFiscalValidity' => false, 'authorizationStatus' => null,
             'createdAt' => (int)$c['created_at'], 'updatedAt' => (int)$c['updated_at']];
     }
 

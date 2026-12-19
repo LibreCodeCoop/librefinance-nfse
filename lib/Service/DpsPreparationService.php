@@ -114,6 +114,11 @@ final class DpsPreparationService {
         } elseif ($env[1] !== $schemaRelease) {
             $codes[] = 'environment_release_mismatch';
         }
+        if ($env !== null && $profile !== null
+            && (string)($profile['environment'] ?? IssuerProfileService::DEFAULT_ENVIRONMENT) !== $environment) {
+            // The issuer profile decides the SEFIN environment; a request never overrides it.
+            $codes[] = 'environment_profile_mismatch';
+        }
         $date = \DateTimeImmutable::createFromFormat('!Y-m-d', $fiscalDate);
         if (!$date || $date->format('Y-m-d') !== $fiscalDate) {
             $codes[] = 'invalid_fiscal_date';
@@ -381,6 +386,8 @@ final class DpsPreparationService {
             prestadorInscricaoMunicipal: (string)($profile['municipalRegistration'] ?? ''),
             tipoAmbiente: $env[0],
             versaoAplicativo: 'librefinance-nfse',
+            // Series of the issuer profile (five digits, 00001..49999); part of the DPS identity.
+            serie: (string)($profile['dpsSeries'] ?? FiscalSubmissionRepository::DEFAULT_SERIE),
             // Only a number reserved by the submission service replaces the library default.
             numeroDps: preg_match('/^[1-9][0-9]{0,14}$/D', $dpsNumber) === 1 ? $dpsNumber : '1',
             dataCompetencia: (string)$draft['competence'],

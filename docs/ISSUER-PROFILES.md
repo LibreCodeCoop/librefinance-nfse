@@ -10,12 +10,32 @@ production SEFIN/ADN call, and never creates a local authorization status.
 
 ## Storage
 `lfn_issuer_profiles` is append-only: each change inserts a new revision per
-`(space_id, company_id)`; rows are never updated or deleted (schema_version 2).
-Identical resubmission replays the latest revision. Facts, all explicit and never
-inferred or defaulted: issuer CNPJ, IBGE municipality code, service code, optional
-municipal registration, `simples_option` (opSimpNac 1/2/3), `simples_apuration`
-(regApTribSN 1/2/3, required only when option is 3), `special_regime` (regEspTrib
-0,1-6,9; absent is NOT the official 0), `issqn_taxation` (1-4) and `credential_ref`.
+`(space_id, company_id)`; rows are never updated or deleted (schema_version 3 since
+0.6.0; 2 before). Identical resubmission replays the latest revision. Facts, all
+explicit and never inferred or defaulted: issuer CNPJ, IBGE municipality code, service
+code, optional municipal registration, `simples_option` (opSimpNac 1/2/3),
+`simples_apuration` (regApTribSN 1/2/3, required only when option is 3),
+`special_regime` (regEspTrib 0,1-6,9; absent is NOT the official 0), `issqn_taxation`
+(1-4) and `credential_ref`.
+
+Since 0.6.0 two submission facts are part of the revision and of its canonical hash:
+
+- `environment`: `restricted` (produção restrita, tpAmb 2, DPS layout 1.02, release
+  20261208) or `production` (produção, tpAmb 1, DPS layout 1.01, release 20260209).
+  Absent keeps the environment of the company's latest revision (`restricted` when there
+  is none); any other value is refused with `environment_invalid`.
+- `dpsSeries`: the DPS series, 1 to 5 digits with a value from 1 to 49999, stored
+  zero-padded to five digits (`42` is stored as `00042`). Absent keeps the series of the
+  company's latest revision (`00001` when there is none); empty means `00001`; anything else (including a JSON number) is refused with `dps_series_invalid`.
+
+Changing either one creates a new revision. Revisions stored before 0.6.0 (schema 2,
+no such columns) read as `restricted` / `00001`, and saving the same facts with those
+defaults replays them instead of creating a new revision. The environment decides
+where submission, consultation, numbering and cancellation go (see
+[SUBMISSION.md](SUBMISSION.md)); production additionally needs the server-owned
+`librefinance_nfse_production_submission` opt-in, and production writes (submission,
+cancellation) also an explicit per-request authorization. The series is part of the official DPS identity and of the numbering;
+the next-number floors are per environment, CNPJ and series.
 
 ## Credential reference
 Only a reference `nc-secret:<spaceId>:<companyId>:<id>` is stored, and its scope
@@ -30,11 +50,14 @@ blocked until DPS signing defines one. Certificate validity is therefore not che
   `company_not_found` (404) and a different CNPJ returns `issuer_company_mismatch` (422)
   even when no profile exists yet.
 - `GET  /api/spaces/{spaceId}/companies/{companyId}/issuer-profile?issuerCnpj=` (viewer)
-- `POST /api/spaces/{spaceId}/companies/{companyId}/issuer-profile` (operator)
+- `POST /api/spaces/{spaceId}/companies/{companyId}/issuer-profile` (operator); optional
+  string fields `environment` and `dpsSeries`. `GET` returns them as `environment` and
+  `dpsSeries` (with `schemaVersion`).
 - `GET  /api/spaces/{spaceId}/companies/{companyId}/issuer-readiness?issuerCnpj=` (viewer)
 
 Readiness returns `profileComplete`, `codes`, `officialSchemaVerified: false`,
 `authorizationStatus: null`, `emissionAvailable: false`. Codes: `issuer_profile_missing`,
+`environment_invalid`, `dps_series_invalid`,
 `invalid_cnpj`, `invalid_municipality_code`, `invalid_service_code`,
 `invalid_municipal_registration`, `simples_option_missing`, `invalid_simples_option`,
 `simples_apuration_missing`, `invalid_simples_apuration`, `special_regime_missing`,
@@ -86,6 +109,8 @@ Provider (read-only, default **unavailable**): the administrator sets the system
 request selects a path, URL or vault identifier. Provisioning contract (administrator or
 vault agent, never this module):
 `<root>/fiscal-certificate/<restricted|production>/space-<S>/company-<C>/<revision>/`
+(the environment directory is the issuer profile's environment: a profile switched to
+production needs a certificate provisioned under `production/`)
 holding `binding.json`, `certificate.pfx` and `password`. `password` holds the exact
 PKCS#12 password bytes, nothing trimmed: write it without an added trailing newline (a
 password that itself ends in a newline is preserved). The revision uses the same 8-64
@@ -106,6 +131,7 @@ trust, ICP-Brasil policy, revocation or eligibility is assessed (`trustAssessed`
 public SHA-256 fingerprint. Stable codes: `credential_ready`, `provider_unavailable`,
 `credential_not_found`, `invalid_credential_scope`, `invalid_credential_reference`,
 `credential_scope_mismatch`, `issuer_profile_missing`, `stale_profile_revision`,
+`environment_profile_mismatch` (the checked environment is not the profile's),
 `credential_binding_mismatch`, `credential_revoked`, `credential_disabled`,
 `credential_stale`, `credential_manifest_invalid`, `credential_permissions_unsafe`,
 `credential_path_unsafe`, `credential_unreadable`, `credential_file_invalid`,

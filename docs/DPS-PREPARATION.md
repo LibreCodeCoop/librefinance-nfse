@@ -37,7 +37,7 @@ There is no UI for it.
 | `issuerCnpj` | Issuer CNPJ; must match the active company in the space. |
 | `expectedRequestHash` | `request_hash` of the draft (exposed by `GET .../drafts`; immutable draft revision). |
 | `expectedProfileRevision` | Issuer profile revision the caller reviewed. |
-| `environment` | `production` or `restricted`. Required, never defaulted. |
+| `environment` | `production` or `restricted`. Required, never defaulted; must be the issuer profile's environment (`environment_profile_mismatch` otherwise). |
 | `schemaRelease` | `20260209` (production) or `20261208` (restricted, DPS layout 1.02). Required; must match the environment. |
 | `fiscalDate` | `YYYY-MM-DD`; must equal the draft competence and not precede the release (`2026-02-09` / `2026-12-01`). |
 | `facts` | Explicit preview facts below. Nothing is inferred. |
@@ -69,7 +69,7 @@ Failures return `{prepared:false,error,codes[],details[]}` with no XML:
 inconsistent facts (`*_missing_or_invalid`, `issuer_profile_missing`,
 `issuer_profile_incomplete`, `draft_profile_mismatch`,
 `environment_release_mismatch`, `environment_or_release_missing`,
-`fiscal_date_*`, `dps_build_rejected`, `dps_schema_invalid`), `403/404` for
+`environment_profile_mismatch`, `fiscal_date_*`, `dps_build_rejected`, `dps_schema_invalid`), `403/404` for
 disabled module, insufficient role, foreign space/company or unknown draft.
 
 ## Contract for later signing/emission

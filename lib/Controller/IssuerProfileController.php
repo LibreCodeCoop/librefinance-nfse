@@ -35,9 +35,22 @@ final class IssuerProfileController extends Controller {
         string $serviceCode, string $simplesOption, string $specialRegime, string $issqnTaxation,
         string $credentialRef, ?string $simplesApuration = null,
         ?string $municipalRegistration = null): JSONResponse {
-        return $this->respond(fn() => $this->profiles->save($spaceId, $companyId, $issuerCnpj,
-            $municipalityCode, $serviceCode, $simplesOption, $simplesApuration, $specialRegime,
-            $issqnTaxation, $credentialRef, $municipalRegistration), 201);
+        // Raw values: only strings are accepted (absent or null keeps the latest revision's value, else the default), never coerced.
+        $environment = $this->request->getParam('environment');
+        $dpsSeries = $this->request->getParam('dpsSeries');
+        return $this->respond(function () use ($spaceId, $companyId, $issuerCnpj, $municipalityCode, $serviceCode,
+            $simplesOption, $simplesApuration, $specialRegime, $issqnTaxation, $credentialRef, $municipalRegistration,
+            $environment, $dpsSeries) {
+            if ($environment !== null && !is_string($environment)) {
+                throw new DomainException('environment_invalid');
+            }
+            if ($dpsSeries !== null && !is_string($dpsSeries)) {
+                throw new DomainException('dps_series_invalid');
+            }
+            return $this->profiles->save($spaceId, $companyId, $issuerCnpj,
+                $municipalityCode, $serviceCode, $simplesOption, $simplesApuration, $specialRegime,
+                $issqnTaxation, $credentialRef, $municipalRegistration, $environment, $dpsSeries);
+        }, 201);
     }
 
     private function respond(callable $work, int $status = 200): JSONResponse {

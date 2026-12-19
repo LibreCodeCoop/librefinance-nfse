@@ -43,6 +43,10 @@ final class FiscalCredentialReadinessService {
             if ($expectedProfileRevision < 1 || $revision !== $expectedProfileRevision) {
                 throw new FiscalCredentialException('stale_profile_revision');
             }
+            // The credential must be the one of the environment the profile issues in.
+            if ((string)$profile['environment'] !== $environment) {
+                throw new FiscalCredentialException('environment_profile_mismatch');
+            }
             $binding = FiscalCredentialBinding::fromReference((string)$profile['credentialRef'],
                 $spaceId, $companyId, (string)$profile['issuerCnpj'], $environment, $purpose, $revision);
             $credentialRevision = $binding->credentialRevision;

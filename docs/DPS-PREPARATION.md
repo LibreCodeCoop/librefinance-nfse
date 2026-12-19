@@ -38,8 +38,8 @@ There is no UI for it.
 | `expectedRequestHash` | `request_hash` of the draft (exposed by `GET .../drafts`; immutable draft revision). |
 | `expectedProfileRevision` | Issuer profile revision the caller reviewed. |
 | `environment` | `production` or `restricted`. Required, never defaulted. |
-| `schemaRelease` | `20260209` (production) or `20261020` (restricted). Required; must match the environment. |
-| `fiscalDate` | `YYYY-MM-DD`; must equal the draft competence and not precede the release (`2026-02-09` / `2026-10-20`). |
+| `schemaRelease` | `20260209` (production) or `20261208` (restricted, DPS layout 1.02). Required; must match the environment. |
+| `fiscalDate` | `YYYY-MM-DD`; must equal the draft competence and not precede the release (`2026-02-09` / `2026-12-01`). |
 | `facts` | Explicit preview facts below. Nothing is inferred. |
 
 `facts`: `nationalTaxCode` (6 digits), optional `municipalTaxCode` (omitted from

@@ -26,7 +26,7 @@ final class DpsPreparationService {
     /** environment => [tpAmb, schema release, earliest fiscal date for that release] */
     public const ENVIRONMENTS = [
         'production' => [1, '20260209', '2026-02-09'],
-        'restricted' => [2, '20261020', '2026-10-20'],
+        'restricted' => [2, '20261208', '2026-12-01'],
     ];
     public const REQUIRED_EXTENSIONS = ['dom', 'libxml', 'mbstring', 'openssl'];
     public const EMISSION_BLOCKERS = ['signing_not_implemented', 'dps_number_not_reserved',
@@ -188,8 +188,10 @@ final class DpsPreparationService {
      */
     private function validateWithPinnedSchemas(string $xml, string $schemaRelease): array {
         $file = (new \ReflectionClass(DpsSchemaValidator::class))->getFileName();
-        $dirName = $schemaRelease === EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261020
-            ? DpsSchemaValidator::SCHEMA_VERSION . '-20261020' : DpsSchemaValidator::SCHEMA_VERSION;
+        $dirName = match ($schemaRelease) {
+            EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261208 => DpsSchemaValidator::SCHEMA_VERSION_1_02 . '-20261208',
+            default => DpsSchemaValidator::SCHEMA_VERSION,
+        };
         $dir = is_string($file)
             ? realpath(dirname($file, 3) . '/references/schemas/nfse/' . $dirName) : false;
         if ($dir === false) {

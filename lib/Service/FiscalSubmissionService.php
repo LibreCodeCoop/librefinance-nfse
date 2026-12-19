@@ -27,7 +27,7 @@ use Psr\Log\LoggerInterface;
  */
 final class FiscalSubmissionService {
     public const ENVIRONMENT = 'restricted';
-    public const SCHEMA_RELEASE = '20261020';
+    public const SCHEMA_RELEASE = '20261208';
     /** Statuses from which an explicit operator submit may proceed. */
     public const SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
     /** Statuses whose real outcome is unknown: only consultation may resolve them. */

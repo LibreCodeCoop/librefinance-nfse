@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "f610deed89a523cb6209d0b6094ec08b",
+    "content-hash": "034f929eb6a377f3cf7a55fd814cc068",
     "packages": [
         {
             "name": "aws/aws-crt-php",
@@ -829,12 +829,12 @@
             "source": {
                 "type": "git",
                 "url": "https://github.com/LibreCodeCoop/nfse-php.git",
-                "reference": "107b0971122c6d7dc293bf865b275b2607d4c619"
+                "reference": "ac71d8351211ec7d67334fc3b722936a264933c4"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/LibreCodeCoop/nfse-php/zipball/107b0971122c6d7dc293bf865b275b2607d4c619",
-                "reference": "107b0971122c6d7dc293bf865b275b2607d4c619",
+                "url": "https://api.github.com/repos/LibreCodeCoop/nfse-php/zipball/ac71d8351211ec7d67334fc3b722936a264933c4",
+                "reference": "ac71d8351211ec7d67334fc3b722936a264933c4",
                 "shasum": ""
             },
             "require": {

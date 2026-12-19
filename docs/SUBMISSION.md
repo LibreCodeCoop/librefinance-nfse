@@ -112,6 +112,19 @@ is always `null`.
   numbers, `null` and absence are refused with `explicit_authorization_required`
   before any credential or wire use.
 
+## Restricted-environment qualification (2026-12-18)
+
+A real submission with LibreCode's ICP-Brasil A1 certificate was accepted by the
+restricted gateway (SefinNacional_1.8.0) and consulted back (XML + DANFSe). Findings
+that shaped this release:
+
+* The restricted gateway requires DPS layout **1.02** (official bundle 2026-12-08);
+  `versao="1.01"` is refused with E1235. Live production stays on 1.01.
+* `dhEmi` must carry the Brasilia offset; a correct UTC stamp is refused with E0008.
+  The draft competence must be a Brazilian calendar date.
+* The taker is checked against the real CNPJ/CPF registry and, with IBS/CBS, its
+  national address (E0239/E0244/E0207); issuer and taker cannot be equal (E0202).
+
 ## Known gaps and non-claims
 
 * The pinned library signs with RSA-SHA1 enveloped XML-DSig. Whether this matches

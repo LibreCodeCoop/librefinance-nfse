@@ -26,6 +26,7 @@ use Psr\Log\LoggerInterface;
  */
 final class FiscalEvidenceService {
     public const ENVIRONMENT = 'restricted';
+    public const LAYOUT_FILES_CONFIG_KEY = 'librefinance_nfse_layout_files';
     public const REASON_CODES = ['1', '2', '9'];
     public const CANCEL_SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
     public const CANCEL_AMBIGUOUS = ['signing', 'submitting', 'uncertain'];
@@ -39,10 +40,14 @@ final class FiscalEvidenceService {
      * installed test suite drive the real state machine with synthetic scope doubles.
      * @param object $finance requireModule(), requireCompanyCnpj()
      * @param object $session getUser()?->getUID()
+     * @param bool $layoutFiles server-owned opt-in (default off): also save each newly retrieved NFS-e XML and
+     *        printable PDF in Nextcloud Files, where the workspace's NFS-e file layout says, through
+     *        $finance->storeModuleFile(). Until production issuing exists these are restricted-environment
+     *        (non-fiscal) documents, so the folder must be one meant for that.
      */
     public function __construct(private object $finance, private FiscalSubmissionRepository $subs,
         private FiscalEvidenceRepository $repo, private FiscalEvidenceGateway $gateway,
-        private object $session, private LoggerInterface $logger) {}
+        private object $session, private LoggerInterface $logger, private bool $layoutFiles = false) {}
 
     /** @return array<string,mixed> */
     public function show(int $spaceId, int $companyId, int $draftId): array {
@@ -254,6 +259,9 @@ final class FiscalEvidenceService {
         $changed = false;
         $artifacts = [];
         $mismatch = false;
+        /** @var list<array{kind:string,ext:string,content:string}> $newFiles */
+        $newFiles = [];
+        $fileValues = [];
 
         if ($outcome === 'accepted' && $out['receipt'] !== null) {
             $receipt = $out['receipt'];
@@ -275,11 +283,21 @@ final class FiscalEvidenceService {
                 $mismatch = true;
             } else {
                 if ($xml !== '') {
-                    $artifacts[] = $this->storeArtifact($row, 'nfse_xml', 'application/xml', $xml, $identity, 'consult', $uid);
+                    $artifacts[] = $this->storeArtifact($row, 'nfse_xml', 'application/xml', $xml, $identity, 'consult', $uid,
+                        $created);
+                    if ($created) {
+                        $newFiles[] = ['kind' => 'nfse_xml', 'ext' => 'xml', 'content' => $xml];
+                    }
                 }
                 if (is_string($out['danfse'] ?? null) && $out['danfse'] !== '') {
-                    $artifacts[] = $this->storeArtifact($row, 'danfse_pdf', 'application/pdf', $out['danfse'], $identity, 'consult', $uid);
+                    $artifacts[] = $this->storeArtifact($row, 'danfse_pdf', 'application/pdf', $out['danfse'], $identity, 'consult', $uid,
+                        $created);
+                    if ($created) {
+                        $newFiles[] = ['kind' => 'danfse_pdf', 'ext' => 'pdf', 'content' => $out['danfse']];
+                    }
                 }
+                $fileValues = ['date' => substr($issued, 0, 10), 'nfse_number' => $number, 'chave_acesso' => $key,
+                    'cnpj' => (string)$row['issuer_cnpj']];
                 if ($status !== 'accepted') {
                     $r = $this->finalizeSubmission($row, 'accepted', ['access_key' => $key, 'nfse_number' => $number,
                         'issued_at' => $issued, 'error_code' => null], $observed, self::DOC_CONSULTABLE, $out, $uid);
@@ -332,8 +350,12 @@ final class FiscalEvidenceService {
         if ($mismatch) {
             throw new DomainException('access_key_mismatch');
         }
+        $files = [];
+        foreach ($newFiles as $file) {
+            $files[$file['kind']] = $this->saveLayoutFile($row, $fileValues, $file['ext'], $file['content']);
+        }
         return ['consulted' => true, 'outcome' => (string)$out['outcome'], 'code' => $out['code'] ?? null,
-            'stateChanged' => $changed, 'note' => $note, 'artifactIds' => $artifacts,
+            'stateChanged' => $changed, 'note' => $note, 'artifactIds' => $artifacts, 'layoutFiles' => $files,
             'printableAvailable' => is_string($out['danfse'] ?? null) && $out['danfse'] !== '',
             'printableCode' => $out['danfseCode'] ?? null];
     }
@@ -514,12 +536,43 @@ final class FiscalEvidenceService {
 
     /** @param array<string,mixed> $row */
     private function storeArtifact(array $row, string $kind, string $mediaType, string $content, int $identity,
-        string $source, string $uid): int {
+        string $source, string $uid, ?bool &$created = null): int {
         $r = $this->repo->addArtifact(['submission_id' => (int)$row['id'], 'space_id' => (int)$row['space_id'],
             'company_id' => (int)$row['company_id'], 'draft_id' => (int)$row['draft_id'], 'kind' => $kind,
             'media_type' => $mediaType, 'content' => $content, 'identity_verified' => $identity,
             'source' => $source, 'created_by' => $uid]);
+        $created = (bool)($r['created'] ?? false);
         return $r['id'];
+    }
+
+    /**
+     * Save one newly retrieved document in Nextcloud Files (opt-in, see the constructor). The fiscal evidence is
+     * already preserved in the database, so a file that cannot be written never fails the consultation: the
+     * outcome code is reported instead (`skipped` while the opt-in is off; `file_root_not_configured` while
+     * nobody chose the NFS-e folder).
+     *
+     * @param array<string,mixed> $row @param array<string,string> $values
+     */
+    private function saveLayoutFile(array $row, array $values, string $extension, string $content): string {
+        if (!$this->layoutFiles) {
+            return 'skipped';
+        }
+        if (preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/D', (string)($values['date'] ?? '')) !== 1) {
+            return 'invalid_file_date';
+        }
+        try {
+            $this->finance->storeModuleFile((int)$row['space_id'], DraftService::MODULE, 'nfse',
+                'draft:' . (int)$row['draft_id'], $values, $extension, $content);
+            return 'stored';
+        } catch (DomainException $e) {
+            $code = preg_match('/^[a-z_]{1,80}$/D', $e->getMessage()) === 1 ? $e->getMessage() : 'file_write_failed';
+        } catch (\Throwable) {
+            $code = 'file_write_failed';
+        }
+        $this->logger->warning('librefinance_nfse layout file not saved', ['app' => 'librefinance_nfse',
+            'event' => 'fiscal_layout_file', 'spaceId' => (int)$row['space_id'], 'submissionId' => (int)$row['id'],
+            'code' => $code]);
+        return $code;
     }
 
     /**

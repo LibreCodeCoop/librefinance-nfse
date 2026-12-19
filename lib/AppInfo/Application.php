@@ -34,7 +34,11 @@ final class Application extends App implements IBootstrap {
                 $c->get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceRepository::class),
                 $c->get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceGateway::class),
                 $c->get(\OCP\IUserSession::class),
-                $c->get(\Psr\Log\LoggerInterface::class)));
+                $c->get(\Psr\Log\LoggerInterface::class),
+                // Trusted, server-owned opt-in (system value, boolean true only): also save retrieved
+                // NFS-e XML/PDF where the workspace's NFS-e file layout says. Default off.
+                $c->get(\OCP\IConfig::class)->getSystemValue(
+                    \OCA\LibreFinanceNfse\Service\FiscalEvidenceService::LAYOUT_FILES_CONFIG_KEY, false) === true));
         // Same trusted, server-owned opt-in for evidence retrieval and cancellation; default off.
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::class,
             static function($c){

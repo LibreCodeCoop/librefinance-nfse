@@ -215,7 +215,7 @@ final class FiscalSubmissionGateway {
                     return $signed;
                 }
             };
-            $env = new EnvironmentConfig(true, null, 30, EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261020);
+            $env = new EnvironmentConfig(true, null, 30, EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261208);
             $cert = new CertConfig($b->issuerCnpj, $pfxPath, 'unused', $certPath, $keyPath);
             $client = new NfseClient($env, $cert, $store, $signer, null, $session->asHttpTransport());
             return $operation($client, $signer);

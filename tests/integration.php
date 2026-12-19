@@ -24,7 +24,7 @@ foreach([[5,4,3,2,9,8,7,6,5,4,3,2],[6,5,4,3,2,9,8,7,6,5,4,3,2]] as $weights){
     $r=$sum%11;$cnpj.=(string)($r<2?0:11-$r);
 }
 $draft=['operationKey'=>'nfse:test:'.$tag,'issuerCnpj'=>$cnpj,
-    'municipalityCode'=>'3304557','competence'=>'2026-11-20',
+    'municipalityCode'=>'3304557','competence'=>'2026-12-10',
     'serviceCode'=>'01.01','description'=>'Synthetic development-only work',
     'amountMinor'=>10000];
 $t->check('discover native NFS-e draft extension',$a,'GET',$base.'/modules',null,200,
@@ -147,7 +147,7 @@ $facts=['nationalTaxCode'=>'010101','nbs'=>'115011000','issWithholding'=>1,'issR
         'cst'=>'000','classification'=>'000001'],
     'recipient'=>['document'=>'11222333000181','name'=>'Synthetic Recipient']];
 $req=['issuerCnpj'=>$cnpj,'expectedRequestHash'=>$hash,'expectedProfileRevision'=>4,
-    'environment'=>'restricted','schemaRelease'=>'20261020','fiscalDate'=>'2026-11-20','facts'=>$facts];
+    'environment'=>'restricted','schemaRelease'=>'20261208','fiscalDate'=>'2026-12-10','facts'=>$facts];
 $t->checkModule('inconsistent profile blocks preparation',$a,$app,'POST',$prep,
     array_replace($req,['expectedProfileRevision'=>3]),422,
     static fn(array $v):bool=>in_array('issuer_profile_incomplete',$v['codes']??[],true)
@@ -174,7 +174,7 @@ $t->checkModule('missing environment never falls back',$a,$app,'POST',$prep,
     array_replace($req,['environment'=>'','schemaRelease'=>'']),422,
     static fn(array $v):bool=>($v['error']??null)==='environment_or_release_missing');
 $t->checkModule('fiscal date must match draft competence',$a,$app,'POST',$prep,
-    array_replace($req,['fiscalDate'=>'2026-11-21']),422,
+    array_replace($req,['fiscalDate'=>'2026-12-11']),422,
     static fn(array $v):bool=>in_array('fiscal_date_competence_mismatch',$v['codes']??[],true));
 $t->checkModule('stale draft revision refused',$a,$app,'POST',$prep,
     array_replace($req,['expectedRequestHash'=>str_repeat('0',64)]),409,
@@ -436,7 +436,7 @@ PHP;
     }
     $tcls='OCA\\LibreFinanceNfse\\Service\\FiscalSubmissionTransport';
     $gcls='OCA\\LibreFinanceNfse\\Service\\FiscalSubmissionGateway';
-    $receiptJson='{"chaveAcesso":"SYNTHETICKEY0001","nNFSe":"1","dataHoraProcessamento":"2026-11-20T10:00:00-03:00"}';
+    $receiptJson='{"chaveAcesso":"SYNTHETICKEY0001","nNFSe":"1","dataHoraProcessamento":"2026-12-10T10:00:00-03:00"}';
     $fake=new class implements \LibreCodeCoop\NfsePHP\Contracts\HttpTransportInterface{
         /** @var list<string> */ public array $log=[];
         /** @var list<mixed> */ public array $script=[];
@@ -451,7 +451,7 @@ PHP;
     };
     $dps=new \LibreCodeCoop\NfsePHP\Dto\DpsData(cnpjPrestador:$cnpj,municipioIbge:'3304557',itemListaServico:'01.01',
         valorServico:'100.00',aliquota:'2.00',discriminacao:'Synthetic development-only work',
-        tipoAmbiente:2,versaoAplicativo:'librefinance-nfse',numeroDps:'7',dataCompetencia:'2026-11-20',
+        tipoAmbiente:2,versaoAplicativo:'librefinance-nfse',numeroDps:'7',dataCompetencia:'2026-12-10',
         codigoTributacaoNacional:'010101',documentoTomador:'11222333000181',nomeTomador:'Synthetic Recipient',
         opcaoSimplesNacional:3,regimeEspecialTributacao:0,tributacaoIssqn:1,tipoRetencaoIss:1,
         totalTributosPercentualFederal:'13.45',totalTributosPercentualEstadual:'0.00',totalTributosPercentualMunicipal:'2.00',
@@ -523,7 +523,7 @@ PHP;
     $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
     $sexpect('failed consultation stays uncertain',($r['outcome']??null)==='uncertain');
     $fake->log=[];$fake->script=[[200,''],[200,'{"chaveAcesso":"SYNTHETICKEY0001"}'],
-        [200,'{"chaveAcesso":"OTHERKEY0002","nNFSe":"1","dataHoraProcessamento":"2026-11-20T10:00:00-03:00"}']];
+        [200,'{"chaveAcesso":"OTHERKEY0002","nNFSe":"1","dataHoraProcessamento":"2026-12-10T10:00:00-03:00"}']];
     $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
     $sexpect('mismatched access key between DPS lookup and receipt is uncertain without an authoritative key',
         ($r['outcome']??null)==='uncertain'&&($r['code']??null)==='access_key_mismatch'&&($r['receipt']??null)===null
@@ -543,7 +543,7 @@ PHP;
     $sexpect('complete receipt body behind a 3xx is never accepted by consultation',
         ($r['outcome']??null)==='uncertain'&&($r['receipt']??null)===null);
     // The signed document is exactly the prepared one, whatever the client rebuilt
-    $preparedXml=(new \LibreCodeCoop\NfsePHP\Xml\XmlBuilder())->buildDps($dps,'20261020');
+    $preparedXml=(new \LibreCodeCoop\NfsePHP\Xml\XmlBuilder())->buildDps($dps,'20261208');
     $marked=str_replace('<vServ>100.00</vServ>','<vServ>101.00</vServ>',$preparedXml);
     $fake->log=[];$fake->script=[[201,$receiptJson]];
     $r=$mk(true,$fake)->submit($sbind(),$dps,$persist,$marked);
@@ -592,7 +592,7 @@ PHP;
             return (int)$q->executeQuery()->fetchOne();
         };
         $reserve=static fn(int $space,int $company,int $draft)=>$repo->reserve($space,$company,$draft,
-            hash('sha256','synthetic-draft-'.$draft.'-'.$tag),4,'synthetic-ref-1',$cnpj,'restricted','20261020','lfdbtest');
+            hash('sha256','synthetic-draft-'.$draft.'-'.$tag),4,'synthetic-ref-1',$cnpj,'restricted','20261208','lfdbtest');
         $submittable=['reserved','not_sent','absent_after_consult'];
         $ev=static fn(int $space,string $outcome):array=>['space_id'=>$space,'company_id'=>1,'kind'=>'submit','attempt'=>1,
             'outcome'=>$outcome,'http_status'=>null,'payload_sha256'=>null,'error_code'=>null,'created_by'=>'lfdbtest'];
@@ -841,7 +841,7 @@ PHP;
     $nbr=(string)random_int(100000,99999999);
     $mkDps=static fn(string $n)=>new \LibreCodeCoop\NfsePHP\Dto\DpsData(cnpjPrestador:$cnpj,municipioIbge:'3304557',
         itemListaServico:'01.01',valorServico:'100.00',aliquota:'2.00',discriminacao:'Synthetic development-only work',
-        tipoAmbiente:2,versaoAplicativo:'librefinance-nfse',numeroDps:$n,dataCompetencia:'2026-11-20',
+        tipoAmbiente:2,versaoAplicativo:'librefinance-nfse',numeroDps:$n,dataCompetencia:'2026-12-10',
         codigoTributacaoNacional:'010101',documentoTomador:'11222333000181',nomeTomador:'Synthetic Recipient',
         opcaoSimplesNacional:3,regimeEspecialTributacao:0,tributacaoIssqn:1,tipoRetencaoIss:1,
         totalTributosPercentualFederal:'13.45',totalTributosPercentualEstadual:'0.00',totalTributosPercentualMunicipal:'2.00',
@@ -858,11 +858,11 @@ PHP;
         .$key.'</chNFSe><nSeqEvento>1</nSeqEvento><e101101><xDesc>Cancelamento de NFS-e</xDesc></e101101></infEvento></evento>';
     $evXml=$evEvent($nfseKey);
     $evJson=static fn(string $xml):string=>json_encode(['tipoAmbiente'=>2,'versaoAplicativo'=>'synthetic',
-        'dataHoraProcessamento'=>'2026-11-21T10:00:00-03:00','eventoXmlGZipB64'=>base64_encode(gzencode($xml))]);
+        'dataHoraProcessamento'=>'2026-12-11T10:00:00-03:00','eventoXmlGZipB64'=>base64_encode(gzencode($xml))]);
     $nfseXmlFor=static fn(string $dpsId):string=>'<?xml version="1.0" encoding="UTF-8"?><NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS'
         .$nfseKey.'"><nNFSe>77</nNFSe><DPS><infDPS Id="'.$dpsId.'"><tpAmb>2</tpAmb></infDPS></DPS></infNFSe></NFSe>';
     $nfseJsonFor=static fn(string $xml):string=>json_encode(['chaveAcesso'=>$nfseKey,
-        'nfseXmlGZipB64'=>base64_encode(gzencode($xml)),'dataHoraProcessamento'=>'2026-11-20T10:00:00-03:00']);
+        'nfseXmlGZipB64'=>base64_encode(gzencode($xml)),'dataHoraProcessamento'=>'2026-12-10T10:00:00-03:00']);
     $ebind=$sbind();
     $setWire=static function(array $script) use ($fake):void{$fake->log=[];$fake->script=$script;};
 
@@ -1014,7 +1014,7 @@ PHP;
     $sid=0;
     try{
         // F1 baseline: a real signed submission whose POST timed out and was recorded as uncertain
-        $sub=$subRepo->reserve($id,$cid,$did,$hash,4,$rev,$cnpj,'restricted','20261020','lfevtest');
+        $sub=$subRepo->reserve($id,$cid,$did,$hash,4,$rev,$cnpj,'restricted','20261208','lfevtest');
         $sid=(int)$sub['id'];
         $subRepo->transition($sid,$submittable,0,'signing',['unsigned_xml_sha256'=>hash('sha256','synthetic-unsigned')],1);
         $sig=null;
@@ -1092,7 +1092,7 @@ PHP;
             $fake->log===['HEAD /SefinNacional/dps/'.$dpsPath]&&($c1['submission']['status']??null)==='absent_after_consult'
             &&($c1['document']['outcome']??null)==='absent');
         $setWire([[200,''],[200,json_encode(['chaveAcesso'=>$nfseKey])],
-            [200,'{"chaveAcesso":"OTHERKEY0002","nNFSe":"1","dataHoraProcessamento":"2026-11-20T10:00:00-03:00"}']]);
+            [200,'{"chaveAcesso":"OTHERKEY0002","nNFSe":"1","dataHoraProcessamento":"2026-12-10T10:00:00-03:00"}']]);
         $c2=$svc->consult($id,$cid,$did);
         $eexpect('ambiguous consultation voids the earlier absence and never POSTs',
             ($c2['submission']['status']??null)==='uncertain'&&($c2['document']['code']??null)==='access_key_mismatch'
@@ -1150,12 +1150,12 @@ PHP;
         $saveRow=['space_id'=>$id,'draft_id'=>$did,'id'=>$sid];
         $fin->fileError='file_root_not_configured';
         $eexpect('a missing NFS-e folder is reported, never thrown',
-            $saveRef->invoke($svc,$saveRow,['date'=>'2026-11-20'],'xml','<x/>')==='file_root_not_configured');
+            $saveRef->invoke($svc,$saveRow,['date'=>'2026-12-10'],'xml','<x/>')==='file_root_not_configured');
         $fin->fileError=null;
         $storedBefore=count($fin->stored);
         $eexpect('saving NFS-e files is off by default',
             $saveRef->invoke(new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger()),
-                $saveRow,['date'=>'2026-11-20'],'xml','<x/>')==='skipped'
+                $saveRow,['date'=>'2026-12-10'],'xml','<x/>')==='skipped'
             &&$saveRef->invoke($svc,$saveRow,['date'=>'20/11/2026'],'xml','<x/>')==='invalid_file_date'
             &&count($fin->stored)===$storedBefore);
 

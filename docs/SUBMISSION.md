@@ -147,7 +147,25 @@ next local number:
 Values must be integers from 1 through 2147483647 (the largest number the
 submission table stores) keyed by a 14-digit CNPJ under `production` or
 `restricted`; anything else is ignored. A reservation that would pass 2147483647
-is refused with `dps_number_exhausted`. A DPS rejected with E0014 is terminal: create
+is refused with `dps_number_exhausted`.
+
+### Synchronizing with SEFIN
+
+An operator can also let LibreFinance learn the numbers from SEFIN (issuer profile
+screen, "Sincronizar numeração com a SEFIN", or
+`POST /api/spaces/{spaceId}/companies/{companyId}/dps-numbering/sync` with
+`issuerCnpj`). Starting at the next local number, it looks up each DPS identity with
+`HEAD /dps/{id}` (read-only, never a POST), stops after 20 consecutive free numbers or
+200 lookups, and moves the next number past the highest one SEFIN already holds. The
+learned floor is stored in the app config (`dps_next_number.<environment>.<cnpj>`) and
+only ever rises; the system value above still applies as a minimum. A submission
+rejected with E0014 triggers the same synchronization automatically, so the next draft
+does not collide again. `GET .../dps-numbering?issuerCnpj=` shows the next number.
+An operator can also type the last number already issued (`PUT .../dps-numbering`
+with `issuerCnpj` and a JSON integer `lastIssuedNumber`; `0` clears it): the next
+number becomes the following one, unless this installation already reserved higher
+numbers, which are never reused.
+Restricted environment only, like submission. A DPS rejected with E0014 is terminal: create
 a new draft after raising the floor. Gaps in the numbering are allowed.
 
 ## Known gaps and non-claims

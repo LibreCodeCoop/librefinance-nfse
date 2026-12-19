@@ -27,6 +27,12 @@ final class Application extends App implements IBootstrap {
                     $c->get(\OCP\IConfig::class)->getSystemValue(
                         \OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::CONFIG_KEY,false)===true);
             });
+        // Administrator-owned DPS next-number floor per environment and issuer (system value).
+        $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::class,
+            static fn($c)=>new \OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository(
+                $c->get(\OCP\IDBConnection::class),
+                $c->get(\OCP\IConfig::class)->getSystemValue(
+                    \OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::NEXT_NUMBER_CONFIG_KEY,[])));
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalEvidenceService::class,
             static fn($c)=>new \OCA\LibreFinanceNfse\Service\FiscalEvidenceService(
                 $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),

@@ -2053,8 +2053,194 @@ PHP;
         @rmdir($rootDir);
     }
 }
+// ---- Category issuance policy and tax fiscal associations (akaunting-nfse settings; synthetic data) ----
+$policyChecks=0;
+$pexpect=static function(string $label,bool $cond) use ($expect,&$policyChecks):void{
+    $policyChecks++;$expect('policies: '.$label,$cond);
+};
+$pcode=static function(callable $work):string{
+    try{$work();return 'no_error';}catch(\DomainException $e){return $e->getMessage();}
+};
+$cip=$base.'/companies/'.$cid;$pq='?issuerCnpj='.$cnpj;
+$catPath=$cip.'/category-issuance';$taxPath=$cip.'/tax-associations';
+$pcat=$t->check('policies: create income parent category',$a,'POST',$base.'/categories',
+    ['code'=>'NFSEP_'.$tag,'name'=>'Synthetic services group','kind'=>'income'],201);
+$lcat=$t->check('policies: create income leaf category',$a,'POST',$base.'/categories',
+    ['code'=>'NFSEL_'.$tag,'name'=>'Synthetic consulting','kind'=>'income','parentId'=>(int)$pcat['id']],201);
+$l2cat=$t->check('policies: create second income leaf category',$a,'POST',$base.'/categories',
+    ['code'=>'NFSEM_'.$tag,'name'=>'Synthetic maintenance','kind'=>'income'],201);
+$ecat=$t->check('policies: create expense category',$a,'POST',$base.'/categories',
+    ['code'=>'NFSEX_'.$tag,'name'=>'Synthetic supplies','kind'=>'expense'],201);
+[$pId,$lId,$l2Id,$eId]=[(int)$pcat['id'],(int)$lcat['id'],(int)$l2cat['id'],(int)$ecat['id']];
+$why='Synthetic justification for the category rule';
+$t->checkModule('policies: income categories listed without rules',$a,$app,'GET',$catPath.$pq,null,200,
+    static function(array $v) use ($pId,$lId,$eId):bool{
+        $by=array_column($v['categories']??[],null,'id');
+        return isset($by[$pId],$by[$lId])&&!isset($by[$eId])&&$by[$pId]['leaf']===false&&$by[$pId]['canIssue']===false
+            &&$by[$lId]['leaf']===true&&$by[$lId]['canIssue']===true&&$by[$lId]['policy']===null&&$by[$lId]['history']===[]
+            &&($v['modes']??null)===['issue','do_not_issue'];
+    });
+$rule=['issuerCnpj'=>$cnpj,'categoryId'=>$lId,'mode'=>'issue','justification'=>$why];
+foreach(['unknown mode'=>[['mode'=>'maybe'],'mode_invalid'],'mode as number'=>[['mode'=>1],'mode_invalid'],
+    'justification under 12 characters'=>[['justification'=>'  too short  '],'justification_invalid'],
+    'justification over 4000 characters'=>[['justification'=>str_repeat('j',4001)],'justification_invalid'],
+    'justification as array'=>[['justification'=>['x']],'justification_invalid'],
+    'unknown category'=>[['categoryId'=>99999999,'mode'=>'do_not_issue'],'category_not_found'],
+    'category id as string'=>[['categoryId'=>(string)$lId],'category_not_found'],
+    'issue on a parent category'=>[['categoryId'=>$pId],'category_not_leaf'],
+    'issue on an expense category'=>[['categoryId'=>$eId],'category_kind_mismatch'],
+    'do_not_issue on an expense category'=>[['categoryId'=>$eId,'mode'=>'do_not_issue'],'category_kind_mismatch'],
+] as $label=>[$patch,$code]){
+    $t->checkModule('policies: refused '.$label,$a,$app,'POST',$catPath,array_replace($rule,$patch),422,
+        static fn(array $v):bool=>($v['error']??null)===$code);
+}
+$t->checkModule('policies: foreign company cannot read category rules',$a,$app,'GET',
+    $base.'/companies/99999999/category-issuance'.$pq,null,404);
+$t->checkModule('policies: foreign company cannot record a category rule',$a,$app,'POST',
+    $base.'/companies/99999999/category-issuance',$rule,404);
+$t->checkModule('policies: other CNPJ refused',$a,$app,'POST',$catPath,
+    array_replace($rule,['issuerCnpj'=>'11222333000181']),422,
+    static fn(array $v):bool=>($v['error']??null)==='issuer_company_mismatch');
+$t->checkModule('policies: issue rule recorded as revision 1',$a,$app,'POST',$catPath,$rule,201,
+    static fn(array $v):bool=>($v['revision']??null)===1&&($v['mode']??null)==='issue'
+        &&array_key_exists('previousMode',$v)&&$v['previousMode']===null);
+$t->checkModule('policies: do_not_issue appends revision 2 with the previous mode',$a,$app,'POST',$catPath,
+    array_replace($rule,['mode'=>'do_not_issue','justification'=>'  '.$why.' (changed)  ']),201,
+    static fn(array $v):bool=>($v['revision']??null)===2&&($v['previousMode']??null)==='issue');
+$t->checkModule('policies: do_not_issue accepted on a parent category',$a,$app,'POST',$catPath,
+    array_replace($rule,['categoryId'=>$pId,'mode'=>'do_not_issue']),201,
+    static fn(array $v):bool=>($v['revision']??null)===1);
+$t->checkModule('policies: issue rule on the second leaf',$a,$app,'POST',$catPath,
+    array_replace($rule,['categoryId'=>$l2Id]),201);
+$t->checkModule('policies: append-only history with actor, time, previous mode and trimmed justification',$a,$app,'GET',
+    $catPath.$pq,null,200,static function(array $v) use ($lId,$a,$why):bool{
+        $c=array_column($v['categories']??[],null,'id')[$lId]??[];
+        $h=$c['history']??[];
+        return count($h)===2&&($c['policy']['mode']??null)==='do_not_issue'&&$h[0]['revision']===2&&$h[1]['revision']===1
+            &&$h[0]['previousMode']==='issue'&&$h[1]['previousMode']===null&&$h[1]['mode']==='issue'
+            &&$h[0]['justification']===$why.' (changed)'&&$h[0]['createdBy']===$a&&$h[0]['createdAt']>0;
+    });
+$t->checkModule('policies: outsider cannot read category rules',$b,$app,'GET',$catPath.$pq,null,404);
+$t->checkModule('policies: outsider cannot record a category rule',$b,$app,'POST',$catPath,$rule,404);
+// Tax fiscal associations
+$from='2026-01-01';$tomorrow=date('Y-m-d',strtotime('+1 day'));$yesterday=date('Y-m-d',strtotime('-1 day'));
+$assoc=static fn(string $code,string $identity,string $role):array=>['issuerCnpj'=>$cnpj,'taxCode'=>$code,
+    'identity'=>$identity,'role'=>$role,'effectiveFrom'=>$from,'justification'=>'Synthetic confirmation of '.$code];
+$tc=static fn(string $name):string=>strtoupper($name.'_'.$tag);
+$t->checkModule('policies: tax association catalog keeps the akaunting codes',$a,$app,'GET',$taxPath.'/catalog'.$pq,null,200,
+    static fn(array $v):bool=>($v['identities']??null)===['issqn','pis','cofins','csll','irrf','cp','ibs','cbs']
+        &&($v['roles']??null)===['provider_due','withheld_by_payer','estimated_disclosure']
+        &&($v['dpsWithheldFields']??null)===['irrf'=>'vRetIRRF','csll'=>'vRetCSLL','cp'=>'vRetCP']);
+// Until the core exposes FinanceApi::taxRules() the code is checked for format only (update when it does).
+$t->checkModule('policies: no tax association yet and no core tax catalog',$a,$app,'GET',$taxPath.$pq,null,200,
+    static fn(array $v):bool=>($v['associations']??null)===[]&&($v['taxCatalogAvailable']??null)===false
+        &&array_key_exists('taxes',$v)&&$v['taxes']===null);
+foreach(['malformed tax code'=>[['taxCode'=>'x'],'tax_code_invalid'],
+    'unknown identity'=>[['identity'=>'icms'],'fiscal_identity_invalid'],
+    'unknown role'=>[['role'=>'retained'],'fiscal_role_invalid'],
+    'impossible date'=>[['effectiveFrom'=>'2026-02-30'],'effective_from_invalid'],
+    'short justification'=>[['justification'=>'short'],'justification_invalid'],
+] as $label=>[$patch,$code]){
+    $t->checkModule('policies: tax association refused: '.$label,$a,$app,'POST',$taxPath,
+        array_replace($assoc($tc('irrf'),'irrf','withheld_by_payer'),$patch),422,
+        static fn(array $v):bool=>($v['error']??null)===$code);
+}
+$irrf=$t->checkModule('policies: IRRF withheld association created',$a,$app,'POST',$taxPath,
+    $assoc(strtolower($tc('irrf')),'irrf','withheld_by_payer'),201,
+    static fn(array $v):bool=>($v['revision']??null)===1&&($v['taxCode']??null)===$tc('irrf')&&$v['supersedesId']===null);
+$t->checkModule('policies: second association of a tax code refused',$a,$app,'POST',$taxPath,
+    $assoc($tc('irrf'),'csll','withheld_by_payer'),409,
+    static fn(array $v):bool=>($v['error']??null)==='tax_association_exists');
+foreach([['csll','csll','withheld_by_payer'],['cp','cp','withheld_by_payer'],['pis','pis','withheld_by_payer'],
+    ['cofins','cofins','provider_due'],['iss','issqn','withheld_by_payer'],['ibs','ibs','provider_due'],
+    ['est','cbs','estimated_disclosure']] as [$name,$identity,$role]){
+    $t->checkModule('policies: '.$identity.' '.$role.' association created',$a,$app,'POST',$taxPath,
+        $assoc($tc($name),$identity,$role),201);
+}
+$irrfRev=$taxPath.'/'.(int)$irrf['id'];
+$revBody=['issuerCnpj'=>$cnpj,'identity'=>'irrf','role'=>'provider_due','effectiveFrom'=>$tomorrow,
+    'justification'=>'Synthetic reclassification from tomorrow'];
+$t->checkModule('policies: retroactive revision refused',$a,$app,'PATCH',$irrfRev,
+    array_replace($revBody,['effectiveFrom'=>$yesterday]),422,
+    static fn(array $v):bool=>($v['error']??null)==='effective_from_invalid');
+$t->checkModule('policies: revision with a short justification refused',$a,$app,'PATCH',$irrfRev,
+    array_replace($revBody,['justification'=>'short']),422,
+    static fn(array $v):bool=>($v['error']??null)==='justification_invalid');
+$t->checkModule('policies: revision of an unknown association refused',$a,$app,'PATCH',$taxPath.'/99999999',$revBody,404,
+    static fn(array $v):bool=>($v['error']??null)==='tax_association_not_found');
+$t->checkModule('policies: revision through a foreign company refused',$a,$app,'PATCH',
+    $base.'/companies/99999999/tax-associations/'.(int)$irrf['id'],$revBody,404);
+$irrf2=$t->checkModule('policies: revision supersedes the IRRF association',$a,$app,'PATCH',$irrfRev,$revBody,201,
+    static fn(array $v):bool=>($v['revision']??null)===2&&($v['supersedesId']??null)===(int)$irrf['id']);
+$t->checkModule('policies: superseded revision cannot be revised again',$a,$app,'PATCH',$irrfRev,$revBody,409,
+    static fn(array $v):bool=>($v['error']??null)==='revision_conflict');
+$t->checkModule('policies: history keeps the superseded revision',$a,$app,'GET',$taxPath.$pq,null,200,
+    static function(array $v) use ($tc,$irrf,$irrf2):bool{
+        $by=array_column($v['associations']??[],null,'taxCode');
+        $x=$by[$tc('irrf')]??[];
+        return count($by)===8&&($x['current']['id']??null)===(int)$irrf2['id']&&$x['current']['role']==='provider_due'
+            &&count($x['history']??[])===2&&$x['history'][1]['id']===(int)$irrf['id']
+            &&$x['history'][1]['role']==='withheld_by_payer'&&$x['history'][0]['supersedesId']===(int)$irrf['id'];
+    });
+$t->checkModule('policies: outsider cannot read tax associations',$b,$app,'GET',$taxPath.$pq,null,404);
+$t->checkModule('policies: outsider cannot create tax associations',$b,$app,'POST',$taxPath,$assoc($tc('out'),'pis','provider_due'),404);
+$t->check('grant viewer for policy checks',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+$t->checkModule('policies: viewer cannot read category rules',$b,$app,'GET',$catPath.$pq,null,403);
+$t->checkModule('policies: viewer cannot record a category rule',$b,$app,'POST',$catPath,$rule,403);
+$t->checkModule('policies: viewer cannot read the tax catalog',$b,$app,'GET',$taxPath.'/catalog'.$pq,null,403);
+$t->checkModule('policies: viewer cannot revise a tax association',$b,$app,'PATCH',$taxPath.'/'.(int)$irrf2['id'],$revBody,403);
+$t->check('revoke viewer after policy checks',$a,'DELETE',$base.'/members/'.$b,null,200);
+// Service checks: decision lookup and amount aggregation (what the emission slices will consult)
+$policyUserSession=\OCP\Server::get(\OCP\IUserSession::class);
+$policyUserSession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+try{
+    $cats=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\CategoryIssuancePolicyService::class);
+    $taxes=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class);
+    $pexpect('decision follows the latest rule: do_not_issue',$cats->decisionForCategory($id,$cid,$lId)==='do_not_issue');
+    $pexpect('decision issue for an explicit issue rule on an active leaf',$cats->decisionForCategory($id,$cid,$l2Id)==='issue');
+    $pexpect('decision explicit do_not_issue on a parent',$cats->decisionForCategory($id,$cid,$pId)==='do_not_issue');
+    $pexpect('decision none without a rule',$cats->decisionForCategory($id,$cid,$eId)==='none'
+        &&$cats->decisionForCategory($id,$cid,99999999)==='none');
+    $pexpect('decision is company scoped',$cats->decisionForCategory($id,$cid+100000,$l2Id)==='none');
+    $t->check('policies: archive the second leaf category',$a,'PUT',$base.'/categories/'.$l2Id,
+        ['name'=>'Synthetic maintenance','color'=>'#64748B','active'=>false],200);
+    $pexpect('an issue rule on an archived category no longer permits issuance',$cats->decisionForCategory($id,$cid,$l2Id)==='none');
+    $line=static fn(string $code,int $tax,int $held):array=>['taxCode'=>$code,'taxMinor'=>$tax,'withheldMinor'=>$held];
+    $lines=[$line($tc('irrf'),0,150),$line(strtolower($tc('irrf')),0,50),$line($tc('csll'),0,100),$line($tc('cp'),0,1100),
+        $line($tc('pis'),0,65),$line($tc('cofins'),300,0),$line($tc('iss'),0,500),$line($tc('ibs'),10,0),$line('NOPE_'.$tag,40,0)];
+    $amounts=$taxes->fiscalAmounts($id,$cid,'2026-06-01',$lines);
+    $pexpect('withheld federal amounts feed vRetIRRF, vRetCSLL and vRetCP',
+        ($amounts['dps']??null)===['vRetIRRF'=>200,'vRetCSLL'=>100,'vRetCP'=>1100]);
+    $pexpect('PIS/COFINS withheld and due amounts are separated',
+        ($amounts['pisCofinsWithheldMinor']??null)===['pis'=>65,'cofins'=>0]&&($amounts['dueMinor']['cofins']??null)===300
+        &&($amounts['dueMinor']['pis']??null)===0);
+    $pexpect('ISS withheld flag and amount',($amounts['iss']??null)===['withheld'=>true,'withheldMinor'=>500,'dueMinor'=>0]);
+    $pexpect('IBS is never promoted and unassociated taxes are reported',
+        !str_contains(json_encode($amounts['dueMinor']),'ibs')&&($amounts['unclassifiedTaxCodes']??null)===['NOPE_'.strtoupper($tag)]);
+    $pexpect('before any effective start every tax is unclassified',
+        count($taxes->fiscalAmounts($id,$cid,'2025-12-31',$lines)['unclassifiedTaxCodes'])===8);
+    $pexpect('the superseding revision governs from its start: withheld IRRF now contradicts provider_due',
+        $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,$tomorrow,[$line($tc('irrf'),0,150)]))==='tax_role_mismatch');
+    $pexpect('the superseding revision classifies IRRF due from its start',
+        ($taxes->fiscalAmounts($id,$cid,$tomorrow,[$line($tc('irrf'),70,0)])['dueMinor']['irrf']??null)===70);
+    $pexpect('a due amount on a withheld association is refused',
+        $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',[$line($tc('csll'),10,0)]))==='tax_role_mismatch');
+    $pexpect('an estimated disclosure is not an invoice-line tax',
+        $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',[$line($tc('est'),10,0)]))==='tax_role_not_line_tax');
+    $pexpect('malformed lines and dates are refused',
+        $pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',[$line($tc('pis'),-1,0)]))==='tax_line_invalid'
+        &&$pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-06-01',[['taxCode'=>$tc('pis')]]))==='tax_line_invalid'
+        &&$pcode(static fn()=>$taxes->fiscalAmounts($id,$cid,'2026-02-30',[]))==='competence_invalid');
+    $pexpect('document amounts fail closed until the core exposes tax rules',
+        method_exists(\OCA\LibreFinance\PublicAPI\FinanceApi::class,'taxRules')
+        ||$pcode(static fn()=>$taxes->documentFiscalAmounts($id,$cid,1,'2026-06-01'))==='tax_rules_unavailable');
+}finally{
+    $policyUserSession->setUser(null);
+}
+$pexpect('all policy assertions executed',$policyChecks>=17);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
 if(($fiscalChecks??0)>=24){echo 'LF_NFSE_FISCAL_SETTINGS_PASS'.PHP_EOL;}
+if(($policyChecks??0)>=18){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
 $t->finish();

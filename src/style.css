@@ -11,3 +11,10 @@
 .lfn-table{overflow-x:auto}.lfn-table table{width:100%;border-collapse:collapse}
 .lfn-table th,.lfn-table td{text-align:left;padding:10px;border-bottom:1px solid var(--color-border)}
 .lfn-error{color:var(--color-error)}
+.lfn-group{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:15px;margin:0 0 15px;padding:12px;border:1px solid var(--color-border);border-radius:8px}
+.lfn-group legend{font-weight:bold;padding:0 6px}
+.lfn-group label{display:flex;flex-direction:column;gap:5px}
+.lfn-group label.lfn-check{flex-direction:row;align-items:center;grid-column:1/-1}
+.lfn-group .lfn-notice,.lfn-group .lfn-hint,.lfn-search{grid-column:1/-1}
+.lfn-hint{color:var(--color-text-maxcontrast);margin:0}
+.lfn-pre{max-height:320px;overflow:auto;background:var(--color-background-dark);padding:10px;border-radius:6px}

@@ -10,8 +10,8 @@ production SEFIN/ADN call, and never creates a local authorization status.
 
 ## Storage
 `lfn_issuer_profiles` is append-only: each change inserts a new revision per
-`(space_id, company_id)`; rows are never updated or deleted (schema_version 3 since
-0.6.0; 2 before). Identical resubmission replays the latest revision. Facts, all
+`(space_id, company_id)`; rows are never updated or deleted (schema_version 4 since
+0.7.0, 3 since 0.6.0; 2 before). Identical resubmission replays the latest revision. Facts, all
 explicit and never inferred or defaulted: issuer CNPJ, IBGE municipality code, service
 code, optional municipal registration, `simples_option` (opSimpNac 1/2/3),
 `simples_apuration` (regApTribSN 1/2/3, required only when option is 3),
@@ -37,6 +37,93 @@ where submission, consultation, numbering and cancellation go (see
 cancellation) also an explicit per-request authorization. The series is part of the official DPS identity and of the numbering;
 the next-number floors are per environment, CNPJ and series.
 
+## Company fiscal settings (schema 4, since 0.7.0)
+
+Schema 4 ports every per-company fiscal setting of the akaunting-nfse company profile
+(`CompanyProfileController::rules`, `SettingsController::updateFiscal` / `updateFederal`)
+except vault/certificate material and environment/series (above). All are part of the
+revision and of its canonical hash, stored in nullable columns added by
+`Version000600Date20261219150000`. In a save request an **absent or `null`** key keeps the
+value of the company's latest revision, `""` clears it; revisions stored before 0.7.0 read
+as neutral values (nothing configured, policy `manual`, IBS/CBS disabled, establishment not
+confirmed) and an unchanged re-save of such a revision replays it. A malformed value is
+refused with `<stem>_invalid` (422); non-string values (or non-boolean flags) are malformed.
+
+| Request key | Column | Rule | DPS |
+| --- | --- | --- | --- |
+| `uf` | `uf` | one of the 27 UFs, stored upper case; must match the first two digits of the IBGE municipality code (`uf_municipality_mismatch`) | stored only |
+| `municipalityName` | `municipality_name` | up to 255 characters | stored only |
+| `providerPhone` | `provider_phone` | Akaunting rule `[+()0-9 .-]`, max 25, plus 6-20 digits (XSD `TSTelefone`) | `prest/fone`, digits only |
+| `providerEmail` | `provider_email` | e-mail, max 80 (XSD `TSEmail`; Akaunting allows 255) | `prest/email` |
+| `providerEstablishmentConfirmed` | `est_confirmed` (+ `est_confirmed_cnpj`, `_municipality`, `_by`, `_at`) | boolean, see below | stored only |
+| `issRetentionType` | `iss_retention_type` | `1`,`2`,`3` | `tpRetISSQN` |
+| `issqnImmunityType` | `issqn_immunity_type` | `1`-`5`; required when tribISSQN is 2, cleared otherwise | `tpImunidade` |
+| `issqnResultCountry` | `issqn_result_country` | 2 letters, not `BR`, stored upper case; required when tribISSQN is 3, cleared otherwise | `cPaisResult` |
+| `issqnSuspensionType` | `issqn_suspension_type` | `1`,`2`; only for tribISSQN 1 | `exigSusp/tpSusp` |
+| `issqnSuspensionProcess` | `issqn_suspension_process` | 30 digits; required with a suspension type (and a type is required with it); only for tribISSQN 1 | `exigSusp/nProcesso` |
+| `emissionPolicy` | `emission_policy` | `manual` (default) or `emit_on_send` | stored only (emit-on-send behaviour is a later slice) |
+| `pisCofinsCst` | `piscofins_cst` | a code of the XSD `TSTipoCST` list after left-padding to 2 digits (00-09, 49-56, 60-67, 70-75, 98, 99), stored padded (Akaunting: any digits) | `piscofins/CST` (alone) unless empty or `00` |
+| `pisCofinsRetentionType` | `piscofins_retention` | `0` or `2` only until the PIS/COFINS base, rates and withheld amounts are modelled (Akaunting: any digits) | never sent (Akaunting omits `0` and `2` too) |
+| `ibsCbsEnabled` | `ibscbs_enabled` | boolean | selects the source of IBS/CBS |
+| `ibsCbsIndFinal` | `ibscbs_ind_final` | `0`,`1`, optional (as in Akaunting) | `IBSCBS/indFinal` |
+| `ibsCbsOperationIndicator` | `ibscbs_op_indicator` | 6 digits, required when enabled | `IBSCBS/cIndOp` |
+| `ibsCbsIndDest` | `ibscbs_ind_dest` | `0`,`1`, required when enabled | `indDest` |
+| `ibsCbsCst` | `ibscbs_cst` | 3 digits, required when enabled | IBS/CBS `CST` |
+| `ibsCbsClassification` | `ibscbs_class_trib` | 6 digits, required when enabled | `cClassTrib` |
+
+Cross-field rules, as Akaunting: a supplied value is format-checked even when it does not
+apply; a suspension supplied for tribISSQN other than 1 is refused
+(`issqn_suspension_not_allowed`, Laravel `prohibited_unless`); then the result country is
+cleared unless tribISSQN is 3, the immunity unless 2 and the suspension unless 1 (also
+values inherited from the latest revision), and every IBS/CBS detail is nulled while
+IBS/CBS is disabled. Missing required values: `issqn_immunity_type_missing`,
+`issqn_result_country_missing`, `issqn_suspension_process_missing`,
+`issqn_suspension_type_missing`, `ibscbs_operation_indicator_missing`,
+`ibscbs_ind_dest_missing`, `ibscbs_cst_missing`, `ibscbs_classification_missing`.
+
+Provider establishment confirmation (operator attestation that the establishment providing
+the service is in the profile's municipality): it is bound to the revision's CNPJ and IBGE
+municipality. A save whose CNPJ or municipality differs from the latest revision stores it
+as **not confirmed**, even if the request still asks for it, so reverting the identity
+never resurrects an old confirmation; confirm again in a later save. A still-valid
+confirmation keeps its original author (`confirmedBy`, the Nextcloud uid) and time
+(`confirmedAt`); a new one records the authenticated operator and now. `GET` returns
+`providerEstablishment{confirmed,issuerCnpj,municipalityCode,confirmedBy,confirmedAt}`.
+
+The special-regime combination rule (`special_regime_requires_none`) is still reported by
+readiness instead of being refused at save (Akaunting refuses it at save).
+
+## Lookups for the profile form (operator)
+- `GET /api/spaces/{spaceId}/lookups/ufs` → `{ufs:[{uf,name}],source}`: IBGE localities
+  API (`servicodados.ibge.gov.br`, 5 s timeout, Nextcloud HTTP client); when it fails, the
+  static UF list akaunting-nfse ships (`source: fallback`).
+- `GET /api/spaces/{spaceId}/lookups/municipalities/{uf}` → `{uf,municipalities:[{code,name}],source}`:
+  IBGE; when it fails, offline from the official municipality table (ANEXO_A) bundled with
+  the pinned nfse-php (`source: nfse_catalog`); otherwise `503 lookup_unavailable`.
+  Malformed UF: `422 uf_invalid`. Successful IBGE answers are cached for 24 h.
+- `GET /api/spaces/{spaceId}/lookups/lc116-services?q=&limit=` → LC 116 items
+  (`code`, `displayCode`, `profileCode` NN.NN, `description`): the list akaunting-nfse
+  ships, ported to `Lc116Catalog` (AGPL-3.0-or-later; partial, not the whole annex).
+- `GET /api/spaces/{spaceId}/lookups/national-services?q=&lc116=&limit=` → national
+  services (cTribNac) from nfse-php's ANEXO_B table, as akaunting-nfse
+  `NationalServicesController` (limit 1-500, query up to 100; `422 lookup_query_invalid`).
+  With `lc116` the prefix is applied over the whole catalog first, then `q`, then the limit.
+- `POST /api/spaces/{spaceId}/companies/{companyId}/municipal-parameters` with
+  `issuerCnpj`, `serviceCode` (9 digits: cTribNac + subitem), `competence` (YYYY-MM-DD),
+  optional `municipalityCode` (default: the profile's): read-only consultation of the ADN
+  parametrização API (convênio, alíquota, regimes especiais, retenções) through nfse-php's
+  `MunicipalParametersClient`. The API requires the client certificate, so it uses the
+  profile's environment and credential reference and is gated like the numbering
+  synchronization: `403 restricted_submission_disabled` / `production_submission_disabled`
+  unless that environment's opt-in is on. A municipal `404` is kept as an inconclusive
+  answer (`parameters.<name> = null`, `outcomes.<name> = http_404`,
+  `inconclusive.<name> = true`; its body is never returned); other upstream failures return
+  `502 municipal_parameters_query_failed` with `upstream.httpStatus` only. The four queries
+  share a 20 s budget (connect included); past it the consultation stops with
+  `municipal_parameters_query_failed`. Nothing is stored.
+  Other codes: `issuer_profile_missing`, `invalid_municipality_code`,
+  `municipal_service_code_invalid`, `competence_invalid`, credential codes.
+
 ## Credential reference
 Only a reference `nc-secret:<spaceId>:<companyId>:<id>` is stored, and its scope
 must equal the request space and company. Keys, passwords and certificate bytes
@@ -51,8 +138,8 @@ blocked until DPS signing defines one. Certificate validity is therefore not che
   even when no profile exists yet.
 - `GET  /api/spaces/{spaceId}/companies/{companyId}/issuer-profile?issuerCnpj=` (viewer)
 - `POST /api/spaces/{spaceId}/companies/{companyId}/issuer-profile` (operator); optional
-  string fields `environment` and `dpsSeries`. `GET` returns them as `environment` and
-  `dpsSeries` (with `schemaVersion`).
+  string fields `environment` and `dpsSeries` and the schema 4 settings above. `GET` returns
+  them under the same names (with `schemaVersion` and `providerEstablishment`).
 - `GET  /api/spaces/{spaceId}/companies/{companyId}/issuer-readiness?issuerCnpj=` (viewer)
 
 Readiness returns `profileComplete`, `codes`, `officialSchemaVerified: false`,
@@ -62,7 +149,9 @@ Readiness returns `profileComplete`, `codes`, `officialSchemaVerified: false`,
 `invalid_municipal_registration`, `simples_option_missing`, `invalid_simples_option`,
 `simples_apuration_missing`, `invalid_simples_apuration`, `special_regime_missing`,
 `invalid_special_regime`, `issqn_taxation_missing`, `invalid_issqn_taxation`,
-`issqn_details_unsupported`, `special_regime_requires_none`,
+`special_regime_requires_none`, `issqn_immunity_type_missing`,
+`issqn_result_country_missing`, `issqn_suspension_process_missing`,
+`issqn_suspension_type_missing`, `ibscbs_*_missing`,
 `credential_reference_missing`, `invalid_credential_reference`,
 `credential_scope_mismatch`, `company_not_found`, `issuer_company_mismatch`.
 `profileComplete` means only that local facts are present, well formed and
@@ -72,9 +161,10 @@ mutually consistent; it is not an authorization to issue.
 - akaunting-nfse 2b3993e `NfseCompanyFiscalReadiness`, `SpecialTaxRegimePolicy`:
   adapted the value domains and the rules "special regime must be 0 unless ISSQN is
   taxable, not MEI, and not Simples apuration 1", and the explicit apuration for ME/EPP.
-  Not adapted: certificate validity, UF, retention type, ISSQN conditional details
-  (immunity/export/suspension; reported as `issqn_details_unsupported`), item
-  profile/cTribNac validation, IBS/CBS, municipal evidence.
+  Since 0.7.0 also the ISSQN conditional details (immunity/export/suspension) and the
+  IBS/CBS completeness. Not adapted: certificate validity, UF and retention type as
+  readiness requirements (a profile without a retention type takes it per draft), item
+  profile/cTribNac validation, municipal evidence.
 - nfse-php 8c221f6 enums (OptanteSimplesNacional, RegimeApuracaoTributariaSN,
   RegimeEspecialTributacao, TributacaoISSQN) match the stored value domains. The
   library is not a dependency yet: it is not installed here and its contract
@@ -167,4 +257,5 @@ callback must not persist or log it. Sign only with an explicitly verified schem
 ## Known gaps
 - Current official annex, municipality catalog and cTribNac validation.
 - A core/company-scoped secret authority, and certificate validity.
-- ISSQN conditional details (immunity, export, suspension), IBS/CBS.
+- The emit-on-send policy is stored only; the establishment confirmation is not yet used by
+  any municipal incidence rule. PIS/COFINS base, rates and amounts are not modelled.

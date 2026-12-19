@@ -31,6 +31,30 @@ final class FiscalEvidenceService {
     /** environment => tpAmb of the signed cancellation event */
     public const TP_AMB = ['restricted' => '2', 'production' => '1'];
     public const LAYOUT_FILES_CONFIG_KEY = 'librefinance_nfse_layout_files';
+    /**
+     * Core FinanceApi method that renders the workspace's file layout of a kind (here `nfse`, one template for
+     * the XML and the PDF) and writes and links the file (docs/ARTIFACT-PATHS.md).
+     */
+    public const CORE_STORE_METHOD = 'storeModuleFile';
+    /** File layout kind of the core used for the NFS-e XML and the DANFSe PDF. */
+    public const FILE_KIND = 'nfse';
+    /**
+     * Error codes the core's file store reports, passed through as they are; anything else becomes
+     * file_write_failed (the original code is only logged).
+     */
+    public const FILE_ERROR_CODES = ['file_root_not_configured', 'file_root_unavailable', 'file_write_failed',
+        'file_path_conflict', 'invalid_file_values', 'invalid_file_date', 'file_date_required', 'file_name_empty',
+        'invalid_file_template', 'unknown_file_placeholder', 'invalid_file_kind', 'file_empty', 'evidence_too_large',
+        'evidence_unavailable', 'evidence_origin_conflict', 'permission_denied', 'module_disabled',
+        'authentication_required'];
+    /**
+     * Failures known to happen before the core writes anything: only these are retaken by a later write.
+     * Any other recorded failure (file_write_failed above all) may have left a file and reports
+     * `file_write_uncertain` instead of writing a possible duplicate.
+     */
+    public const PRE_WRITE_FILE_ERRORS = ['file_root_not_configured', 'file_root_unavailable', 'invalid_file_values',
+        'invalid_file_date', 'file_date_required', 'file_name_empty', 'unknown_file_placeholder', 'file_empty',
+        'evidence_too_large', 'permission_denied', 'module_disabled', 'core_file_store_unsupported'];
     public const REASON_CODES = ['1', '2', '9'];
     public const CANCEL_SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
     public const CANCEL_AMBIGUOUS = ['signing', 'submitting', 'uncertain'];
@@ -45,9 +69,10 @@ final class FiscalEvidenceService {
      * @param object $finance requireModule(), requireCompanyCnpj()
      * @param object $session getUser()?->getUID()
      * @param bool $layoutFiles server-owned opt-in (default off): also save each newly retrieved NFS-e XML and
-     *        printable PDF in Nextcloud Files, where the workspace's NFS-e file layout says, through
-     *        $finance->storeModuleFile(). Documents of both environments use the same layout: restricted-environment
-     *        documents have no fiscal validity, so the folder must be one meant for that.
+     *        printable PDF in Nextcloud Files through $finance->storeModuleFile(), where the workspace's file
+     *        layout of kind `nfse` says (root folder and the single placeholder template configured in LibreFinance;
+     *        the XML and the PDF differ only by extension). Documents of both environments use the same layout:
+     *        restricted-environment documents have no fiscal validity, so the folder must be one meant for that.
      */
     public function __construct(private object $finance, private FiscalSubmissionRepository $subs,
         private FiscalEvidenceRepository $repo, private FiscalEvidenceGateway $gateway,
@@ -66,6 +91,7 @@ final class FiscalEvidenceService {
             'submission' => $row === null ? null : $this->presentSubmission($row),
             'artifacts' => array_map(fn(array $a): array => $this->presentArtifact($a),
                 $this->repo->listArtifacts($spaceId, $companyId, $draftId)),
+            'files' => $this->files($spaceId, $companyId, $draftId),
             'cancellation' => $cancel === null ? null
                 : $this->presentCancellation($cancel, (string)($row['environment'] ?? 'restricted')),
             'restrictedEvidenceEnabled' => $this->gateway->enabled('restricted'),
@@ -104,6 +130,64 @@ final class FiscalEvidenceService {
             throw new DomainException('artifact_integrity_failed');
         }
         return ['artifact' => $this->presentArtifact($a) + ['contentBase64' => base64_encode($bytes)]];
+    }
+
+    /**
+     * (Re)store the Nextcloud files of an accepted NFS-e whose XML (and PDF) are already preserved: backfill after
+     * the option was enabled, after a failed write or for documents preserved before. Operator only, no wire.
+     * Idempotent: an artifact whose file is stored is never written again (`already_stored`). The latest artifact
+     * of each kind is used.
+     * @return array<string,mixed>
+     */
+    public function storeFiles(int $spaceId, int $companyId, int $draftId): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $draft = $this->subs->draft($spaceId, $companyId, $draftId);
+        if ($draft === null) {
+            throw new DomainException('draft_not_found');
+        }
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, (string)$draft['issuer_cnpj']);
+        $uid = $this->uid();
+        if (!$this->layoutFiles) {
+            throw new DomainException('artifact_files_disabled');
+        }
+        if (!method_exists($this->finance, self::CORE_STORE_METHOD)) {
+            throw new DomainException('core_file_store_unsupported');
+        }
+        $row = $this->subs->find($spaceId, $companyId, $draftId);
+        if ($row === null) {
+            throw new DomainException('submission_not_found');
+        }
+        if ((string)$row['status'] !== 'accepted' || $row['access_key'] === null) {
+            throw new DomainException('submission_not_accepted');
+        }
+        $xmlArtifact = $this->repo->latestArtifact((int)$row['id'], 'nfse_xml');
+        if ($xmlArtifact === null) {
+            // Retrieve the document first (consult-fiscal-evidence): files are only written from preserved evidence.
+            throw new DomainException('evidence_not_retrieved');
+        }
+        $xml = $this->verifiedBytes($xmlArtifact);
+        $facts = ['issued' => (string)($row['issued_at'] ?? ''), 'number' => (string)($row['nfse_number'] ?? ''),
+            'key' => (string)$row['access_key'], 'xml' => $xml];
+        $results = [];
+        foreach (['nfse_xml' => $xmlArtifact, 'danfse_pdf' => $this->repo->latestArtifact((int)$row['id'], 'danfse_pdf')]
+            as $kind => $artifact) {
+            $results[$kind] = $artifact === null ? 'not_retrieved'
+                : $this->storeArtifactFile($row, (int)$artifact['id'], $kind,
+                    $kind === 'nfse_xml' ? $xml : $this->verifiedBytes($artifact), $facts, $uid);
+        }
+        $this->logger->info('librefinance_nfse artifact files backfill', ['app' => 'librefinance_nfse',
+            'event' => 'fiscal_artifact_files', 'uid' => $uid, 'spaceId' => $spaceId, 'submissionId' => (int)$row['id'],
+            'results' => $results]);
+        return ['results' => $results, 'files' => $this->files($spaceId, $companyId, $draftId)];
+    }
+
+    /** @param array<string,mixed> $a */
+    private function verifiedBytes(array $a): string {
+        $bytes = base64_decode((string)$a['content_b64'], true);
+        if ($bytes === false || hash('sha256', $bytes) !== (string)$a['sha256'] || strlen($bytes) !== (int)$a['size_bytes']) {
+            throw new DomainException('artifact_integrity_failed');
+        }
+        return $bytes;
     }
 
     /**
@@ -286,9 +370,9 @@ final class FiscalEvidenceService {
         $changed = false;
         $artifacts = [];
         $mismatch = false;
-        /** @var list<array{kind:string,ext:string,content:string}> $newFiles */
+        /** @var list<array{kind:string,artifactId:int,content:string}> $newFiles */
         $newFiles = [];
-        $fileValues = [];
+        $fileFacts = [];
 
         if ($outcome === 'accepted' && $out['receipt'] !== null) {
             $receipt = $out['receipt'];
@@ -310,21 +394,22 @@ final class FiscalEvidenceService {
                 $mismatch = true;
             } else {
                 if ($xml !== '') {
-                    $artifacts[] = $this->storeArtifact($row, 'nfse_xml', 'application/xml', $xml, $identity, 'consult', $uid,
+                    $artifactId = $this->storeArtifact($row, 'nfse_xml', 'application/xml', $xml, $identity, 'consult', $uid,
                         $created);
+                    $artifacts[] = $artifactId;
                     if ($created) {
-                        $newFiles[] = ['kind' => 'nfse_xml', 'ext' => 'xml', 'content' => $xml];
+                        $newFiles[] = ['kind' => 'nfse_xml', 'artifactId' => $artifactId, 'content' => $xml];
                     }
                 }
                 if (is_string($out['danfse'] ?? null) && $out['danfse'] !== '') {
-                    $artifacts[] = $this->storeArtifact($row, 'danfse_pdf', 'application/pdf', $out['danfse'], $identity, 'consult', $uid,
-                        $created);
+                    $artifactId = $this->storeArtifact($row, 'danfse_pdf', 'application/pdf', $out['danfse'], $identity,
+                        'consult', $uid, $created);
+                    $artifacts[] = $artifactId;
                     if ($created) {
-                        $newFiles[] = ['kind' => 'danfse_pdf', 'ext' => 'pdf', 'content' => $out['danfse']];
+                        $newFiles[] = ['kind' => 'danfse_pdf', 'artifactId' => $artifactId, 'content' => $out['danfse']];
                     }
                 }
-                $fileValues = ['date' => substr($issued, 0, 10), 'nfse_number' => $number, 'chave_acesso' => $key,
-                    'cnpj' => (string)$row['issuer_cnpj']];
+                $fileFacts = ['issued' => $issued, 'number' => $number, 'key' => $key, 'xml' => $xml];
                 if ($status !== 'accepted') {
                     $r = $this->finalizeSubmission($row, 'accepted', ['access_key' => $key, 'nfse_number' => $number,
                         'issued_at' => $issued, 'error_code' => null], $observed, self::DOC_CONSULTABLE, $out, $uid);
@@ -379,7 +464,8 @@ final class FiscalEvidenceService {
         }
         $files = [];
         foreach ($newFiles as $file) {
-            $files[$file['kind']] = $this->saveLayoutFile($row, $fileValues, $file['ext'], $file['content']);
+            $files[$file['kind']] = $this->storeArtifactFile($row, $file['artifactId'], $file['kind'], $file['content'],
+                $fileFacts, $uid);
         }
         return ['consulted' => true, 'outcome' => (string)$out['outcome'], 'code' => $out['code'] ?? null,
             'stateChanged' => $changed, 'note' => $note, 'artifactIds' => $artifacts, 'layoutFiles' => $files,
@@ -574,33 +660,124 @@ final class FiscalEvidenceService {
     }
 
     /**
-     * Save one newly retrieved document in Nextcloud Files (opt-in, see the constructor). The fiscal evidence is
-     * already preserved in the database, so a file that cannot be written never fails the consultation: the
-     * outcome code is reported instead (`skipped` while the opt-in is off; `file_root_not_configured` while
-     * nobody chose the NFS-e folder).
+     * Save one preserved document (nfse_xml / danfse_pdf artifact) in Nextcloud Files through the core
+     * (opt-in, see the constructor): FinanceApi::storeModuleFile($spaceId, 'librefinance_nfse', 'nfse',
+     * 'draft:<draftId>', $values, 'xml'|'pdf', $content) renders the workspace's `nfse` file layout with the
+     * values (NfseFileValues), writes the file as the signed-in person and links it as evidence of the draft.
+     * The outcome is recorded in lfn_artifact_files. The fiscal evidence is already preserved in the database, so
+     * a file that cannot be written never fails the caller: the outcome code is returned (`skipped` while the
+     * opt-in is off, `already_stored` when this artifact has its file, `file_write_in_progress` while another
+     * write holds a fresh claim, `file_root_not_configured` while nobody chose the NFS-e folder, another core code
+     * of FILE_ERROR_CODES, else `file_write_failed`; `file_write_uncertain` for a recorded failure that may have
+     * written a file). Idempotent per artifact: a stored artifact is never written again. Once the core call
+     * returned, the result is `stored` even when recording it fails (logged as `file_stored_unrecorded`).
      *
-     * @param array<string,mixed> $row @param array<string,string> $values
+     * @param array<string,mixed> $row submission
+     * @param array{issued:string,number:string,key:string,xml:string} $facts placeholder sources
      */
-    private function saveLayoutFile(array $row, array $values, string $extension, string $content): string {
+    private function storeArtifactFile(array $row, int $artifactId, string $kind, string $content, array $facts,
+        string $uid): string {
         if (!$this->layoutFiles) {
             return 'skipped';
         }
-        if (preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/D', (string)($values['date'] ?? '')) !== 1) {
-            return 'invalid_file_date';
+        $ext = NfseFileValues::KINDS[$kind] ?? null;
+        if ($ext === null) {
+            return 'invalid_file_kind';
+        }
+        if (!method_exists($this->finance, self::CORE_STORE_METHOD)) {
+            $this->logFile($row, 'core_file_store_unsupported');
+            return 'core_file_store_unsupported';
         }
         try {
-            $this->finance->storeModuleFile((int)$row['space_id'], DraftService::MODULE, 'nfse',
-                'draft:' . (int)$row['draft_id'], $values, $extension, $content);
-            return 'stored';
-        } catch (DomainException $e) {
-            $code = preg_match('/^[a-z_]{1,80}$/D', $e->getMessage()) === 1 ? $e->getMessage() : 'file_write_failed';
+            $claim = $this->repo->claimArtifactFile(['space_id' => (int)$row['space_id'],
+                'company_id' => (int)$row['company_id'], 'draft_id' => (int)$row['draft_id'],
+                'submission_id' => (int)$row['id'], 'artifact_id' => $artifactId, 'kind' => $kind], $uid,
+                self::PRE_WRITE_FILE_ERRORS);
+            if ($claim === null) {
+                return match ($this->repo->artifactFile($artifactId)['status'] ?? null) {
+                    'stored' => 'already_stored',
+                    'failed' => 'file_write_uncertain',
+                    default => 'file_write_in_progress',
+                };
+            }
         } catch (\Throwable) {
-            $code = 'file_write_failed';
+            $this->logFile($row, 'file_claim_failed');
+            return 'file_claim_failed';
         }
-        $this->logger->warning('librefinance_nfse layout file not saved', ['app' => 'librefinance_nfse',
-            'event' => 'fiscal_layout_file', 'spaceId' => (int)$row['space_id'], 'submissionId' => (int)$row['id'],
-            'code' => $code]);
+        $attempt = (int)$claim['attempts'];
+        $raw = null;
+        try {
+            $values = NfseFileValues::of($row, $facts['issued'], $facts['number'], $facts['key'], $facts['xml']);
+            $stored = $this->finance->{self::CORE_STORE_METHOD}((int)$row['space_id'], DraftService::MODULE,
+                self::FILE_KIND, 'draft:' . (int)$row['draft_id'], $values, $ext, $content);
+        } catch (DomainException $e) {
+            $raw = $e->getMessage();
+            $code = in_array($raw, self::FILE_ERROR_CODES, true) ? $raw : 'file_write_failed';
+            return $this->failArtifactFile($row, $claim, $attempt, $code, $raw);
+        } catch (\Throwable) {
+            return $this->failArtifactFile($row, $claim, $attempt, 'file_write_failed', null);
+        }
+        // The core wrote the file: from here on nothing may record a failure (a retry would write a duplicate).
+        try {
+            $evidence = is_array($stored['evidence'] ?? null) ? $stored['evidence'] : [];
+            $path = is_string($stored['path'] ?? null) ? $stored['path'] : '';
+            $evidenceId = is_scalar($evidence['evidenceId'] ?? null) ? (string)$evidence['evidenceId'] : null;
+            $recorded = $this->repo->finishArtifactFile((int)$claim['id'], $attempt, 'stored', [
+                'path' => $path === '' || strlen($path) > 4000 ? null : $path,
+                'file_id' => is_int($evidence['fileId'] ?? null) ? $evidence['fileId'] : null,
+                'evidence_id' => $evidenceId !== null && strlen($evidenceId) <= 100 ? $evidenceId : null,
+                'error_code' => null]);
+        } catch (\Throwable) {
+            $recorded = false;
+        }
+        if (!$recorded) {
+            // The claim stays "writing" (or was superseded); never retaken as a failed write. Logged for operators.
+            $this->logFile($row, 'file_stored_unrecorded');
+        }
+        return 'stored';
+    }
+
+    /**
+     * Records a write that failed before or inside the core call. Only codes of PRE_WRITE_FILE_ERRORS are
+     * retried automatically by the backfill; `file_write_failed` may have written a file and is not.
+     * @param array<string,mixed> $row @param array<string,mixed> $claim
+     */
+    private function failArtifactFile(array $row, array $claim, int $attempt, string $code, ?string $raw): string {
+        try {
+            $this->repo->finishArtifactFile((int)$claim['id'], $attempt, 'failed', ['error_code' => $code]);
+        } catch (\Throwable) {
+            // The claim goes stale and may be taken over later; the code is still reported.
+        }
+        $this->logFile($row, $code, $raw !== $code && is_string($raw) && preg_match('/^[a-z_]{1,80}$/D', $raw) === 1
+            ? $raw : null);
         return $code;
+    }
+
+    /** @param array<string,mixed> $row */
+    private function logFile(array $row, string $code, ?string $coreCode = null): void {
+        $this->logger->warning('librefinance_nfse artifact file not saved', ['app' => 'librefinance_nfse',
+            'event' => 'fiscal_artifact_file', 'spaceId' => (int)$row['space_id'], 'submissionId' => (int)$row['id'],
+            'code' => $code, 'coreCode' => $coreCode]);
+    }
+
+    /**
+     * Files of a draft's artifacts written to Nextcloud. The path is shown to operators only (it may carry the
+     * customer name); viewers see the status.
+     * @return list<array<string,mixed>>
+     */
+    private function files(int $spaceId, int $companyId, int $draftId): array {
+        try {
+            $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+            $operator = true;
+        } catch (DomainException) {
+            $operator = false;
+        }
+        return array_map(static fn(array $f): array => ['id' => (int)$f['id'], 'artifactId' => (int)$f['artifact_id'],
+            'submissionId' => (int)$f['submission_id'], 'kind' => (string)$f['kind'], 'status' => (string)$f['status'],
+            'path' => $operator ? $f['path'] : null,
+            'fileId' => $f['file_id'] === null ? null : (int)$f['file_id'],
+            'errorCode' => $f['error_code'], 'attempts' => (int)$f['attempts'], 'updatedAt' => (int)$f['updated_at']],
+            $this->repo->listArtifactFiles($spaceId, $companyId, $draftId));
     }
 
     /**
@@ -631,7 +808,8 @@ final class FiscalEvidenceService {
         $previous = libxml_use_internal_errors(true);
         try {
             $doc = new \DOMDocument();
-            if (preg_match('/<!DOCTYPE/i', $xml) === 1 || !$doc->loadXML($xml, LIBXML_NONET)) {
+            if (preg_match('/<!DOCTYPE/i', $xml) === 1 || !$doc->loadXML($xml, LIBXML_NONET)
+                || $doc->doctype !== null) {
                 return -1;
             }
             $n = (new \DOMXPath($doc))->query('//*[local-name()="infDPS"]/@Id')->item(0);

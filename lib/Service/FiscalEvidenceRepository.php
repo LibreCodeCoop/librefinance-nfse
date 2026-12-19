@@ -19,6 +19,12 @@ use OCP\IDBConnection;
 final class FiscalEvidenceRepository {
     public const ARTIFACTS = 'lfn_fiscal_artifacts';
     public const CANCELLATIONS = 'lfn_fiscal_cancellations';
+    public const ARTIFACT_FILES = 'lfn_artifact_files';
+    /**
+     * A "writing" claim older than this may be taken over (the writer died mid-way). Above Nextcloud's 3600 s
+     * request limit, so a live writer is never superseded.
+     */
+    public const FILE_CLAIM_STALE_AFTER = 3900;
 
     public function __construct(private IDBConnection $db) {}
 
@@ -105,6 +111,104 @@ final class FiscalEvidenceRepository {
             ->where($q->expr()->eq('submission_id', $q->createNamedParameter($submissionId, IQueryBuilder::PARAM_INT)))
             ->andWhere($q->expr()->eq('kind', $q->createNamedParameter($kind)))->setMaxResults(1);
         return $q->executeQuery()->fetchOne() !== false;
+    }
+
+    /** Latest artifact of a kind of the submission, with its content. @return array<string,mixed>|null */
+    public function latestArtifact(int $submissionId, string $kind): ?array {
+        $q = $this->db->getQueryBuilder();
+        $q->select('*')->from(self::ARTIFACTS)
+            ->where($q->expr()->eq('submission_id', $q->createNamedParameter($submissionId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('kind', $q->createNamedParameter($kind)))
+            ->orderBy('id', 'DESC')->setMaxResults(1);
+        return $q->executeQuery()->fetchAssociative() ?: null;
+    }
+
+    // ------------------------------------------------------------ files in Nextcloud (core nfse file layout)
+
+    /** @return array<string,mixed>|null */
+    public function artifactFile(int $artifactId): ?array {
+        $q = $this->db->getQueryBuilder();
+        $q->select('*')->from(self::ARTIFACT_FILES)
+            ->where($q->expr()->eq('artifact_id', $q->createNamedParameter($artifactId, IQueryBuilder::PARAM_INT)));
+        return $q->executeQuery()->fetchAssociative() ?: null;
+    }
+
+    /** @return list<array<string,mixed>> */
+    public function listArtifactFiles(int $spaceId, int $companyId, int $draftId): array {
+        $q = $this->db->getQueryBuilder();
+        $q->select('*')->from(self::ARTIFACT_FILES);
+        $this->scope($q, $spaceId, $companyId, $draftId);
+        $q->orderBy('id', 'ASC');
+        return array_values($q->executeQuery()->fetchAll());
+    }
+
+    /**
+     * Claim the write of one artifact's file: a new row, a failed row whose error_code is in $retryable, or a
+     * stale "writing" row becomes "writing" (compare-and-set on status, attempts and updated_at). Null when the
+     * file is already stored, another writer holds a fresh claim, or the failure may have written a file.
+     * @param array{space_id:int,company_id:int,draft_id:int,submission_id:int,artifact_id:int,kind:string} $a
+     * @param list<string> $retryable failure codes known to happen before anything is written
+     * @return array<string,mixed>|null the claimed row
+     */
+    public function claimArtifactFile(array $a, string $uid, array $retryable = []): ?array {
+        $i = IQueryBuilder::PARAM_INT;
+        $now = time();
+        $row = $this->artifactFile((int)$a['artifact_id']);
+        if ($row === null) {
+            $q = $this->db->getQueryBuilder();
+            $q->insert(self::ARTIFACT_FILES)->values([
+                'space_id' => $q->createNamedParameter((int)$a['space_id'], $i),
+                'company_id' => $q->createNamedParameter((int)$a['company_id'], $i),
+                'draft_id' => $q->createNamedParameter((int)$a['draft_id'], $i),
+                'submission_id' => $q->createNamedParameter((int)$a['submission_id'], $i),
+                'artifact_id' => $q->createNamedParameter((int)$a['artifact_id'], $i),
+                'kind' => $q->createNamedParameter($a['kind']), 'status' => $q->createNamedParameter('writing'),
+                'attempts' => $q->createNamedParameter(1, $i),
+                'created_by' => $q->createNamedParameter($uid), 'created_at' => $q->createNamedParameter($now, $i),
+                'updated_at' => $q->createNamedParameter($now, $i)]);
+            try {
+                $q->executeStatement();
+            } catch (\OCP\DB\Exception $e) {
+                if ($e->getReason() !== \OCP\DB\Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION) {
+                    throw $e;
+                }
+                return null; // a concurrent writer claimed it first
+            }
+            return $this->artifactFile((int)$a['artifact_id']);
+        }
+        $status = (string)$row['status'];
+        if ($status === 'stored'
+            || ($status === 'failed' && !in_array((string)($row['error_code'] ?? ''), $retryable, true))
+            || ($status === 'writing' && $now - (int)$row['updated_at'] < self::FILE_CLAIM_STALE_AFTER)) {
+            return null;
+        }
+        $q = $this->db->getQueryBuilder();
+        $q->update(self::ARTIFACT_FILES)->set('status', $q->createNamedParameter('writing'))
+            ->set('error_code', $q->createNamedParameter(null, IQueryBuilder::PARAM_NULL))
+            ->set('attempts', $q->createNamedParameter((int)$row['attempts'] + 1, $i))
+            ->set('created_by', $q->createNamedParameter($uid))->set('updated_at', $q->createNamedParameter($now, $i))
+            ->where($q->expr()->eq('id', $q->createNamedParameter((int)$row['id'], $i)))
+            ->andWhere($q->expr()->eq('status', $q->createNamedParameter($status)))
+            ->andWhere($q->expr()->eq('attempts', $q->createNamedParameter((int)$row['attempts'], $i)))
+            ->andWhere($q->expr()->eq('updated_at', $q->createNamedParameter((int)$row['updated_at'], $i)));
+        return $q->executeStatement() === 1 ? $this->artifactFile((int)$a['artifact_id']) : null;
+    }
+
+    /**
+     * Outcome of a claimed write (fenced by the claim's attempt): stored with path/file/evidence, or failed with
+     * a code. @param array<string,int|string|null> $fields
+     */
+    public function finishArtifactFile(int $id, int $attempts, string $status, array $fields): bool {
+        $q = $this->db->getQueryBuilder();
+        $q->update(self::ARTIFACT_FILES)->set('status', $q->createNamedParameter($status))
+            ->set('updated_at', $q->createNamedParameter(time(), IQueryBuilder::PARAM_INT));
+        foreach ($fields as $column => $value) {
+            $q->set($column, $q->createNamedParameter($value, self::typeOf($value)));
+        }
+        $q->where($q->expr()->eq('id', $q->createNamedParameter($id, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('attempts', $q->createNamedParameter($attempts, IQueryBuilder::PARAM_INT)))
+            ->andWhere($q->expr()->eq('status', $q->createNamedParameter('writing')));
+        return $q->executeStatement() === 1;
     }
 
     /** @return array<string,mixed>|null */

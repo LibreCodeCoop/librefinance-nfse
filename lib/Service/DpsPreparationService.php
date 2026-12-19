@@ -23,6 +23,9 @@ use OCP\IDBConnection;
  * No tax or recipient fact is inferred: every one must be supplied explicitly.
  * Company settings of the issuer profile (provider contact, ISSQN details, tpRetISSQN,
  * PIS/COFINS, IBS/CBS when enabled) take precedence over request facts.
+ * Approximate taxes (totTrib): explicit request facts are used as given; when the request omits
+ * them, the company's approximate tax source governing the national service code, Simples option
+ * and competence is used (ApproximateTaxSourceService); with neither, nothing is filled in.
  */
 final class DpsPreparationService {
     /** environment => [tpAmb, schema release, earliest fiscal date for that release] */
@@ -38,7 +41,7 @@ final class DpsPreparationService {
     private ?DpsData $lastDps = null;
 
     public function __construct(private FinanceApi $finance, private IDBConnection $db,
-        private IssuerProfileService $profiles) {}
+        private IssuerProfileService $profiles, private ApproximateTaxSourceService $approximateSources) {}
 
     /**
      * Same validation as prepare(), additionally handing the validated DpsData
@@ -134,8 +137,10 @@ final class DpsPreparationService {
         }
 
         $dps = null;
+        $approximate = null;
         if ($profile !== null) {
-            [$factCodes, $dps] = $this->buildData($draft, $profile, $facts, $env, $reservedDpsNumber);
+            [$factCodes, $dps, $approximate] = $this->buildData($spaceId, $companyId, $draft, $profile, $facts, $env,
+                $reservedDpsNumber);
             $codes = array_merge($codes, $factCodes);
         }
         $codes = array_values(array_unique($codes));
@@ -162,6 +167,8 @@ final class DpsPreparationService {
                 'environment' => $environment, 'schemaRelease' => $schemaRelease, 'fiscalDate' => $fiscalDate],
             'xml' => $xml,
             'xmlSha256' => hash('sha256', $xml),
+            // Non-secret provenance of the totTrib percentages (request facts, a configured source or none).
+            'approximateTaxes' => $approximate,
             'unsigned' => true,
             // Placeholder only: nothing was reserved; emission must reserve the real number.
             'previewIdentifier' => ['reserved' => false, 'serie' => $dps->serie, 'numeroDps' => $dps->numeroDps],
@@ -273,9 +280,10 @@ final class DpsPreparationService {
     /**
      * @param array<string,mixed> $draft @param array<string,mixed> $profile
      * @param array<string,mixed> $facts @param array{0:int,1:string,2:string}|null $env
-     * @return array{0:list<string>,1:?DpsData}
+     * @return array{0:list<string>,1:?DpsData,2:?array<string,mixed>}
      */
-    private function buildData(array $draft, array $profile, array $facts, ?array $env, string $dpsNumber = ''): array {
+    private function buildData(int $spaceId, int $companyId, array $draft, array $profile, array $facts, ?array $env,
+        string $dpsNumber = ''): array {
         $codes = [];
         $nationalCode = self::str($facts['nationalTaxCode'] ?? null);
         if (!preg_match('/^[0-9]{6}$/D', $nationalCode)) {
@@ -392,17 +400,33 @@ final class DpsPreparationService {
             }
         }
 
-        $tot = is_array($facts['approximateTaxes'] ?? null) ? $facts['approximateTaxes'] : [];
         $totals = [];
-        foreach (['federal', 'state', 'municipal'] as $key) {
-            $totals[$key] = self::str($tot[$key] ?? null);
-            if ($totals[$key] !== '' && !preg_match('/^(?:0|[1-9][0-9]?)(?:\.[0-9]{2})?$/D', $totals[$key])) {
-                $codes[] = 'approximate_taxes_invalid';
+        if (($facts['approximateTaxes'] ?? null) !== null) {
+            // Explicit request facts keep precedence, validated as before.
+            $tot = is_array($facts['approximateTaxes']) ? $facts['approximateTaxes'] : [];
+            foreach (['federal', 'state', 'municipal'] as $key) {
+                $totals[$key] = self::str($tot[$key] ?? null);
+                if ($totals[$key] !== '' && !preg_match('/^(?:0|[1-9][0-9]?)(?:\.[0-9]{2})?$/D', $totals[$key])) {
+                    $codes[] = 'approximate_taxes_invalid';
+                }
             }
+            $approximate = ['origin' => 'request_facts', 'status' => null, 'reason' => null, 'source' => null];
+        } else {
+            // akaunting-nfse InvoiceFederalPayloadResolver: the source of the fiscal operation (company,
+            // cTribNac, Simples option, competence). No source leaves the three values empty, as before.
+            $option = in_array((string)($profile['simplesOption'] ?? ''), ApproximateTaxSourceService::SIMPLES_OPTIONS, true)
+                ? (int)$profile['simplesOption'] : null;
+            $resolved = $this->approximateSources->resolve($spaceId, $companyId, $nationalCode, $option,
+                (string)$draft['competence']);
+            $totals = ['federal' => $resolved['federal'], 'state' => $resolved['state'],
+                'municipal' => $resolved['municipal']];
+            $approximate = ['origin' => $resolved['source'] === null ? 'none' : 'configured_source',
+                'status' => $resolved['status'], 'reason' => $resolved['reason'], 'source' => $resolved['source']];
         }
+        $approximate += $totals;
 
         if ($codes !== [] || $env === null) {
-            return [$codes, null];
+            return [$codes, null, null];
         }
         $amount = (int)$draft['amount_minor'];
         $value = intdiv($amount, 100) . '.' . str_pad((string)($amount % 100), 2, '0', STR_PAD_LEFT);
@@ -471,6 +495,6 @@ final class DpsPreparationService {
             codigoNbs: $nbs,
             regimeApuracaoSimplesNacional: $apuration === null ? null : (int)$apuration,
         );
-        return [[], $dps];
+        return [[], $dps, $approximate];
     }
 }

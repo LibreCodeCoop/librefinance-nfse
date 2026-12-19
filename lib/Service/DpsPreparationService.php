@@ -28,7 +28,7 @@ final class DpsPreparationService {
         'production' => [1, '20260209', '2026-02-09'],
         'restricted' => [2, '20261020', '2026-10-20'],
     ];
-    public const REQUIRED_EXTENSIONS = ['dom', 'libxml', 'mbstring', 'openssl', 'soap'];
+    public const REQUIRED_EXTENSIONS = ['dom', 'libxml', 'mbstring', 'openssl'];
     public const EMISSION_BLOCKERS = ['signing_not_implemented', 'dps_number_not_reserved',
         'credential_binding_unresolved', 'official_schema_unverified',
         'municipality_catalog_unverified', 'service_catalog_unverified'];

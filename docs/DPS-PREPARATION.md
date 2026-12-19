@@ -18,9 +18,10 @@ There is no UI for it.
 - Library: `librecodeoop/nfse-php` pinned to revision
   `107b0971122c6d7dc293bf865b275b2607d4c619` (AGPL-3.0-or-later, same as this
   app) through `composer.json`/`composer.lock`. Do not edit these files.
-- PHP >= 8.3 with extensions `dom`, `libxml`, `mbstring`, `openssl`, `soap`
-  (advertised in `appinfo/info.xml`; PHP 8.3 and 8.5 with SOAP were verified by
-  the coordinator).
+- PHP >= 8.3 with extensions `dom`, `libxml`, `mbstring`, `openssl`
+  (advertised in `appinfo/info.xml`). `soap` is not required: neither this app
+  nor the pinned library calls SOAP (the national NFS-e API is REST/JSON), and
+  official Nextcloud PHP 8.5 images ship without it.
 - Install the packaged runtime with
   `composer install --no-dev --no-plugins --no-scripts`. `vendor/` is not
   committed. The service loads the app's own `vendor/autoload.php` lazily; when
@@ -81,7 +82,7 @@ bind to `binding.draftRequestHash` and `issuerProfileRevision`.
 ## Runtime prerequisites: app-wide gate and runtime check
 
 `appinfo/info.xml` declares the required PHP extensions (`dom`, `libxml`,
-`mbstring`, `openssl`, `soap`) for the whole app, because the pinned library's
+`mbstring`, `openssl`) for the whole app, because the pinned library's
 Composer platform check demands them at install time. The `503` codes are a
 second, request-time check for a runtime that no longer matches that gate
 (missing or unpacked `vendor/`, or a different PHP binary or ini for the web

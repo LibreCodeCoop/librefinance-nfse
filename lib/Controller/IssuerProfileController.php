@@ -35,7 +35,7 @@ final class IssuerProfileController extends Controller {
         string $serviceCode, string $simplesOption, string $specialRegime, string $issqnTaxation,
         string $credentialRef, ?string $simplesApuration = null,
         ?string $municipalRegistration = null): JSONResponse {
-        // Raw values: only strings are accepted (absent or null means the default), never coerced.
+        // Raw values: only strings are accepted (absent or null keeps the latest revision's value, else the default), never coerced.
         $environment = $this->request->getParam('environment');
         $dpsSeries = $this->request->getParam('dpsSeries');
         return $this->respond(function () use ($spaceId, $companyId, $issuerCnpj, $municipalityCode, $serviceCode,

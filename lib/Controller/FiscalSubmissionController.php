@@ -14,7 +14,8 @@ use OCP\IRequest;
 
 /**
  * API-only. Each SEFIN environment (restricted, production) has its own server-owned opt-in,
- * default off; production also requires an explicit production authorization per request.
+ * default off; a production submission also requires an explicit production authorization per
+ * request (read-only consultation and numbering sync need only the opt-in).
  */
 final class FiscalSubmissionController extends Controller {
     public function __construct(string $appName, IRequest $request, private FiscalSubmissionService $submissions) {

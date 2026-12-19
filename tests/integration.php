@@ -175,11 +175,10 @@ $t->checkModule('restricted DPS prepared unsigned and offline',$a,$app,'POST',$p
         && array_key_exists('authorizationStatus',$v) && $v['authorizationStatus']===null
         && ($v['officialSchemaVerified']??true)===false && ($v['eligibleToEmit']??true)===false
         && ($v['emissionAvailable']??true)===false && !str_contains(json_encode($v),'nc-secret'));
-$t->checkModule('production DPS prepared with explicit release',$a,$app,'POST',$prep,
-    array_replace($req,['environment'=>'production','schemaRelease'=>'20260209']),200,
-    static fn(array $v):bool=>($v['prepared']??null)===true
-        && str_contains((string)($v['xml']??''),'<tpAmb>1</tpAmb>')
-        && ($v['binding']['schemaRelease']??null)==='20260209');
+$t->checkModule('production preparation refused for a restricted profile',$a,$app,'POST',$prep,
+    array_replace($req,['environment'=>'production','schemaRelease'=>'20260209']),422,
+    static fn(array $v):bool=>($v['error']??null)==='environment_profile_mismatch'
+        && in_array('environment_profile_mismatch',$v['codes']??[],true) && !isset($v['xml']));
 $t->checkModule('environment and release mismatch refused',$a,$app,'POST',$prep,
     array_replace($req,['environment'=>'production']),422,
     static fn(array $v):bool=>($v['error']??null)==='environment_release_mismatch' && !isset($v['xml']));
@@ -740,7 +739,8 @@ PHP;
             catch(\DomainException $e){$exhausted=$e->getMessage()==='dps_number_exhausted';}
             $sexpect('a reservation past the storable DPS number is refused',$exhausted&&$repo->find($sp1,1,904)===null);
             $apc=\OCP\Server::get(\OCP\IAppConfig::class);$ycnpj='22333444000155';
-            $ykey='dps_next_number.restricted.'.$ycnpj;$apc->deleteKey('librefinance_nfse',$ykey);
+            $ykey='dps_next_number.restricted.'.$ycnpj;
+            foreach(['','.00001','.00002'] as $sfx){$apc->deleteKey('librefinance_nfse',$ykey.$sfx);}
             $yrepo=new $rcls($db,['restricted'=>[$ycnpj=>40]],$apc);
             $y0=$yrepo->nextNumber('restricted',$ycnpj);
             $yrepo->raiseSyncedFloor('restricted',$ycnpj,90);$yrepo->raiseSyncedFloor('restricted',$ycnpj,60);
@@ -748,7 +748,36 @@ PHP;
             $sexpect('synchronized floor only rises and combines with the administrator floor',
                 $y0===40&&$yrepo->nextNumber('restricted',$ycnpj)===90&&$yrepo->nextNumber('production',$ycnpj)===1
                 &&(new $rcls($db,[],$apc))->nextNumber('restricted',$ycnpj)===90);
-            $apc->deleteKey('librefinance_nfse',$ykey);
+            // Floors are per environment + CNPJ + series; the key without series is the legacy 00001 floor.
+            $ykeys=[$ykey,$ykey.'.00001',$ykey.'.00002'];
+            foreach($ykeys as $k){$apc->deleteKey('librefinance_nfse',$k);}
+            $yrepo->raiseSyncedFloor('restricted',$ycnpj,70,'00002');
+            $sexpect('a floor learned in one series does not affect another',
+                $yrepo->nextNumber('restricted',$ycnpj,'00002')===70&&$yrepo->nextNumber('restricted',$ycnpj)===40
+                &&$yrepo->syncedFloor('restricted',$ycnpj)===1);
+            $yrepo->raiseSyncedFloor('restricted',$ycnpj,80);
+            $yrepo->setLastIssued('restricted',$ycnpj,4,'00002');
+            $sexpect('setting the last issued number of one series never lowers another',
+                $yrepo->nextNumber('restricted',$ycnpj,'00002')===5&&$yrepo->nextNumber('restricted',$ycnpj)===80
+                &&$apc->getValueInt('librefinance_nfse',$ykey.'.00002',0)===5);
+            foreach($ykeys as $k){$apc->deleteKey('librefinance_nfse',$k);}
+            $apc->setValueInt('librefinance_nfse',$ykey,120);
+            $sexpect('legacy floor key without series is still honoured for series 00001 only',
+                $yrepo->nextNumber('restricted',$ycnpj)===120&&$yrepo->nextNumber('restricted',$ycnpj,'00001')===120
+                &&$yrepo->nextNumber('restricted',$ycnpj,'00002')===1);
+            $yrepo->raiseSyncedFloor('restricted',$ycnpj,100);
+            $sexpect('a lower learned floor never undercuts the legacy key',
+                $yrepo->nextNumber('restricted',$ycnpj)===120&&$apc->getValueInt('librefinance_nfse',$ykey.'.00001',0)===0);
+            $yrepo->setLastIssued('restricted',$ycnpj,0);
+            $sexpect('clearing series 00001 deletes the legacy and the per-series keys',
+                $yrepo->nextNumber('restricted',$ycnpj)===40
+                &&$apc->getValueInt('librefinance_nfse',$ykey,0)===0&&$apc->getValueInt('librefinance_nfse',$ykey.'.00001',0)===0);
+            $zrepo=new $rcls($db,['restricted'=>[$ycnpj=>['00002'=>15,'2'=>99,'50000'=>99,'00003'=>'9']]],$apc);
+            $sexpect('system value by series applies to that series only (plain number stays series 00001)',
+                $zrepo->nextNumberFloor('restricted',$ycnpj,'00002')===15&&$zrepo->nextNumberFloor('restricted',$ycnpj)===1
+                &&$zrepo->nextNumberFloor('restricted',$ycnpj,'00003')===1&&$zrepo->nextNumberFloor('restricted',$ycnpj,'50000')===1
+                &&$yrepo->nextNumberFloor('restricted',$ycnpj,'00002')===1);
+            foreach($ykeys as $k){$apc->deleteKey('librefinance_nfse',$k);}
             $sexpect('another scope cannot read a reservation',$repo->find($sp2,1,1)===null&&$repo->find($sp1,2,1)===null
                 &&(int)($repo->find($sp2,2,1)['id']??0)===(int)$r2['id']);
             // Fenced claim and stale claimant
@@ -984,6 +1013,20 @@ PHP;
             &&($v['profile']['revision']??null)===6);
     $t->checkModule('padded series replays the same revision',$a,$app,'POST',$ip,array_replace($prodProfile,['dpsSeries'=>'00042']),200,
         static fn(array $v):bool=>($v['replayed']??null)===true&&($v['revision']??null)===6);
+    $prodNoEnv=$prodProfile;unset($prodNoEnv['environment'],$prodNoEnv['dpsSeries']);
+    $t->checkModule('re-saving without environment and series keeps them (replay)',$a,$app,'POST',$ip,$prodNoEnv,200,
+        static fn(array $v):bool=>($v['replayed']??null)===true&&($v['revision']??null)===6);
+    $t->checkModule('re-saved profile is still production with series 00042',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['environment']??null)==='production'&&($v['profile']['dpsSeries']??null)==='00042'
+            &&($v['profile']['revision']??null)===6);
+    $t->checkModule('production DPS prepared with explicit release for the production profile',$a,$app,'POST',$prep,
+        array_replace($req,['environment'=>'production','schemaRelease'=>'20260209','expectedProfileRevision'=>6]),200,
+        static fn(array $v):bool=>($v['prepared']??null)===true
+            && str_contains((string)($v['xml']??''),'<tpAmb>1</tpAmb>')
+            && ($v['binding']['schemaRelease']??null)==='20260209'&&($v['previewIdentifier']['serie']??null)==='00042');
+    $t->checkModule('restricted preparation refused for the production profile',$a,$app,'POST',$prep,
+        array_replace($req,['expectedProfileRevision'=>6]),422,
+        static fn(array $v):bool=>($v['error']??null)==='environment_profile_mismatch'&&!isset($v['xml']));
     $psub=$base.'/companies/'.$cid.'/drafts/'.$did.'/submit';
     $pReq=array_replace($req,['environment'=>'production','schemaRelease'=>'20260209','expectedProfileRevision'=>6,
         'authorizeRestrictedSubmission'=>true,'authorizeProductionSubmission'=>true]);
@@ -1064,7 +1107,8 @@ PHP;
             $replay=$psubmit($mkSvc(false,true));
             $sexpect('accepted production submission replays without any POST',($replay['replayed']??null)===true&&$fake->log===[]);
             $t->checkModule('restricted profile restored as revision 7',$a,$app,'POST',$ip,
-                array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-2']),201,
+                array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-2',
+                    'environment'=>'restricted','dpsSeries'=>'00001']),201,
                 static fn(array $v):bool=>($v['revision']??null)===7);
             $sexpect('the same draft revision is never reused in another environment',
                 $scode(static fn()=>$psubmit($mkSvc(true,true),['env'=>'restricted','pauth'=>null,'required'=>'restricted']))==='submission_environment_mismatch'
@@ -1079,7 +1123,8 @@ PHP;
     }else{
         $sexpect('installed service available for the production submission regressions',false);
         $t->checkModule('restricted profile restored as revision 7',$a,$app,'POST',$ip,
-            array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-2']),201,
+            array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-2',
+                'environment'=>'restricted','dpsSeries'=>'00001']),201,
             static fn(array $v):bool=>($v['revision']??null)===7);
     }
     $sexpect('all issue-specific submission assertions executed',$submissionChecks>=30);
@@ -1120,7 +1165,7 @@ PHP;
         static fn(array $v):bool=>($v['error']??null)==='production_submission_disabled'&&!isset($v['cancellation']));
     $t->checkModule('unknown cancellation environment refused',$a,$app,'POST',$ecan,
         array_replace($canReq,['environment'=>'staging']),422,
-        static fn(array $v):bool=>($v['error']??null)==='environment_invalid');
+        static fn(array $v):bool=>($v['error']??null)==='restricted_environment_required');
     $t->checkModule('unknown artifact refused',$a,$app,'GET',$evi.'/99999999',null,404,
         static fn(array $v):bool=>($v['error']??null)==='artifact_not_found');
     $t->checkModule('foreign company cannot read evidence',$a,$app,'GET',
@@ -1404,7 +1449,7 @@ PHP;
         $svcBoth=new $escls($fin,$subRepo,$evRepo,$epmk(true,true),$sess,new \Psr\Log\NullLogger());
         $eexpect('a restricted document is never cancelled in production',
             $cancelCode(['env'=>'production','pauth'=>true,'svc'=>$svcBoth])==='submission_environment_mismatch'
-            &&$cancelCode(['env'=>'staging'])==='environment_invalid'&&$fake->log===[]);
+            &&$cancelCode(['env'=>'staging'])==='restricted_environment_required'&&$fake->log===[]);
         foreach(['string true'=>'true','one'=>1,'null'=>null] as $label=>$value){
             $eexpect('service cancellation authorization literal true only: '.$label,$cancelCode(['auth'=>$value])==='explicit_authorization_required');
         }

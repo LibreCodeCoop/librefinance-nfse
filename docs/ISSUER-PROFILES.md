@@ -22,19 +22,20 @@ Since 0.6.0 two submission facts are part of the revision and of its canonical h
 
 - `environment`: `restricted` (produção restrita, tpAmb 2, DPS layout 1.02, release
   20261208) or `production` (produção, tpAmb 1, DPS layout 1.01, release 20260209).
-  Absent means `restricted`; any other value is refused with `environment_invalid`.
+  Absent keeps the environment of the company's latest revision (`restricted` when there
+  is none); any other value is refused with `environment_invalid`.
 - `dpsSeries`: the DPS series, 1 to 5 digits with a value from 1 to 49999, stored
-  zero-padded to five digits (`42` is stored as `00042`). Absent or empty means
-  `00001`; anything else (including a JSON number) is refused with `dps_series_invalid`.
+  zero-padded to five digits (`42` is stored as `00042`). Absent keeps the series of the
+  company's latest revision (`00001` when there is none); empty means `00001`; anything else (including a JSON number) is refused with `dps_series_invalid`.
 
 Changing either one creates a new revision. Revisions stored before 0.6.0 (schema 2,
 no such columns) read as `restricted` / `00001`, and saving the same facts with those
 defaults replays them instead of creating a new revision. The environment decides
 where submission, consultation, numbering and cancellation go (see
 [SUBMISSION.md](SUBMISSION.md)); production additionally needs the server-owned
-`librefinance_nfse_production_submission` opt-in and an explicit per-request
-authorization. The series is part of the official DPS identity and of the numbering;
-the next-number floors are per environment and CNPJ and apply to the configured series.
+`librefinance_nfse_production_submission` opt-in, and production writes (submission,
+cancellation) also an explicit per-request authorization. The series is part of the official DPS identity and of the numbering;
+the next-number floors are per environment, CNPJ and series.
 
 ## Credential reference
 Only a reference `nc-secret:<spaceId>:<companyId>:<id>` is stored, and its scope

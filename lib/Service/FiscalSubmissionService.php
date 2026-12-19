@@ -86,7 +86,7 @@ final class FiscalSubmissionService {
             throw new DomainException('environment_profile_mismatch');
         }
         if ($env === 'production' && $productionAuthorized !== true) {
-            // Production is only reachable with BOTH the server opt-in and this explicit request flag.
+            // A production submission (a write) needs BOTH the server opt-in and this explicit request flag.
             throw new DomainException('production_authorization_required');
         }
         if (!$this->gateway->enabled($env)) {
@@ -248,11 +248,12 @@ final class FiscalSubmissionService {
         if (!is_int($lastIssued)) {
             throw new DomainException('last_issued_number_invalid');
         }
-        [$env] = $this->numberingScope($spaceId, $companyId, $cnpj);
-        $this->repo->setLastIssued($env, $cnpj, $lastIssued);
+        [$env, $serie] = $this->numberingScope($spaceId, $companyId, $cnpj);
+        $this->repo->setLastIssued($env, $cnpj, $lastIssued, $serie);
         $this->logger->info('librefinance_nfse last issued DPS number set', [
             'app' => 'librefinance_nfse', 'event' => 'fiscal_numbering_manual', 'uid' => $uid,
-            'spaceId' => $spaceId, 'companyId' => $companyId, 'environment' => $env, 'lastIssued' => $lastIssued]);
+            'spaceId' => $spaceId, 'companyId' => $companyId, 'environment' => $env, 'serie' => $serie,
+            'lastIssued' => $lastIssued]);
         return $this->numbering($spaceId, $companyId, $cnpj);
     }
 
@@ -302,12 +303,13 @@ final class FiscalSubmissionService {
         $highest = is_int($out['highestUsed'] ?? null) ? $out['highestUsed'] : null;
         if ($highest !== null) {
             // Only numbers SEFIN confirmed as used move the floor, even after a partial scan.
-            $this->repo->raiseSyncedFloor($env, $cnpj, $highest + 1);
+            $this->repo->raiseSyncedFloor($env, $cnpj, $highest + 1, $serie);
         }
         $next = $this->repo->nextNumber($env, $cnpj, $serie);
         $this->logger->info('librefinance_nfse DPS numbering synchronized', [
             'app' => 'librefinance_nfse', 'event' => 'fiscal_numbering_sync', 'uid' => $uid,
-            'spaceId' => $binding->spaceId, 'companyId' => $binding->companyId, 'environment' => $env, 'start' => $start,
+            'spaceId' => $binding->spaceId, 'companyId' => $binding->companyId, 'environment' => $env, 'serie' => $serie,
+            'start' => $start,
             'highestUsed' => $highest, 'next' => $next, 'checked' => (int)($out['checked'] ?? 0),
             'code' => $out['code'] ?? null,
         ]);

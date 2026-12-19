@@ -31,9 +31,13 @@ boolean `true`; anything else keeps the environment off:
 'librefinance_nfse_production_submission' => true,  // produção (fiscal validity!)
 ```
 
-Production is impossible unless **both** `librefinance_nfse_production_submission`
-is `true` **and** the request carries `authorizeProductionSubmission: true`
-(cancellation: `authorizeProductionCancellation: true`).
+Production **writes** (DPS submission and cancellation) need **both**
+`librefinance_nfse_production_submission` set to `true` **and** the explicit
+per-request production authorization (`authorizeProductionSubmission: true`;
+cancellation: `authorizeProductionCancellation: true`). Production **read-only
+lookups** (submission consultation, fiscal evidence consultation and retrieval,
+numbering synchronization) need only the system value: they have no fiscal effect
+and take no per-request production authorization.
 
 ## Routes (all under `/api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}`)
 
@@ -191,19 +195,24 @@ sent by another system (the previous ERP) or another installation (a homologatio
 copy). The administrator sets the first number LibreFinance may use, per environment
 and issuer, as a system value; the reservation takes the larger of that floor and the
 next local number. The floors (this system value and the learned ones below) are per
-environment and CNPJ and apply to the series configured in the issuer profile; after
-changing the series, review them:
+environment, CNPJ **and series**: a floor of one series never affects another. A plain
+number under the CNPJ applies to series `00001` only; other series take a map keyed by
+the five-digit series:
 
 ```php
 'librefinance_nfse_dps_next_number' => [
-    'production' => ['29842527000145' => 80],
+    'production' => [
+        '29842527000145' => 80,                 // series 00001
+        '11222333000181' => ['00002' => 15],    // series 00002 of another issuer
+    ],
     'restricted' => ['29842527000145' => 1000],
 ],
 ```
 
 Values must be integers from 1 through 2147483647 (the largest number the
 submission table stores) keyed by a 14-digit CNPJ under `production` or
-`restricted`; anything else is ignored. A reservation that would pass 2147483647
+`restricted`, and series keys must be five digits from `00001` through `49999`;
+anything else is ignored. A reservation that would pass 2147483647
 is refused with `dps_number_exhausted`.
 
 ### Synchronizing with SEFIN
@@ -215,17 +224,21 @@ screen, "Sincronizar numeração com a SEFIN", or
 next local number, it looks up each DPS identity with
 `HEAD /dps/{id}` (read-only, never a POST), stops after 20 consecutive free numbers or
 200 lookups, and moves the next number past the highest one SEFIN already holds. The
-learned floor is stored in the app config (`dps_next_number.<environment>.<cnpj>`) and
-only ever rises; the system value above still applies as a minimum. A submission
+learned floor is stored in the app config (`dps_next_number.<environment>.<cnpj>.<serie>`)
+and only ever rises; the system value above still applies as a minimum. A floor learned
+before numbering was per series (`dps_next_number.<environment>.<cnpj>`) still counts
+for series `00001` (the larger of both keys applies). A submission
 rejected with E0014 triggers the same synchronization automatically, so the next draft
 does not collide again. `GET .../dps-numbering?issuerCnpj=` shows `environment`,
 `serie`, `nextNumber`, `restrictedSubmissionEnabled`, `productionSubmissionEnabled`
 and `submissionEnabled` (the opt-in of the profile's environment).
 An operator can also type the last number already issued (`PUT .../dps-numbering`
-with `issuerCnpj` and a JSON integer `lastIssuedNumber`; `0` clears it): the next
-number becomes the following one, unless this installation already reserved higher
-numbers, which are never reused.
-Synchronization needs the opt-in of the profile's environment, like submission. A DPS
+with `issuerCnpj` and a JSON integer `lastIssuedNumber`; `0` clears it), for the
+series of the issuer profile only: the next number becomes the following one, unless
+this installation already reserved higher numbers, which are never reused. For series
+`00001` it also replaces (and `0` also clears) the legacy key without series.
+Synchronization needs the opt-in of the profile's environment, like submission, but no
+per-request production authorization (it is a read-only lookup). A DPS
 rejected with E0014 is terminal: create a new draft after raising the floor. Gaps in
 the numbering are allowed.
 

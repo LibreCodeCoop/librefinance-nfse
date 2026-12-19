@@ -10,8 +10,12 @@ extends both to the production environment (see [SUBMISSION.md](SUBMISSION.md)).
 Every operation runs in the environment stored with the submission, through that
 environment's fixed official host and its own server-owned opt-in
 (`librefinance_nfse_restricted_submission` or `librefinance_nfse_production_submission`,
-default off). Nothing here asserts official schema compatibility. Responses carry
-`environment`, `restrictedOnly` (`true` for a restricted submission),
+default off). Read-only operations (evidence consultation and artifact retrieval) need only
+that system value, also in production: they have no fiscal effect. Cancellation is a write: in
+production it needs both `librefinance_nfse_production_submission` and the explicit per-request
+`authorizeProductionCancellation: true`. Nothing here asserts official schema compatibility.
+Responses carry `environment` (`null` while the draft has no submission), `restrictedOnly`
+(`true` for a restricted submission, and also while there is no submission yet),
 `productionFiscalValidity` (`true` only for an accepted production document),
 `officialSchemaVerified: false` and `authorizationStatus: null`; `fiscal-evidence` also
 reports `restrictedEvidenceEnabled` and `productionEvidenceEnabled`. There is no UI in
@@ -73,7 +77,8 @@ issuer profiles use.
 ## Cancellation
 
 Requires, in this order: operator role, company/CNPJ binding, `environment` (`restricted` or
-`production`, otherwise `environment_invalid`), `authorizeRestrictedCancellation` as a literal JSON
+`production`, otherwise `restricted_environment_required`, the code of the restricted-only
+release), `authorizeRestrictedCancellation` as a literal JSON
 `true`, for production also `authorizeProductionCancellation` as a literal JSON `true`
 (`production_authorization_required`, 422), the trusted server-owned opt-in of that environment
 (default off; `restricted_submission_disabled` / `production_submission_disabled`, 403), a reason

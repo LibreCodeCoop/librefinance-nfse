@@ -14,8 +14,8 @@ use OCP\IRequest;
 
 /**
  * API-only. Works in the environment the submission was issued in; each environment has its own
- * server-owned opt-in (default off) and production cancellation needs an explicit production
- * authorization per request.
+ * server-owned opt-in (default off); production cancellation also needs an explicit production
+ * authorization per request, read-only consultation and retrieval only the opt-in.
  */
 final class FiscalEvidenceController extends Controller {
     public function __construct(string $appName, IRequest $request, private FiscalEvidenceService $evidence) {

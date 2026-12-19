@@ -79,7 +79,8 @@ final class FiscalEvidenceService {
      */
     private function environmentFlags(?array $row): array {
         $env = $row === null ? null : (string)$row['environment'];
-        return ['environment' => $env, 'restrictedOnly' => $env === 'restricted',
+        // No submission yet: nothing can be in production, so keep the original restrictedOnly: true.
+        return ['environment' => $env, 'restrictedOnly' => $env === null || $env === 'restricted',
             'productionFiscalValidity' => $env === 'production' && (string)$row['status'] === 'accepted',
             'officialSchemaVerified' => false, 'authorizationStatus' => null];
     }
@@ -166,13 +167,14 @@ final class FiscalEvidenceService {
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
         $uid = $this->uid();
         if (!in_array($environment, self::ENVIRONMENTS, true)) {
-            throw new DomainException('environment_invalid');
+            // Same code as before production existed, for clients of the restricted-only route.
+            throw new DomainException('restricted_environment_required');
         }
         if ($authorized !== true) {
             throw new DomainException('explicit_authorization_required');
         }
         if ($environment === 'production' && $productionAuthorized !== true) {
-            // Production is only reachable with BOTH the server opt-in and this explicit request flag.
+            // A production cancellation (a write) needs BOTH the server opt-in and this explicit request flag.
             throw new DomainException('production_authorization_required');
         }
         if (!$this->gateway->enabled($environment)) {

@@ -114,6 +114,11 @@ final class DpsPreparationService {
         } elseif ($env[1] !== $schemaRelease) {
             $codes[] = 'environment_release_mismatch';
         }
+        if ($env !== null && $profile !== null
+            && (string)($profile['environment'] ?? IssuerProfileService::DEFAULT_ENVIRONMENT) !== $environment) {
+            // The issuer profile decides the SEFIN environment; a request never overrides it.
+            $codes[] = 'environment_profile_mismatch';
+        }
         $date = \DateTimeImmutable::createFromFormat('!Y-m-d', $fiscalDate);
         if (!$date || $date->format('Y-m-d') !== $fiscalDate) {
             $codes[] = 'invalid_fiscal_date';

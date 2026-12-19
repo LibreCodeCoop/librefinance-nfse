@@ -115,8 +115,10 @@ final class IssuerProfileService {
     }
 
     /**
-     * @param ?string $environment 'restricted' | 'production'; null means the default (restricted)
-     * @param ?string $dpsSeries 1..5 digits, 1..49999, stored zero-padded; null or '' means 00001
+     * @param ?string $environment 'restricted' | 'production'; null keeps the latest revision's
+     *   environment (restricted when the company has no revision yet)
+     * @param ?string $dpsSeries 1..5 digits, 1..49999, stored zero-padded; null keeps the latest
+     *   revision's series (00001 when the company has no revision yet); '' means 00001
      * @return array<string,mixed>
      */
     public function save(int $spaceId, int $companyId, string $issuerCnpj, string $municipalityCode,
@@ -128,6 +130,15 @@ final class IssuerProfileService {
             $v = $v === null ? null : trim($v);
             return $v === '' ? null : $v;
         };
+        if ($environment === null || $dpsSeries === null) {
+            // Absent fields keep what the company's latest revision has, so a client that does
+            // not send them never moves a production profile back to the defaults.
+            $previous = $this->latest($spaceId, $companyId);
+            if ($previous !== null) {
+                $environment ??= self::rowEnvironment($previous);
+                $dpsSeries ??= self::rowSeries($previous);
+            }
+        }
         $facts = [
             'cnpj' => (string)preg_replace('/\D+/', '', $issuerCnpj),
             'municipality' => $municipalityCode,

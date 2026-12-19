@@ -482,6 +482,76 @@ const invEmailConfirmed=()=>invRun(async c=>{
     if(mail)throw new Error('Falha no envio ('+mail.errorCode+'); registrado no histórico.')
     throw e
   }})
+// Bulk NFS-e from invoices (comma-separated ids, at most 50), the monthly report and the read-only ADN sync.
+const bulk=ref({ids:'',mode:'emit',restricted:false,production:false})
+const bulkResult=ref(null)
+const bulkRuns=ref([])
+const bulkBusy=ref(false)
+const bulkOutcomeLabels={created:'rascunho criado',replayed:'já existente',accepted:'autorizada',rejected:'rejeitada',
+  pending:'aguardando consulta',skipped:'ignorada',not_prepared:'não preparada',not_attempted:'não tentada',error:'erro'}
+function bulkIds(){return String(bulk.value.ids).split(/[\s,;]+/).filter(x=>x!=='').join(',')}
+async function bulkLoadRuns(){
+  const c=selectedIssuer();if(!c)return
+  try{bulkRuns.value=(await api(companyPath()+'/invoice-nfse/bulk-runs'+issuerQuery(c)+'&limit=5')).runs}catch(e){bulkRuns.value=[]}
+}
+async function bulkRun(){
+  const c=selectedIssuer()
+  if(bulkBusy.value||!c)return
+  bulkBusy.value=true;error.value='';success.value='';bulkResult.value=null
+  try{
+    const body={issuerCnpj:c.tax_id,mode:bulk.value.mode,documentIds:bulkIds(),facts:invFactsValue()}
+    if(bulk.value.mode==='submit')Object.assign(body,{expectedProfileRevision:readiness.value?.revision||0,
+      authorizeRestrictedSubmission:bulk.value.restricted===true,authorizeProductionSubmission:bulk.value.production===true})
+    bulkResult.value=await api(companyPath()+'/invoice-nfse/bulk','POST',body)
+    success.value='Lote processado ('+bulkResult.value.requested+' faturas).'
+    await bulkLoadRuns()
+  }catch(e){error.value=e.response?.data?.error||e.message}
+  finally{bulkBusy.value=false}
+}
+const report=ref({competence:today.slice(0,7),environment:'production'})
+const reportData=ref(null)
+async function loadReport(){
+  const c=selectedIssuer();if(!c)return
+  error.value='';reportData.value=null
+  try{reportData.value=await api(companyPath()+'/nfse-report'+issuerQuery(c)+'&competence='+encodeURIComponent(report.value.competence)
+    +'&environment='+encodeURIComponent(report.value.environment))}catch(e){error.value=e.response?.data?.error||e.message}
+}
+// Through axios (Nextcloud request token), then saved from a blob.
+async function downloadReportCsv(){
+  const c=selectedIssuer();if(!c)return
+  error.value=''
+  try{
+    const r=await axios({url:generateUrl(base+companyPath()+'/nfse-report')+issuerQuery(c)+'&competence='
+      +encodeURIComponent(report.value.competence)+'&environment='+encodeURIComponent(report.value.environment)+'&format=csv',
+      method:'GET',responseType:'blob'})
+    const url=URL.createObjectURL(r.data)
+    const a=document.createElement('a')
+    a.href=url;a.download='nfse-'+report.value.environment+'-'+report.value.competence+'.csv'
+    a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
+  }catch(e){error.value=e.response?.status?('HTTP '+e.response.status):e.message}
+}
+const adnState=ref(null)
+const adnDocs=ref([])
+const adnBusy=ref(false)
+async function adnLoad(){
+  const c=selectedIssuer();if(!c)return
+  try{
+    adnState.value=await api(companyPath()+'/adn/status'+issuerQuery(c))
+    adnDocs.value=(await api(companyPath()+'/adn/documents'+issuerQuery(c)+'&role=emitted&notKnownOnly=1&limit=50')).documents
+  }catch(e){error.value=e.response?.data?.error||e.message}
+}
+async function adnSync(){
+  const c=selectedIssuer()
+  if(adnBusy.value||!c)return
+  adnBusy.value=true;error.value='';success.value=''
+  try{
+    const r=await api(companyPath()+'/adn/sync','POST',{issuerCnpj:c.tax_id})
+    success.value='ADN: '+r.stored+' documento(s) novo(s), NSU '+r.startNsu+' → '+r.lastNsu+(r.finished?' (fim da distribuição).':' (há mais: sincronize de novo).')
+    await adnLoad()
+  }catch(e){error.value=e.response?.data?.error||e.message}
+  finally{adnBusy.value=false}
+}
+watch(selectedCompanyId,()=>{bulkResult.value=null;bulkRuns.value=[];reportData.value=null;adnState.value=null;adnDocs.value=[]})
 // The folder and file name of the saved XML/PDF come from the core's file layout (kind NFS-e), one template for both.
 const fileLayoutHref=generateUrl('/apps/librefinance/')+'?view=fileSettings&spaceId='+props.spaceId
 onMounted(load)
@@ -840,6 +910,59 @@ onMounted(load)
             <label>Justificativa (15 a 255 caracteres)<input v-model.trim="invSubst.reason" required minlength="15" maxlength="255"></label>
             <button type="submit" :disabled="invBusy">Criar substituição</button></form>
         </template>
+      </template>
+    </section>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="bulk-nfse">
+      <h2>NFS-e em lote</h2>
+      <form v-if="canEdit" class="lfn-form" @submit.prevent="bulkRun">
+        <label>IDs das faturas (até 50, separados por vírgula ou espaço)<textarea v-model="bulk.ids" rows="2" required spellcheck="false"></textarea></label>
+        <label>Ação<select v-model="bulk.mode"><option value="emit">Criar rascunhos (não envia)</option><option value="submit">Criar e enviar</option></select></label>
+        <p v-if="bulk.mode==='submit'"><label><input type="checkbox" v-model="bulk.restricted"> Autorizo o envio</label>
+          <label><input type="checkbox" v-model="bulk.production"> Autorizo em produção (validade fiscal)</label></p>
+        <p class="lfn-hint">Usa os fatos fiscais (JSON) do painel acima. Notas já autorizadas, em processamento ou com substituição pendente não são reenviadas.</p>
+        <button type="submit" :disabled="bulkBusy">Processar lote</button>
+        <button type="button" @click="bulkLoadRuns">Lotes recentes</button>
+      </form>
+      <div v-if="bulkResult" class="lfn-table" data-test="bulk-results"><table>
+        <thead><tr><th>Fatura</th><th>Resultado</th><th>Código</th><th>NFS-e</th></tr></thead>
+        <tbody><tr v-for="r in bulkResult.results" :key="r.documentId"><td>{{r.documentId}}</td>
+          <td>{{bulkOutcomeLabels[r.outcome]||r.outcome}}</td><td>{{r.code||''}}<span v-if="r.codes && r.codes.length"> ({{r.codes.join(', ')}})</span></td>
+          <td>{{r.status||''}}<span v-if="r.nfseNumber"> · nº {{r.nfseNumber}}</span></td></tr></tbody>
+      </table><p v-if="bulkResult.aborted">Interrompido: {{bulkResult.aborted}}. Repita para as faturas não tentadas.</p></div>
+      <details v-if="bulkRuns.length"><summary>Lotes recentes ({{bulkRuns.length}})</summary><ul>
+        <li v-for="r in bulkRuns" :key="r.id">#{{r.id}} · {{when(r.createdAt)}} · {{r.mode}} · {{r.requested}} faturas ·
+          {{Object.entries(r.summary).map(([k,v])=>(bulkOutcomeLabels[k]||k)+': '+v).join(', ')}}<span v-if="r.aborted"> · {{r.aborted}}</span></li></ul></details>
+    </section>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="nfse-report">
+      <h2>Relatório mensal de NFS-e</h2>
+      <form class="lfn-form" @submit.prevent="loadReport">
+        <label>Competência<input v-model="report.competence" type="month" required></label>
+        <label>Ambiente<select v-model="report.environment"><option value="production">produção</option><option value="restricted">produção restrita</option></select></label>
+        <button type="submit">Gerar</button> <button type="button" @click="downloadReportCsv">Baixar CSV</button>
+      </form>
+      <template v-if="reportData">
+        <p>Emitidas: {{reportData.summary.issued}} · canceladas: {{reportData.summary.cancelled}} · substituídas: {{reportData.summary.substituted}}</p>
+        <p>Serviços: {{money(reportData.summary.serviceMinor)}} · ISS: {{money(reportData.summary.issMinor)}}
+          (retido {{money(reportData.summary.issWithheldMinor)}}) · federais retidos: {{money(reportData.summary.federalWithheldMinor)}}</p>
+        <p v-if="reportData.summary.withoutAuthorizedXml" class="lfn-hint">{{reportData.summary.withoutAuthorizedXml}} nota(s) sem XML autorizado preservado: impostos não incluídos (consulte a nota para obtê-lo).</p>
+        <p v-if="reportData.adn.emittedNotKnownLocally" class="lfn-hint">ADN: {{reportData.adn.emittedNotKnownLocally}} nota(s) emitida(s) fora do LibreFinance nesta competência ({{money(reportData.adn.serviceMinor)}}).</p>
+      </template>
+    </section>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="adn">
+      <h2>ADN: notas distribuídas (somente leitura)</h2>
+      <button type="button" @click="adnLoad">Consultar estado</button>
+      <button v-if="canEdit" type="button" :disabled="adnBusy" @click="adnSync">Sincronizar com o ADN</button>
+      <template v-if="adnState">
+        <p v-for="c in adnState.cursors" :key="c.environment">{{environmentLabel(c.environment)}}: último NSU {{c.lastNsu}}
+          <span v-if="c.lastSuccessAt"> · {{when(c.lastSuccessAt)}}</span><span v-if="c.lastError"> · erro: {{c.lastError}}</span></p>
+        <p v-for="(r,env) in adnState.reconciliation" :key="env">{{environmentLabel(env)}}: {{r.documents}} documentos ·
+          emitidas conhecidas {{r.emittedKnownLocally}} · emitidas fora do LibreFinance {{r.emittedNotKnownLocally}} ·
+          recebidas {{r.byRole.received}} · canceladas fora daqui {{r.cancelledElsewhere}}</p>
+        <div v-if="adnDocs.length" class="lfn-table"><table>
+          <thead><tr><th>NSU</th><th>Número</th><th>Competência</th><th>Valor</th><th>Tomador</th><th>Chave</th></tr></thead>
+          <tbody><tr v-for="d in adnDocs" :key="d.id"><td>{{d.nsu}}</td><td>{{d.nfseNumber}}</td><td>{{d.competence}}</td>
+            <td>{{d.serviceMinor===null?'—':money(d.serviceMinor)}}</td><td>{{d.takerDocument}}</td><td><code>{{d.accessKey}}</code></td></tr></tbody>
+        </table></div>
       </template>
     </section>
     <section class="lfn-panel">

@@ -125,6 +125,29 @@ that shaped this release:
 * The taker is checked against the real CNPJ/CPF registry and, with IBS/CBS, its
   national address (E0239/E0244/E0207); issuer and taker cannot be equal (E0202).
 
+## DPS numbering and the next-number floor
+
+The DPS identity is issuer CNPJ + series `00001` + number. The number is reserved
+before any network use as the highest number this installation already reserved for
+the issuer plus one, shared by every workspace and company with that issuer.
+
+SEFIN refuses a series and number the issuer already used (E0014), including numbers
+sent by another system (the previous ERP) or another installation (a homologation
+copy). The administrator sets the first number LibreFinance may use, per environment
+and issuer, as a system value; the reservation takes the larger of that floor and the
+next local number:
+
+```php
+'librefinance_nfse_dps_next_number' => [
+    'production' => ['29842527000145' => 80],
+    'restricted' => ['29842527000145' => 1000],
+],
+```
+
+Values must be positive integers keyed by a 14-digit CNPJ under `production` or
+`restricted`; anything else is ignored. A DPS rejected with E0014 is terminal: create
+a new draft after raising the floor. Gaps in the numbering are allowed.
+
 ## Known gaps and non-claims
 
 * The pinned library signs with RSA-SHA1 enveloped XML-DSig. Whether this matches

@@ -116,6 +116,48 @@ final class FiscalSubmissionGateway {
             'responseBody' => $last['body'], 'requests' => $session->started()];
     }
 
+    /**
+     * Read-only scan of the DPS numbers the issuer already used (HEAD /dps/{id} only, never
+     * POSTs), with one credential read for the whole scan. Probes $start, $start + 1, ...
+     * and stops after $window consecutive absent numbers or $max probes.
+     * @param callable(int):string $idFor DPS identity of a number
+     * @return array<string,mixed> outcome ok | uncertain, code, highestUsed (int|null), checked
+     * @throws FiscalCredentialException
+     */
+    public function probeUsedNumbers(FiscalCredentialBinding $binding, callable $idFor, int $start,
+        int $window, int $max): array {
+        $this->requireRestricted($binding);
+        $session = $this->transport->session();
+        $result = $this->resolver->withMaterial($binding,
+            function (FiscalCredentialMaterial $m, array $meta) use ($binding, $session, $idFor, $start, $window, $max): array {
+                return $this->withFiles($m, $binding, $session, static function (NfseClient $client)
+                    use ($idFor, $start, $window, $max): array {
+                    $highest = null;
+                    $absentRun = 0;
+                    $checked = 0;
+                    for ($n = $start; $checked < $max && $absentRun < $window; $n++) {
+                        $checked++;
+                        try {
+                            $used = $client->existsDps($idFor($n));
+                        } catch (\Throwable $e) {
+                            return ['outcome' => 'uncertain', 'code' => 'consult_failed', 'highestUsed' => $highest,
+                                'checked' => $checked];
+                        }
+                        if ($used) {
+                            $highest = $n;
+                            $absentRun = 0;
+                        } else {
+                            $absentRun++;
+                        }
+                    }
+                    $complete = $absentRun >= $window;
+                    return ['outcome' => $complete ? 'ok' : 'uncertain', 'code' => $complete ? null : 'probe_limit_reached',
+                        'highestUsed' => $highest, 'checked' => $checked];
+                }, null);
+            });
+        return $result + ['requests' => $session->started()];
+    }
+
     /** The last wire answer behind a "receipt" must be a final 2xx, whatever the library parsed. */
     private static function isFinalSuccess(FiscalSubmissionTransport $session): bool {
         $status = $session->lastResponse()['status'];

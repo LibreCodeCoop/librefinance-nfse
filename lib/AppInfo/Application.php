@@ -47,7 +47,19 @@ final class Application extends App implements IBootstrap {
                 // Trusted, server-owned opt-in (system value, boolean true only): also save retrieved
                 // NFS-e XML/PDF in Nextcloud Files, where the workspace's `nfse` file layout says. Default off.
                 $c->get(\OCP\IConfig::class)->getSystemValue(
-                    \OCA\LibreFinanceNfse\Service\FiscalEvidenceService::LAYOUT_FILES_CONFIG_KEY, false) === true));
+                    \OCA\LibreFinanceNfse\Service\FiscalEvidenceService::LAYOUT_FILES_CONFIG_KEY, false) === true,
+                // E-mail of the accepted NFS-e to its taker: company setting, default off (docs/TAKER-EMAIL.md).
+                $c->get(\OCA\LibreFinanceNfse\Service\NfseMailService::class)));
+        // Native mailer (OCP\Mail\IMailer); nothing is sent unless a company enables it or an operator asks.
+        $context->registerService(\OCA\LibreFinanceNfse\Service\NfseMailService::class,
+            static fn($c)=>new \OCA\LibreFinanceNfse\Service\NfseMailService(
+                $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+                $c->get(\OCP\IDBConnection::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceRepository::class),
+                $c->get(\OCP\Mail\IMailer::class),
+                $c->get(\OCP\IUserSession::class),
+                $c->get(\Psr\Log\LoggerInterface::class)));
         // Same trusted, server-owned opt-ins for evidence retrieval and cancellation; default off.
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::class,
             static function($c){

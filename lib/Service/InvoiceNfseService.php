@@ -54,7 +54,8 @@ final class InvoiceNfseService {
     /** Stored-facts key listing the facts derived from the invoice (never overridden, never sent to the DPS). */
     private const DERIVED = '_derived';
     /** Submission states in which nothing reached SEFIN: the draft may still be discarded. */
-    private const DISCARDABLE_SUBMISSIONS = ['reserved', 'not_sent'];
+    private const DISCARDABLE_SUBMISSIONS = InvoiceNfseState::DISCARDABLE_SUBMISSIONS;
+    private ?InvoiceNfseState $state = null;
 
     /**
      * @param object $submissions FiscalSubmissionService (submit()); @param object $evidence
@@ -554,71 +555,20 @@ final class InvoiceNfseService {
      * @param list<array<string,mixed>> $links @return list<array<string,mixed>>
      */
     private function project(array $links): array {
-        $closeOriginal = [];
-        foreach ($links as $i => $link) {
-            $d = $this->derive($link);
-            if ($d === null) {
-                continue;
-            }
-            $links[$i] = $d['fields'] + ['status' => $d['status'], 'slot' => $d['slot']] + $link;
-            if ($d['replacesOriginal']) {
-                $closeOriginal[(int)$link['replaces_id']] = true;
-            }
-        }
-        foreach ($links as $i => $link) {
-            if (isset($closeOriginal[(int)$link['id']]) && $link['slot'] === 'primary') {
-                $links[$i] = ['status' => 'substituted', 'slot' => 'closed:' . (int)$link['id']] + $link;
-            }
-        }
-        return $links;
+        return $this->state()->project($links);
     }
 
     /**
-     * Pure derivation of a link from the authoritative submission / cancellation records: its status,
-     * mirrored fields and slot, and whether an accepted substitution replaces its original. Null when
-     * nothing changes (a final row, or an active row already up to date).
+     * Pure derivation of a link (InvoiceNfseState::derive(), shared with NfseMailService).
      * @param array<string,mixed> $link
      * @return array{status:string,fields:array<string,mixed>,slot:string,replacesOriginal:bool}|null
      */
     private function derive(array $link): ?array {
-        if (!in_array((string)$link['status'], self::ACTIVE, true)) {
-            return null;
-        }
-        $spaceId = (int)$link['space_id'];
-        $companyId = (int)$link['company_id'];
-        $sub = $this->subs->find($spaceId, $companyId, (int)$link['draft_id']);
-        $status = 'draft';
-        $fields = [];
-        if ($sub !== null) {
-            $s = (string)$sub['status'];
-            $status = match (true) {
-                $s === 'accepted' => 'accepted',
-                $s === 'rejected' => 'rejected',
-                in_array($s, self::DISCARDABLE_SUBMISSIONS, true) => 'draft',
-                default => 'submitted',
-            };
-            $fields = ['submission_id' => (int)$sub['id'], 'environment' => (string)$sub['environment'],
-                'dps_id' => $sub['dps_id'], 'access_key' => $sub['access_key'], 'nfse_number' => $sub['nfse_number']];
-        }
-        if ($status === 'accepted') {
-            $can = $this->evidenceRepo->findCancellation($spaceId, $companyId, (int)$link['draft_id']);
-            if ($can !== null && (string)$can['status'] === 'registered') {
-                $status = 'cancelled';
-            }
-        }
-        if ($status === 'accepted' && $link['slot'] === 'substitution') {
-            // SEFIN accepted the replacement: the original is substituted, the replacement is current.
-            return ['status' => 'accepted', 'fields' => $fields, 'slot' => 'primary', 'replacesOriginal' => true];
-        }
-        if (in_array($status, ['rejected', 'cancelled'], true)) {
-            return ['status' => $status, 'fields' => $fields, 'slot' => 'closed:' . (int)$link['id'],
-                'replacesOriginal' => false];
-        }
-        if ($status !== $link['status'] || self::changed($link, $fields)) {
-            return ['status' => $status, 'fields' => $fields, 'slot' => (string)$link['slot'],
-                'replacesOriginal' => false];
-        }
-        return null;
+        return $this->state()->derive($link);
+    }
+
+    private function state(): InvoiceNfseState {
+        return $this->state ??= new InvoiceNfseState($this->db, $this->subs, $this->evidenceRepo);
     }
 
     /**
@@ -651,16 +601,6 @@ final class InvoiceNfseService {
             $this->db->rollBack();
             throw $e;
         }
-    }
-
-    /** @param array<string,mixed> $link @param array<string,mixed> $fields */
-    private static function changed(array $link, array $fields): bool {
-        foreach ($fields as $key => $value) {
-            if ((string)($link[$key] ?? '') !== (string)($value ?? '')) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

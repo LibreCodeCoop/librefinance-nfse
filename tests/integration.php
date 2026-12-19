@@ -3037,6 +3037,291 @@ try{
     }
 }
 $iexpect('all invoice emission assertions executed',$invoiceChecks>=43);
+// ---- E-mail of the accepted NFS-e to the taker (docs/TAKER-EMAIL.md); fake mailer, synthetic data, no wire ----
+$mailChecks=0;
+$mexpect=static function(string $label,bool $cond) use ($expect,&$mailChecks):void{
+    $mailChecks++;$expect('email: '.$label,$cond);
+};
+$mcode=static function(callable $work):string{
+    try{$work();return 'no_error';}catch(\DomainException $e){return $e->getMessage();}
+};
+$msPath=$cip.'/mail-settings';
+$mdb=\OCP\Server::get(\OCP\IDBConnection::class);
+$mint=\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT;
+$msession=\OCP\Server::get(\OCP\IUserSession::class);
+$msession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+try{
+    // Fake native mailer (OCP\Mail\IMailer: createMessage, createAttachment, send): records, never sends.
+    $mailer=new class{
+        /** @var list<object> */ public array $sent=[];
+        public bool $fail=false;
+        /** @var list<string> */ public array $refuse=[];
+        public function createMessage():object{
+            return new class{
+                public array $to=[];public array $cc=[];public array $bcc=[];public array $replyTo=[];public array $attachments=[];
+                public string $subject='';public string $html='';public string $plain='';
+                public function setTo(array $v):static{$this->to=$v;return $this;}
+                public function setCc(array $v):static{$this->cc=$v;return $this;}
+                public function setBcc(array $v):static{$this->bcc=$v;return $this;}
+                public function setReplyTo(array $v):static{$this->replyTo=$v;return $this;}
+                public function setSubject(string $v):static{$this->subject=$v;return $this;}
+                public function setHtmlBody(string $v):static{$this->html=$v;return $this;}
+                public function setPlainBody(string $v):static{$this->plain=$v;return $this;}
+                public function attach(object $a):static{$this->attachments[]=$a;return $this;}
+            };
+        }
+        public function createAttachment($data=null,$filename=null,$contentType=null):object{
+            return (object)['data'=>$data,'name'=>$filename,'type'=>$contentType];
+        }
+        public function send(object $m):array{
+            if($this->fail){throw new \RuntimeException('synthetic transport failure for hidden@example.org');}
+            $this->sent[]=$m;
+            return $this->refuse;
+        }
+    };
+    $mcls='OCA\\LibreFinanceNfse\\Service\\NfseMailService';
+    $msvc=new $mcls(\OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),$mdb,$isubs,$ievi,$mailer,$msession,
+        new \Psr\Log\NullLogger());
+    $minv=$mkInv($wire,$evd);
+    $mailTaker=(int)$t->check('email: customer with an e-mail',$a,'POST',$base.'/contacts',
+        ['name'=>'Synthetic Mail Taker '.$tag,'kind'=>'both','taxId'=>'11.444.777/0001-61','email'=>'Taker@Example.com'],201)['id'];
+    $mxml=static fn(string $toma):string=>'<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse"><infNFSe Id="NFS1"><nNFSe>77</nNFSe>'
+        .'<emit><CNPJ>'.$cnpj.'</CNPJ><xNome>Synthetic Fiscal Issuer &amp; Co</xNome><fone>2100000000</fone>'
+        .'<email>issuer@example.org</email></emit><DPS><infDPS Id="DPS1"><toma><CNPJ>11222333000181</CNPJ>'
+        .'<xNome>Synthetic DPS Taker</xNome>'.$toma.'</toma></infDPS></DPS></infNFSe></NFSe>';
+    $mpdf='%PDF-1.4 synthetic DANFSe';
+    // An accepted NFS-e of an invoice in an environment, optionally with its preserved XML and DANFSe.
+    $maccept=static function(string $suffix,int $contact,string $env,string $digit,bool $evidence,string $toma='')
+        use ($mkInvoice,$catIssue,$minv,$wire,$id,$cid,$cnpj,$ifacts,$irev,$isubs,$ievi,$mxml,$mpdf,$a):array{
+        $doc=$mkInvoice($suffix,$contact,$catIssue,true);
+        $created=$minv->create($id,$cid,$doc,$cnpj,$ifacts);
+        $wire->env=$env;$wire->outcome='accepted';$wire->key='3304557'.str_pad($digit,43,'0',STR_PAD_LEFT);
+        $minv->submit($id,$cid,$doc,$cnpj,true,$irev,[],null);
+        $draft=(int)$created['nfse']['draftId'];
+        $row=$isubs->find($id,$cid,$draft)??[];
+        if($evidence){
+            foreach([['nfse_xml','application/xml',$mxml($toma)],['danfse_pdf','application/pdf',$mpdf]] as [$kind,$type,$content]){
+                $ievi->addArtifact(['submission_id'=>(int)$row['id'],'space_id'=>$id,'company_id'=>$cid,'draft_id'=>$draft,
+                    'kind'=>$kind,'media_type'=>$type,'content'=>$content,'identity_verified'=>1,'source'=>'consult','created_by'=>$a]);
+            }
+        }
+        return ['doc'=>$doc,'draft'=>$draft,'row'=>$row];
+    };
+    $mlog=static function(int $draft) use ($mdb,$mint,$id):array{
+        $q=$mdb->getQueryBuilder();
+        $q->select('*')->from('lfn_mail_log')->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$mint)))
+            ->andWhere($q->expr()->eq('draft_id',$q->createNamedParameter($draft,$mint)))->orderBy('id','ASC');
+        return $q->executeQuery()->fetchAll();
+    };
+    $mP=$maccept('MP',$mailTaker,'production','5',true,'<email>dps-taker@example.org</email>');
+    $mexpect('the production NFS-e of the invoice is accepted',($mP['row']['status']??null)==='accepted'
+        &&($mP['row']['environment']??null)==='production');
+
+    // Off by default
+    $g=$t->requestModule($a,$app,'GET',$msPath.'?issuerCnpj='.$cnpj,null);
+    $mexpect('settings default: automatic sending off, no copies, default template',($g['code']??0)===200
+        &&($g['body']['settings']['autoSend']??null)===false&&($g['body']['settings']['cc']??null)===[]
+        &&($g['body']['settings']['revision']??null)===0&&($g['body']['defaults']['subject']??null)==='NFS-e {nfse_number} emitida'
+        &&in_array('{chave_acesso}',$g['body']['placeholders']??[],true));
+    $mexpect('automatic sending is off by default: nothing sent, nothing logged',
+        $msvc->autoSend($mP['row'])==='disabled'&&$mailer->sent===[]&&$mlog($mP['draft'])===[]);
+
+    // Settings validation (HTTP; nothing is sent)
+    $bad=static fn(array $body):string=>(string)($t->requestModule($a,$app,'POST',$msPath,['issuerCnpj'=>$cnpj]+$body)['body']['error']??'');
+    $mexpect('autoSend must be a literal JSON boolean',$bad(['autoSend'=>'true'])==='invalid_auto_send'&&$bad(['autoSend'=>1])==='invalid_auto_send');
+    $mexpect('copies are validated and limited',$bad(['autoSend'=>false,'cc'=>['not-an-address']])==='invalid_mail_cc'
+        &&$bad(['autoSend'=>false,'bcc'=>"a@example.org\r\nBcc: x@example.org"])==='invalid_mail_bcc'
+        &&$bad(['autoSend'=>false,'cc'=>array_map(static fn(int $i):string=>'c'.$i.'@example.org',range(1,6))])==='invalid_mail_cc'
+        &&$bad(['autoSend'=>false,'replyTo'=>'nobody'])==='invalid_mail_reply_to');
+    $mexpect('templates: unknown placeholder and header injection refused',
+        $bad(['autoSend'=>false,'subject'=>'NFS-e {secret}'])==='unknown_mail_placeholder'
+        &&$bad(['autoSend'=>false,'subject'=>str_repeat('x',256)])==='invalid_mail_subject');
+    $saved=$t->requestModule($a,$app,'POST',$msPath,['issuerCnpj'=>$cnpj,'autoSend'=>true,
+        'cc'=>['Copy@example.com','copy@example.com','taker@example.com'],'bcc'=>'audit@example.org','replyTo'=>'reply@example.com',
+        'subject'=>'','body'=>'<p onclick="x()">Olá {customer_name}</p><script>alert(1)</script>Fatura {invoice_number}, NFS-e {nfse_number}']);
+    $mexpect('settings saved: copies normalized, body markup without attributes or scripts, default subject kept',
+        ($saved['code']??0)===200&&($saved['body']['settings']['autoSend']??null)===true
+        &&($saved['body']['settings']['cc']??null)===['copy@example.com','taker@example.com']
+        &&($saved['body']['settings']['bcc']??null)===['audit@example.org']&&($saved['body']['settings']['revision']??null)===1
+        &&array_key_exists('subject',$saved['body']['settings']??[])&&$saved['body']['settings']['subject']===null
+        &&($saved['body']['settings']['body']??null)==='<p>Olá {customer_name}</p>alert(1)Fatura {invoice_number}, NFS-e {nfse_number}');
+
+    // Homologation rule: never to the taker
+    $mR=$maccept('MR',$mailTaker,'restricted','6',true);
+    $mexpect('a restricted-environment NFS-e is never sent automatically',
+        $msvc->autoSend($mR['row'])==='restricted_environment'&&$mailer->sent===[]&&$mlog($mR['draft'])===[]);
+    $mexpect('a restricted-environment NFS-e needs an explicit test address; no override',
+        $mcode(static fn()=>$msvc->send($id,$cid,$mR['draft'],$cnpj,true))==='test_address_required'
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mR['draft'],$cnpj,true,'','other@example.org','Synthetic override reason'))
+            ==='recipient_override_not_applicable'
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mR['draft'],$cnpj,true,'bad address'))==='invalid_test_address'
+        &&$mailer->sent===[]);
+    $rs=$msvc->send($id,$cid,$mR['draft'],$cnpj,true,'QA@example.org');
+    $rm=$mailer->sent[0]??null;
+    $mexpect('the test address alone receives it, marked [HOMOLOGAÇÃO], without the company copies',
+        ($rs['sent']??null)===true&&$rm!==null&&$rm->to===['qa@example.org']&&$rm->cc===[]&&$rm->bcc===[]
+        &&str_starts_with($rm->subject,'[HOMOLOGAÇÃO] NFS-e 77')&&($rs['mail']['recipientSource']??null)==='test_address'
+        &&($rs['mail']['environment']??null)==='restricted');
+
+    // Automatic sending of a production NFS-e, once
+    $mailer->sent=[];
+    $auto=$msvc->autoSend($mP['row']);
+    $m=$mailer->sent[0]??null;
+    $mexpect('automatic sending (enabled) e-mails the taker from the core contact',$auto==='sent'&&count($mailer->sent)===1
+        &&$m->to===['taker@example.com']);
+    $mexpect('copies: the taker is not copied twice; Bcc and Reply-To from the settings',
+        $m->cc===['copy@example.com']&&$m->bcc===['audit@example.org']&&$m->replyTo===['reply@example.com']);
+    $mexpect('subject from the default template, body with the placeholders (escaped)',
+        $m->subject==='NFS-e 77 emitida'&&str_contains($m->html,'Olá Synthetic Mail Taker '.$tag)
+        &&str_contains($m->html,'NFS-e 77')&&str_contains($m->html,'Fatura NFSE-MP-'.strtoupper($tag))
+        &&!str_contains($m->html,'{')&&!str_contains($m->html,'<script')&&str_contains($m->plain,'Olá Synthetic Mail Taker'));
+    $mexpect('attachments: the preserved DANFSe and XML, named and typed',
+        array_map(static fn(object $x):array=>[$x->name,$x->type],$m->attachments)
+            ===[['nfse-77.pdf','application/pdf'],['nfse-77.xml','application/xml']]
+        &&($m->attachments[0]->data??null)===$mpdf&&str_contains((string)($m->attachments[1]->data??''),'<nNFSe>77</nNFSe>'));
+    $l1=$mlog($mP['draft']);
+    $mexpect('the send is logged with recipients, trigger, status and actor',count($l1)===1
+        &&($l1[0]['status']??null)==='sent'&&($l1[0]['send_trigger']??null)==='auto'&&($l1[0]['recipient']??null)==='taker@example.com'
+        &&($l1[0]['recipient_source']??null)==='contact'&&($l1[0]['created_by']??null)===$a
+        &&($l1[0]['auto_key']??null)==='auto:issued:'.(int)$mP['row']['id']&&(int)($l1[0]['document_id']??0)===$mP['doc']);
+    $mexpect('automatic sending is idempotent per accepted NFS-e',
+        $msvc->autoSend($mP['row'])==='already_sent'&&count($mailer->sent)===1&&count($mlog($mP['draft']))===1);
+
+    // Manual send / resend
+    $mexpect('a manual send needs the literal confirmation',
+        $mcode(static fn()=>$msvc->send($id,$cid,$mP['draft'],$cnpj,'true'))==='explicit_send_confirmation_required'
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mP['draft'],$cnpj,null))==='explicit_send_confirmation_required'
+        &&count($mailer->sent)===1);
+    $mexpect('a production NFS-e refuses a test address',
+        $mcode(static fn()=>$msvc->send($id,$cid,$mP['draft'],$cnpj,true,'qa@example.org'))==='test_address_not_applicable');
+    $resend=$msvc->send($id,$cid,$mP['draft'],$cnpj,true,'','','',$mP['doc']);
+    $l2=$mlog($mP['draft']);
+    $mexpect('a resend sends again and adds a log row',($resend['sent']??null)===true&&count($mailer->sent)===2
+        &&count($l2)===2&&($l2[1]['send_trigger']??null)==='manual'&&$l2[1]['auto_key']===null
+        &&($resend['mail']['attachments']??null)===['nfse-77.pdf','nfse-77.xml']);
+    $mexpect('an override needs a valid address and a justification',
+        $mcode(static fn()=>$msvc->send($id,$cid,$mP['draft'],$cnpj,true,'','other@example.org',''))==='override_reason_required'
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mP['draft'],$cnpj,true,'','other@example.org','too short'))==='override_reason_required'
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mP['draft'],$cnpj,true,'','x','Synthetic override justification'))==='invalid_recipient_override');
+    $ov=$msvc->send($id,$cid,$mP['draft'],$cnpj,true,'','Finance@example.org','Synthetic override justification');
+    $mexpect('an override goes to the given address and is recorded with its justification',
+        ($ov['sent']??null)===true&&(end($mailer->sent)->to??null)===['finance@example.org']
+        &&($ov['mail']['recipientSource']??null)==='override'
+        &&($ov['mail']['overrideReason']??null)==='Synthetic override justification');
+    $mailer->fail=true;
+    $fl=$msvc->send($id,$cid,$mP['draft'],$cnpj,true);
+    $mailer->fail=false;
+    $lastRow=$mlog($mP['draft']);$lastRow=end($lastRow)?:[];
+    $mexpect('a transport failure is logged as failed without the transport message',($fl['sent']??null)===false
+        &&($fl['mail']['status']??null)==='failed'&&($fl['mail']['errorCode']??null)==='mail_transport_failed'
+        &&!str_contains(json_encode($lastRow),'hidden@example.org'));
+    $mailer->refuse=['taker@example.com'];
+    $rf=$msvc->send($id,$cid,$mP['draft'],$cnpj,true);
+    $mailer->refuse=[];
+    $mexpect('refused recipients are a failed send',($rf['mail']['errorCode']??null)==='mail_recipients_refused');
+    $il=$msvc->logForInvoice($id,$cid,$mP['doc'],$cnpj);
+    $mexpect('the invoice log lists every attempt, newest first, with its recipients',count($il['mails']??[])===5
+        &&($il['mails'][0]['errorCode']??null)==='mail_recipients_refused'&&($il['mails'][4]['trigger']??null)==='auto'
+        &&($il['mails'][4]['cc']??null)===['copy@example.com']&&($il['mails'][4]['bcc']??null)===['audit@example.org']);
+
+    // Recipient resolution and evidence
+    $mD=$maccept('MD',$taker,'production','7',true,'<email>DPS-Taker@example.org</email>');
+    $mexpect('without a contact e-mail, the DPS taker e-mail (toma/email) is used',
+        $msvc->autoSend($mD['row'])==='sent'&&(end($mailer->sent)->to??null)===['dps-taker@example.org']
+        &&($mlog($mD['draft'])[0]['recipient_source']??null)==='dps');
+    $mN=$maccept('MN',$taker,'production','8',true);
+    $nsent=count($mailer->sent);
+    $mexpect('no usable taker e-mail: the automatic attempt is logged as failed once, nothing sent',
+        $msvc->autoSend($mN['row'])==='failed'&&($mlog($mN['draft'])[0]['error_code']??null)==='taker_email_missing'
+        &&$msvc->autoSend($mN['row'])==='already_sent'&&count($mailer->sent)===$nsent
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mN['draft'],$cnpj,true))==='taker_email_missing');
+    $mE=$maccept('ME',$mailTaker,'production','9',false);
+    $mexpect('without preserved evidence nothing is sent (automatic waits, manual refuses)',
+        $msvc->autoSend($mE['row'])==='evidence_incomplete'&&$mlog($mE['draft'])===[]
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mE['draft'],$cnpj,true))==='evidence_not_retrieved'
+        &&count($mailer->sent)===$nsent);
+
+    // Substituted NFS-e: the original submission stays accepted, only the invoice's current NFS-e is e-mailed
+    // (the replacement is submitted in the profile environment, as the invoice block requires).
+    $mS=$maccept('MS',$mailTaker,$ienv,'51',true,'<email>dps-taker@example.org</email>');
+    $minv->substitute($id,$cid,$mS['doc'],$cnpj,'01','Synthetic substitution reason',[]);
+    $wire->env=$ienv;$wire->outcome='accepted';$wire->key='3304557'.str_pad('52',43,'0',STR_PAD_LEFT);
+    $msr=$minv->submit($id,$cid,$mS['doc'],$cnpj,true,$irev,[],null);
+    $mSnew=(int)($msr['nfse']['draftId']??0);
+    $mShist=array_column($minv->status($id,$cid,$mS['doc'])['history']??[],'status','draftId');
+    $mexpect('a substitution leaves the original submission accepted and the invoice NFS-e substituted',
+        ($isubs->find($id,$cid,$mS['draft'])['status']??null)==='accepted'&&($msr['nfse']['status']??null)==='accepted'
+        &&$mSnew>0&&$mSnew!==$mS['draft']&&($mShist[$mS['draft']]??null)==='substituted');
+    $mSsent=count($mailer->sent);
+    $mexpect('a substituted NFS-e is never e-mailed: manual send refused, automatic not sent, nothing logged',
+        $mcode(static fn()=>$msvc->send($id,$cid,$mS['draft'],$cnpj,true,'qa@example.org'))==='nfse_substituted'
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mS['draft'],$cnpj,true))==='nfse_substituted'
+        &&$msvc->autoSend($mS['row'])==='substituted'&&count($mailer->sent)===$mSsent&&$mlog($mS['draft'])===[]);
+    $h=$t->requestModule($a,$app,'POST',$cip.'/drafts/'.$mS['draft'].'/email',
+        ['issuerCnpj'=>$cnpj,'confirmSend'=>true,'testAddress'=>'qa@example.org']);
+    $mexpect('the draft send route answers 409 nfse_substituted for the replaced NFS-e',($h['code']??0)===409
+        &&($h['body']['error']??null)==='nfse_substituted'&&count($mailer->sent)===$mSsent);
+    $mexpect('the replacement is the current NFS-e (it passes the check; only its evidence is missing)',
+        $mcode(static fn()=>$msvc->send($id,$cid,$mSnew,$cnpj,true,$ienv==='production'?'':'qa@example.org'))
+            ==='evidence_not_retrieved');
+    // A cancellation in progress (signing) blocks every send
+    $mC=$maccept('MC',$mailTaker,'production','53',true);
+    $mcan=$ievi->reserveCancellation($isubs->find($id,$cid,$mC['draft'])??[],hash('sha256','mail-cancel-'.$tag),
+        hash('sha256','mail-cancel-request-'.$tag),'1','Synthetic cancellation reason',$a);
+    $ievi->transition((int)$mcan['id'],['reserved'],(int)$mcan['attempts'],'signing');
+    $mexpect('an NFS-e whose cancellation is in progress is not sent (manual 409 code, automatic skipped)',
+        ($ievi->findCancellation($id,$cid,$mC['draft'])['status']??null)==='signing'
+        &&$mcode(static fn()=>$msvc->send($id,$cid,$mC['draft'],$cnpj,true))==='nfse_cancellation_pending'
+        &&$msvc->autoSend($mC['row'])==='cancellation_pending'&&count($mailer->sent)===$mSsent&&$mlog($mC['draft'])===[]);
+
+    // Hook: FiscalEvidenceService calls the mail service; a failure never breaks the consultation
+    $escls2='OCA\\LibreFinanceNfse\\Service\\FiscalEvidenceService';
+    $wired=new \ReflectionProperty($escls2,'mail');
+    $mexpect('the container wires the mail service into the evidence consultation',
+        $wired->getValue(\OCP\Server::get($escls2)) instanceof $mcls);
+    $throwing=new class{public int $n=0;public function autoSend(array $r):string{$this->n++;throw new \RuntimeException('synthetic');}};
+    $hookSvc=new $escls2(\OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),$isubs,$ievi,
+        \OCP\Server::get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceGateway::class),$msession,new \Psr\Log\NullLogger(),false,$throwing);
+    $hook=new \ReflectionMethod($escls2,'autoMail');
+    $mexpect('a failing automatic e-mail is reported as failed, never thrown',$hook->invoke($hookSvc,$mE['row'])==='failed'&&$throwing->n===1);
+
+    // Cancelled NFS-e and authorization
+    $minv->cancel($id,$cid,$mD['doc'],$cnpj,'',true,'1','Synthetic cancellation reason','',null);
+    $mexpect('a cancelled NFS-e is not sent',
+        $mcode(static fn()=>$msvc->send($id,$cid,$mD['draft'],$cnpj,true))==='nfse_cancelled');
+    $h=$t->requestModule($a,$app,'POST',$cip.'/drafts/'.$mP['draft'].'/email',['issuerCnpj'=>$cnpj]);
+    $mexpect('the send route needs the literal confirmation (nothing sent)',($h['code']??0)===422
+        &&($h['body']['error']??null)==='explicit_send_confirmation_required');
+    $h=$t->requestModule($a,$app,'POST',$nfseOf($mE['doc']+1000000).'/email',['issuerCnpj'=>$cnpj,'confirmSend'=>true]);
+    $mexpect('the invoice send route refuses an invoice without an accepted NFS-e',($h['code']??0)===409
+        &&($h['body']['error']??null)==='nfse_not_accepted');
+    $hl=$t->requestModule($a,$app,'GET',$nfseOf($mP['doc']).'/email-log?issuerCnpj='.$cnpj,null);
+    $mexpect('the operator reads the invoice log',($hl['code']??0)===200&&count($hl['body']['mails']??[])===5);
+    $outs=[$t->requestModule($b,$app,'GET',$msPath.'?issuerCnpj='.$cnpj,null),
+        $t->requestModule($b,$app,'POST',$nfseOf($mP['doc']).'/email',['issuerCnpj'=>$cnpj,'confirmSend'=>true]),
+        $t->requestModule($b,$app,'GET',$cip.'/drafts/'.$mP['draft'].'/email-log?issuerCnpj='.$cnpj,null)];
+    $mexpect('an outsider gets 404 on settings, send and log',array_column($outs,'code')===[404,404,404]);
+    $t->check('email: grant viewer',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+    try{
+        $vs=[$t->requestModule($b,$app,'GET',$msPath.'?issuerCnpj='.$cnpj,null),
+            $t->requestModule($b,$app,'POST',$msPath,['issuerCnpj'=>$cnpj,'autoSend'=>false]),
+            $t->requestModule($b,$app,'POST',$nfseOf($mP['doc']).'/email',['issuerCnpj'=>$cnpj,'confirmSend'=>true]),
+            $t->requestModule($b,$app,'POST',$cip.'/drafts/'.$mP['draft'].'/email',['issuerCnpj'=>$cnpj,'confirmSend'=>true]),
+            $t->requestModule($b,$app,'GET',$nfseOf($mP['doc']).'/email-log?issuerCnpj='.$cnpj,null)];
+        $mexpect('a viewer gets 403 on settings, send and log, and nothing changed',array_column($vs,'code')===[403,403,403,403,403]
+            &&count($mlog($mP['draft']))===5);
+    }finally{
+        $t->check('email: revoke viewer',$a,'DELETE',$base.'/members/'.$b,null,200);
+    }
+}finally{
+    $msession->setUser(null);
+    foreach(['lfn_mail_log','lfn_mail_settings','lfn_artifact_files','lfn_fiscal_artifacts','lfn_fiscal_cancellations',
+        'lfn_submission_events','lfn_submissions','lfn_invoice_nfse'] as $table){
+        $q=$mdb->getQueryBuilder();
+        $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$mint)))->executeStatement();
+    }
+}
+$mexpect('all e-mail assertions executed',$mailChecks>=40);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
@@ -3045,4 +3330,5 @@ if(($policyChecks??0)>=23){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
 if(($approxChecks??0)>=13){echo 'LF_NFSE_APPROXIMATE_PASS'.PHP_EOL;}
 if(($invoiceChecks??0)>=44){echo 'LF_NFSE_INVOICE_PASS'.PHP_EOL;}
 if(($artifactChecks??0)>=24){echo 'LF_NFSE_ARTIFACTS_PASS'.PHP_EOL;}
+if(($mailChecks??0)>=41){echo 'LF_NFSE_EMAIL_PASS'.PHP_EOL;}
 $t->finish();

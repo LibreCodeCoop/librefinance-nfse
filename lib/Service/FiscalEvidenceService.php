@@ -73,10 +73,14 @@ final class FiscalEvidenceService {
      *        layout of kind `nfse` says (root folder and the single placeholder template configured in LibreFinance;
      *        the XML and the PDF differ only by extension). Documents of both environments use the same layout:
      *        restricted-environment documents have no fiscal validity, so the folder must be one meant for that.
+     * @param ?object $mail NfseMailService (autoSend()): e-mail of the accepted NFS-e to its taker once its XML and
+     *        DANFSe are preserved, when the company enabled it (default off; docs/TAKER-EMAIL.md). Never breaks a
+     *        consultation.
      */
     public function __construct(private object $finance, private FiscalSubmissionRepository $subs,
         private FiscalEvidenceRepository $repo, private FiscalEvidenceGateway $gateway,
-        private object $session, private LoggerInterface $logger, private bool $layoutFiles = false) {}
+        private object $session, private LoggerInterface $logger, private bool $layoutFiles = false,
+        private ?object $mail = null) {}
 
     /** @return array<string,mixed> */
     public function show(int $spaceId, int $companyId, int $draftId): array {
@@ -467,10 +471,32 @@ final class FiscalEvidenceService {
             $files[$file['kind']] = $this->storeArtifactFile($row, $file['artifactId'], $file['kind'], $file['content'],
                 $fileFacts, $uid);
         }
-        return ['consulted' => true, 'outcome' => (string)$out['outcome'], 'code' => $out['code'] ?? null,
+        $result = ['consulted' => true, 'outcome' => (string)$out['outcome'], 'code' => $out['code'] ?? null,
             'stateChanged' => $changed, 'note' => $note, 'artifactIds' => $artifacts, 'layoutFiles' => $files,
             'printableAvailable' => is_string($out['danfse'] ?? null) && $out['danfse'] !== '',
             'printableCode' => $out['danfseCode'] ?? null];
+        if ($this->mail !== null && $newFiles !== [] && (string)$out['outcome'] === 'accepted') {
+            // The evidence of an accepted NFS-e just became available: the optional automatic e-mail to the taker.
+            $result['autoMail'] = $this->autoMail($row);
+        }
+        return $result;
+    }
+
+    /**
+     * NfseMailService::autoSend() on the fresh submission row; whatever happens, the consultation (already
+     * committed) is unaffected.
+     * @param array<string,mixed> $row
+     */
+    private function autoMail(array $row): string {
+        try {
+            $fresh = $this->subs->find((int)$row['space_id'], (int)$row['company_id'], (int)$row['draft_id']) ?? $row;
+            $code = $this->mail->autoSend($fresh);
+            return is_string($code) ? $code : 'failed';
+        } catch (\Throwable $e) {
+            $this->logger->warning('librefinance_nfse automatic NFS-e e-mail failed', ['app' => 'librefinance_nfse',
+                'event' => 'nfse_mail_auto', 'submissionId' => (int)$row['id'], 'exception' => $e::class]);
+            return 'failed';
+        }
     }
 
     /** @param array<string,mixed> $row */

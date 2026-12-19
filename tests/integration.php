@@ -3322,6 +3322,439 @@ try{
     }
 }
 $mexpect('all e-mail assertions executed',$mailChecks>=40);
+// ---- Bulk NFS-e from invoices and monthly report (docs/BULK-AND-ADN.md); synthetic data, no wire ----
+$bulkChecks=0;
+$bexpect=static function(string $label,bool $cond) use ($expect,&$bulkChecks):void{
+    $bulkChecks++;$expect('bulk: '.$label,$cond);
+};
+$bcode=static function(callable $work):string{
+    try{$work();return 'no_error';}catch(\DomainException $e){return $e->getMessage();}
+};
+$adnChecks=0;
+$aexpect2=static function(string $label,bool $cond) use ($expect,&$adnChecks):void{
+    $adnChecks++;$expect('adn: '.$label,$cond);
+};
+$bulkPath=$cip.'/invoice-nfse/bulk';
+$bdb=\OCP\Server::get(\OCP\IDBConnection::class);
+$bint=\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT;
+$bsession=\OCP\Server::get(\OCP\IUserSession::class);
+$bsession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+$adnRoot=sys_get_temp_dir().'/lfn-adncred-'.bin2hex(random_bytes(6));
+try{
+    $bprofiles=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\IssuerProfileService::class);
+    $bprof=$bprofiles->get($id,$cid,$cnpj)['profile'];
+    $brev=(int)$bprof['revision'];$benv=(string)$bprof['environment'];
+    $docB1=$mkInvoice('B1',$taker,$catIssue,true);
+    $docB2=$mkInvoice('B2',$taker,$catIssue,true);
+    $docBR=$mkInvoice('BR',$taker,$catRefuse,true);
+    $docBD=$mkInvoice('BD',$taker,$catIssue,false);
+    $emitIds=implode(',',[$docB1,$docB2,$docB1,$docBR,$docBD,99999999]);
+    // The invoice's NFS-e status from the list route: null = none, 'missing' = no such entry.
+    $bstatus=static function(int $doc) use ($t,$a,$app,$cip):?string{
+        $row=$t->requestModule($a,$app,'GET',$cip.'/invoice-nfse?ids='.$doc,null)['body']['invoices'][0]??[];
+        return array_key_exists('status',$row)?$row['status']:'missing';
+    };
+    // HTTP: request validation and the request-level gates (real services, default-off opt-ins)
+    $h=$t->requestModule($a,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'emit','documentIds'=>$docB1.',x','facts'=>$ifacts]);
+    $bexpect('a malformed id list is refused',($h['code']??0)===422&&($h['body']['error']??null)==='invalid_document_id');
+    $h=$t->requestModule($a,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'emit',
+        'documentIds'=>implode(',',range(1,51)),'facts'=>$ifacts]);
+    $bexpect('more than 50 invoices are refused',($h['code']??0)===422&&($h['body']['error']??null)==='bulk_too_many_documents');
+    $h=$t->requestModule($a,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'issue','documentIds'=>(string)$docB1]);
+    $bexpect('an unknown mode is refused',($h['code']??0)===422&&($h['body']['error']??null)==='bulk_mode_invalid');
+    $h=$t->requestModule($a,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'submit','documentIds'=>(string)$docB1,
+        'expectedProfileRevision'=>$brev,'authorizeRestrictedSubmission'=>'true','authorizeProductionSubmission'=>'true']);
+    $bexpect('bulk submission needs the literal authorization (nothing emitted)',($h['code']??0)===422
+        &&($h['body']['error']??null)==='explicit_authorization_required'&&$bstatus($docB1)===null);
+    $h=$t->requestModule($a,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'submit','documentIds'=>(string)$docB1,
+        'expectedProfileRevision'=>$brev,'authorizeRestrictedSubmission'=>true,'authorizeProductionSubmission'=>true]);
+    $bexpect('bulk submission stays gated by the environment opt-in (default off), nothing emitted',($h['code']??0)===403
+        &&($h['body']['error']??null)===$benv.'_submission_disabled'&&$bstatus($docB1)===null);
+    $h=$t->requestModule($b,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'emit','documentIds'=>(string)$docB1]);
+    $bexpect('an outsider cannot run a bulk request',($h['code']??0)===404);
+    // HTTP: emission of a selection with per-invoice results
+    $h=$t->requestModule($a,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'emit','documentIds'=>$emitIds,'facts'=>$ifacts]);
+    $res=array_column($h['body']['results']??[],null,'documentId');
+    $bexpect('bulk emission: duplicates collapsed, one result per invoice with its code',($h['code']??0)===200
+        &&($h['body']['requested']??null)===5&&count($res)===5
+        &&($res[$docB1]['outcome']??null)==='created'&&($res[$docB1]['status']??null)==='draft'&&($res[$docB1]['nfseId']??0)>0
+        &&($res[$docB2]['outcome']??null)==='created'
+        &&($res[$docBR]['outcome']??null)==='error'&&($res[$docBR]['code']??null)==='category_issuance_refused'
+        &&($res[$docBD]['outcome']??null)==='error'&&($res[$docBD]['code']??null)==='invoice_not_issued'
+        &&($res[99999999]['code']??null)==='document_not_found'
+        &&($h['body']['summary']??null)===['created'=>2,'error'=>3]&&array_key_exists('aborted',$h['body']??[])&&$h['body']['aborted']===null
+        &&is_int($h['body']['runId']??null));
+    $h2=$t->requestModule($a,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'emit','documentIds'=>[$docB1,$docB2],'facts'=>$ifacts]);
+    $res2=array_column($h2['body']['results']??[],null,'documentId');
+    $bexpect('bulk emission is idempotent per invoice (JSON id array accepted)',($h2['code']??0)===200
+        &&($res2[$docB1]['outcome']??null)==='replayed'&&($res2[$docB1]['nfseId']??null)===($res[$docB1]['nfseId']??-1)
+        &&($res2[$docB2]['nfseId']??null)===($res[$docB2]['nfseId']??-1));
+    $runs=$t->requestModule($a,$app,'GET',$cip.'/invoice-nfse/bulk-runs?issuerCnpj='.$cnpj.'&limit=5',null);
+    $bexpect('the runs are recorded, newest first, with their results',($runs['code']??0)===200
+        &&($runs['body']['runs'][0]['id']??null)===($h2['body']['runId']??-1)
+        &&($runs['body']['runs'][1]['summary']??null)===['created'=>2,'error'=>3]
+        &&count($runs['body']['runs'][1]['results']??[])===5&&($runs['body']['runs'][1]['createdBy']??null)===$a);
+    // Service-level submission: real InvoiceNfseService over synthetic submission/evidence doubles (no wire)
+    $bclock=0.0;
+    $bwire=new class($isubs,$a){
+        public string $outcome='accepted';public string $env='restricted';public ?string $throw=null;public int $n=0;
+        public bool $crash=false;
+        public ?\Closure $after=null;
+        /** @var list<array<string,mixed>> */ public array $calls=[];
+        public function __construct(private object $repo,private string $uid){}
+        public function submit(int $s,int $c,int $d,string $cnpj,string $env,mixed $auth,string $hash,int $rev,
+            string $date,array $facts,mixed $pauth=null,?string $required=null):array{
+            $this->calls[]=['draft'=>$d,'auth'=>$auth,'pauth'=>$pauth,'rev'=>$rev];
+            if($this->after!==null){($this->after)();}
+            if($this->throw!==null){throw new \DomainException($this->throw);}
+            if($this->crash){throw new \RuntimeException('synthetic unexpected failure');}
+            $this->n++;
+            $row=$this->repo->reserve($s,$c,$d,$hash,$rev,'synthetic-rev',$cnpj,$this->env,'20261208',$this->uid,'00077');
+            $fields=$this->outcome==='accepted'?['access_key'=>'3304557'.str_pad((string)(880000+$this->n),43,'0',STR_PAD_LEFT),
+                'nfse_number'=>(string)(500+$this->n),'issued_at'=>'2026-12-10T10:00:00-03:00']:['error_code'=>'E0001'];
+            $this->repo->transition((int)$row['id'],['reserved'],(int)$row['attempts'],$this->outcome,$fields);
+            return ['submission'=>['status'=>$this->outcome],'replayed'=>false,'submitted'=>true,'recorded'=>true];
+        }
+    };
+    $bwire->env=$benv;
+    $bgw=new class{public bool $on=true;/** @var list<string> */ public array $asked=[];
+        public function enabled(string $e):bool{$this->asked[]=$e;return $this->on;}};
+    $bprodProfiles=new class($brev){public function __construct(private int $rev){}
+        public function get(int $s,int $c,string $cnpj):array{return ['profile'=>['environment'=>'production','revision'=>$this->rev]];}};
+    $binv=$mkInv($bwire,$evd);
+    $bcls='OCA\\LibreFinanceNfse\\Service\\BulkNfseService';
+    // The clock closure is built outside the arrow function: an arrow function captures $bclock by value, so a
+    // by-reference use() nested inside it would bind to that frozen copy and the time budget would never elapse.
+    $bclockFn=static function() use (&$bclock):float{return $bclock;};
+    $mkBulk=static fn(object $profiles)=>new $bcls(\OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),$bdb,$binv,
+        $profiles,$bgw,$bsession,$bclockFn);
+    $bsvc=$mkBulk($bprofiles);
+    $bprod=$mkBulk($bprodProfiles);
+    $two=$docB1.','.$docB2;
+    $bexpect('production bulk needs the literal production flag of the bulk request, before the opt-in and any invoice',
+        $bcode(static fn()=>$bprod->run($id,$cid,$cnpj,'submit',$two,true,null,$brev,[]))==='production_authorization_required'
+        &&$bcode(static fn()=>$bprod->run($id,$cid,$cnpj,'submit',$two,true,'true',$brev,[]))==='production_authorization_required'
+        &&$bgw->asked===[]&&$bwire->calls===[]);
+    $bgw->on=false;
+    $bexpect('production bulk with the flag still needs the production opt-in',
+        $bcode(static fn()=>$bprod->run($id,$cid,$cnpj,'submit',$two,true,true,$brev,[]))==='production_submission_disabled'
+        &&$bgw->asked===['production']&&$bwire->calls===[]);
+    $bgw->on=true;
+    $bexpect('a stale profile revision refuses the whole request',
+        $bcode(static fn()=>$bsvc->run($id,$cid,$cnpj,'submit',$two,true,null,$brev-1,[]))==='stale_profile_revision'
+        &&$bwire->calls===[]);
+    $sr=$bsvc->run($id,$cid,$cnpj,'submit',$two,true,true,$brev,[]);
+    $sres=array_column($sr['results'],null,'documentId');
+    $bexpect('bulk submission submits each draft with the raw flags and reports the accepted NFS-e',
+        count($bwire->calls)===2&&($bwire->calls[0]['auth']??null)===true&&($bwire->calls[0]['pauth']??null)===true
+        &&($bwire->calls[0]['rev']??null)===$brev
+        &&($sres[$docB1]['outcome']??null)==='accepted'&&($sres[$docB1]['status']??null)==='accepted'
+        &&strlen((string)($sres[$docB1]['accessKey']??''))===50&&($sres[$docB2]['outcome']??null)==='accepted'
+        &&($sr['summary']??null)===['accepted'=>2]&&($sr['environment']??null)===$benv);
+    $again=$bsvc->run($id,$cid,$cnpj,'submit',$two,true,true,$brev,[]);
+    $bexpect('an accepted NFS-e is never submitted again by a bulk run',count($bwire->calls)===2
+        &&array_column($again['results'],'code')===['already_accepted','already_accepted']
+        &&array_column($again['results'],'outcome')===['skipped','skipped']);
+    // A gate refusal met while running stops the run; the time budget stops starting submissions
+    $docB3=$mkInvoice('B3',$taker,$catIssue,true);$docB4=$mkInvoice('B4',$taker,$catIssue,true);
+    $docB5=$mkInvoice('B5',$taker,$catIssue,true);
+    $bwire->throw=$benv.'_submission_disabled';
+    $gr=$bsvc->run($id,$cid,$cnpj,'submit',$docB3.','.$docB4,true,true,$brev,[]);
+    $bexpect('a gate refusal stops the run and leaves the rest not attempted',count($bwire->calls)===3
+        &&($gr['aborted']??null)===$benv.'_submission_disabled'
+        &&array_column($gr['results'],'outcome')===['error','not_attempted']
+        &&($gr['results'][1]['code']??null)===$benv.'_submission_disabled');
+    $bwire->throw=null;
+    $bwire->after=static function() use (&$bclock):void{$bclock+=1000.0;};
+    $tb=$bsvc->run($id,$cid,$cnpj,'submit',$docB3.','.$docB4,true,true,$brev,[]);
+    $bexpect('the time budget stops starting submissions (repeat the request for the rest)',count($bwire->calls)===4
+        &&array_column($tb['results'],'outcome')===['accepted','not_attempted']
+        &&($tb['aborted']??null)==='time_budget_exceeded');
+    $bwire->after=null;$bclock=0.0;
+    $bwire->outcome='rejected';
+    $rj=$bsvc->run($id,$cid,$cnpj,'submit',(string)$docB5,true,true,$brev,[]);
+    $bexpect('a rejection is reported per invoice',($rj['results'][0]['outcome']??null)==='rejected'
+        &&($rj['results'][0]['code']??null)==='submission_rejected'&&($rj['results'][0]['status']??null)==='rejected');
+    $bwire->outcome='accepted';
+    // An unexpected (non-domain) failure of one invoice: internal_error, the run stops and is still recorded
+    $docB6=$mkInvoice('B6',$taker,$catIssue,true);
+    $bwire->crash=true;
+    $calls=count($bwire->calls);
+    $ie=$bsvc->run($id,$cid,$cnpj,'submit',$docB4.','.$docB6,true,true,$brev,[]);
+    $bwire->crash=false;
+    $iq=$bdb->getQueryBuilder();
+    $iq->select('run_mode','aborted')->from('lfn_bulk_runs')
+        ->where($iq->expr()->eq('id',$iq->createNamedParameter((int)($ie['runId']??0),$bint)));
+    $irow=$iq->executeQuery()->fetchAssociative()?:[];
+    $bexpect('an unexpected failure is internal_error, stops the run and the run is still recorded',
+        count($bwire->calls)===$calls+1&&($ie['aborted']??null)==='internal_error'
+        &&array_column($ie['results'],'outcome')===['error','not_attempted']
+        &&array_column($ie['results'],'code')===['internal_error','internal_error']
+        &&($irow['run_mode']??null)==='submit'&&($irow['aborted']??null)==='internal_error');
+    $bsub=$binv->substitute($id,$cid,$docB3,$cnpj,'01','Synthetic substitution reason',[]);
+    $calls=count($bwire->calls);
+    $ps=$bsvc->run($id,$cid,$cnpj,'submit',(string)$docB3,true,true,$brev,[]);
+    $bexpect('a pending substitution is never submitted by a bulk run',count($bwire->calls)===$calls
+        &&($ps['results'][0]['outcome']??null)==='skipped'&&($ps['results'][0]['code']??null)==='substitution_pending');
+    $bq=$bdb->getQueryBuilder();
+    $bq->select('run_mode','requested','aborted','results')->from('lfn_bulk_runs')
+        ->where($bq->expr()->eq('id',$bq->createNamedParameter((int)$gr['runId'],$bint)));
+    $grow=$bq->executeQuery()->fetchAssociative()?:[];
+    $bexpect('the run row keeps the mode, the abort code and the per-invoice results',($grow['run_mode']??null)==='submit'
+        &&(int)($grow['requested']??0)===2&&($grow['aborted']??null)===$benv.'_submission_disabled'
+        &&count(json_decode((string)($grow['results']??'{}'),true)['results']??[])===2);
+    $t->check('bulk: grant viewer',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+    try{
+        $vr=$t->requestModule($b,$app,'GET',$cip.'/invoice-nfse/bulk-runs?issuerCnpj='.$cnpj,null);
+        $vb=$t->requestModule($b,$app,'POST',$bulkPath,['issuerCnpj'=>$cnpj,'mode'=>'emit','documentIds'=>(string)$docB5]);
+        $vp=$t->requestModule($b,$app,'GET',$cip.'/nfse-report?issuerCnpj='.$cnpj.'&competence=2026-12&environment='.$benv,null);
+        $bexpect('a viewer reads runs and the report but cannot run a bulk request',($vr['code']??0)===200
+            &&($vb['code']??0)===403&&($vp['code']??0)===200);
+    }finally{
+        $t->check('bulk: revoke viewer',$a,'DELETE',$base.'/members/'.$b,null,200);
+    }
+    // Monthly report: accepted NFS-e of the competence; authorized XML amounts when preserved
+    $b1=$binv->status($id,$cid,$docB1)['nfse'];$b2=$binv->status($id,$cid,$docB2)['nfse'];
+    $b1row=$isubs->find($id,$cid,(int)$b1['draftId'])??[];
+    $rpt=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\NfseReportService::class);
+    $r0=$rpt->monthly($id,$cid,$cnpj,'2026-12',$benv);
+    $bexpect('the report lists the accepted NFS-e of the month from the drafts when no XML is preserved',
+        count($r0['rows'])===3&&($r0['summary']['issued']??null)===3&&($r0['summary']['withoutAuthorizedXml']??null)===3
+        &&($r0['summary']['serviceMinor']??null)===30000&&($r0['summary']['issMinor']??null)===0
+        &&($r0['rows'][0]['source']??null)==='draft'&&array_key_exists('issMinor',$r0['rows'][0]??[])&&$r0['rows'][0]['issMinor']===null
+        &&in_array($docB1,array_column($r0['rows'],'documentId'),true));
+    $rxml='<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'."\n".'  <infNFSe Id="NFS'.$b1['accessKey'].'">'."\n"
+        .'    <nNFSe>501</nNFSe>'."\n".'    <valores><vISSQN>2.00</vISSQN><vLiq>98.50</vLiq></valores>'."\n"
+        .'    <DPS><infDPS Id="DPS1"><dCompet>2026-12-10</dCompet><prest><CNPJ>'.$cnpj.'</CNPJ></prest>'
+        .'<toma><CNPJ>11222333000181</CNPJ></toma><valores><vServPrest><vServ>100.00</vServ></vServPrest>'
+        .'<trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>2</tpRetISSQN></tribMun>'
+        .'<tribFed><vRetIRRF>1.50</vRetIRRF></tribFed></trib></valores></infDPS></DPS>'."\n".'  </infNFSe>'."\n".'</NFSe>';
+    $ievi->addArtifact(['submission_id'=>(int)$b1row['id'],'space_id'=>$id,'company_id'=>$cid,'draft_id'=>(int)$b1['draftId'],
+        'kind'=>'nfse_xml','media_type'=>'application/xml','content'=>$rxml,'identity_verified'=>1,'source'=>'consult','created_by'=>$a]);
+    $binv->cancel($id,$cid,$docB2,$cnpj,'',true,'1','Synthetic cancellation reason','',null);
+    $r1=$rpt->monthly($id,$cid,$cnpj,'2026-12',$benv);
+    $rows1=array_column($r1['rows'],null,'documentId');
+    $bexpect('authorized XML amounts: ISS withheld, withheld IRRF, net value',($rows1[$docB1]['source']??null)==='authorized_xml'
+        &&($rows1[$docB1]['issMinor']??null)===200&&($rows1[$docB1]['issWithheld']??null)===true
+        &&($rows1[$docB1]['irrfMinor']??null)===150&&($rows1[$docB1]['federalWithheldMinor']??null)===150
+        &&($rows1[$docB1]['liquidMinor']??null)===9850);
+    $bexpect('a cancelled NFS-e stays listed but is not in the totals',($rows1[$docB2]['status']??null)==='cancelled'
+        &&($r1['summary']['cancelled']??null)===1&&($r1['summary']['issued']??null)===2
+        &&($r1['summary']['serviceMinor']??null)===20000&&($r1['summary']['issWithheldMinor']??null)===200
+        &&($r1['summary']['issDueMinor']??null)===0&&($r1['summary']['irrfMinor']??null)===150
+        &&($r1['summary']['withoutAuthorizedXml']??null)===1);
+    $csv=$t->requestModule($a,$app,'GET',$cip.'/nfse-report?issuerCnpj='.$cnpj.'&competence=2026-12&environment='.$benv.'&format=csv',null);
+    $bexpect('the report downloads as CSV',($csv['code']??0)===200
+        &&str_starts_with((string)($csv['body']['unexpected_non_json']??''),'competence,status,environment,source'));
+    $bad=[$t->requestModule($a,$app,'GET',$cip.'/nfse-report?issuerCnpj='.$cnpj.'&competence=2026-13',null),
+        $t->requestModule($a,$app,'GET',$cip.'/nfse-report?issuerCnpj='.$cnpj.'&competence=2026-12&environment=x',null),
+        $t->requestModule($b,$app,'GET',$cip.'/nfse-report?issuerCnpj='.$cnpj.'&competence=2026-12',null)];
+    $bexpect('report: invalid competence and environment (422), outsider (404)',array_column($bad,'code')===[422,422,404]
+        &&($bad[0]['body']['error']??null)==='competence_invalid'&&($bad[1]['body']['error']??null)==='environment_invalid');
+    $bexpect('the report of another month is empty',($rpt->monthly($id,$cid,$cnpj,'2026-11',$benv)['rows']??null)===[]);
+    // SEFIN accepted the substitute (its submission row accepted directly, no invoice sync): the stored link of the
+    // original still says accepted, but the report derives substituted and totals only the substitute.
+    $subDraft=(int)($bsub['nfse']['draftId']??0);
+    $origDraft=(int)(array_values(array_filter($r1['rows'],static fn(array $r):bool=>$r['documentId']===$docB3))[0]['draftId']??0);
+    $sdr=$isubs->draft($id,$cid,$subDraft)??[];
+    $srow=$isubs->reserve($id,$cid,$subDraft,(string)($sdr['request_hash']??str_repeat('0',64)),$brev,'synthetic-rev',$cnpj,
+        $benv,'20261208',$a,'00077');
+    $isubs->transition((int)$srow['id'],['reserved'],(int)$srow['attempts'],'accepted',
+        ['access_key'=>'3304557'.str_pad('770001',43,'0',STR_PAD_LEFT),'nfse_number'=>'777',
+        'issued_at'=>'2026-12-11T10:00:00-03:00']);
+    $lq=$bdb->getQueryBuilder();
+    $lq->select('status')->from('lfn_invoice_nfse')
+        ->where($lq->expr()->eq('draft_id',$lq->createNamedParameter($origDraft,$bint)));
+    $storedOrig=$lq->executeQuery()->fetchOne();
+    $r2=$rpt->monthly($id,$cid,$cnpj,'2026-12',$benv);
+    $rows2=array_column($r2['rows'],null,'draftId');
+    $bexpect('an original replaced by an accepted substitute is substituted in the report even before any sync',
+        $subDraft>0&&$origDraft>0&&$storedOrig==='accepted'
+        &&($rows2[$origDraft]['status']??null)==='substituted'&&($rows2[$subDraft]['status']??null)==='issued'
+        &&($rows2[$subDraft]['documentId']??null)===$docB3
+        &&($r2['summary']['issued']??null)===2&&($r2['summary']['substituted']??null)===1
+        &&($r2['summary']['cancelled']??null)===1&&($r2['summary']['withoutAuthorizedXml']??null)===1
+        &&($r2['summary']['serviceMinor']??null)===10000+(int)($rows2[$subDraft]['serviceMinor']??-1));
+
+    // ---- ADN DF-e distribution by NSU (read-only); synthetic certificate and a fake wire ----
+    $h=$t->requestModule($a,$app,'POST',$cip.'/adn/sync',['issuerCnpj'=>$cnpj]);
+    $aexpect2('ADN sync is off by default (no certificate read, no wire)',($h['code']??0)===403
+        &&($h['body']['error']??null)===$benv.'_submission_disabled');
+    $h=$t->requestModule($a,$app,'GET',$cip.'/adn/status?issuerCnpj='.$cnpj,null);
+    $aexpect2('ADN status: no cursor yet, sync disabled',($h['code']??0)===200&&($h['body']['cursors']??null)===[]
+        &&($h['body']['syncEnabled']??null)===['restricted'=>false,'production'=>false]);
+    $outs=[$t->requestModule($b,$app,'POST',$cip.'/adn/sync',['issuerCnpj'=>$cnpj]),
+        $t->requestModule($b,$app,'GET',$cip.'/adn/status?issuerCnpj='.$cnpj,null),
+        $t->requestModule($b,$app,'GET',$cip.'/adn/documents?issuerCnpj='.$cnpj,null)];
+    $aexpect2('an outsider gets 404 on sync, status and documents',array_column($outs,'code')===[404,404,404]);
+    // A credential for the profile's reference, in a fresh provider root
+    preg_match('/:([A-Za-z0-9_.-]{8,64})$/D',(string)$bprof['credentialRef'],$crm);
+    $adnRev=$crm[1]??'synthetic-ref-1';$adnPw='synthetic-adn-'.$tag;
+    mkdir($adnRoot,0750);$adnRoot=realpath($adnRoot);
+    $adir=$adnRoot;
+    foreach(['fiscal-certificate',$benv,'space-'.$id,'company-'.$cid,$adnRev] as $seg){$adir.='/'.$seg;mkdir($adir,0750);}
+    foreach(['binding.json'=>json_encode(['schema'=>1,'status'=>'active','spaceId'=>$id,'companyId'=>$cid,'issuerCnpj'=>$cnpj,
+        'environment'=>$benv,'purpose'=>'dps-signing','credentialRevision'=>$adnRev]),
+        'certificate.pfx'=>$mkCert('SYNTHETIC ISSUER:'.$cnpj,$adnPw)['pfx'],'password'=>$adnPw] as $file=>$data){
+        file_put_contents($adir.'/'.$file,$data);chmod($adir.'/'.$file,0600);
+    }
+    $adnResolver=new \OCA\LibreFinanceNfse\Service\FiscalCredentialResolver(
+        new \OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider($adnRoot));
+    $atcls='OCA\\LibreFinanceNfse\\Service\\AdnDistributionTransport';
+    $ascls='OCA\\LibreFinanceNfse\\Service\\AdnSyncService';
+    $mkAdn=static fn(bool $on)=>new $ascls(\OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),$bdb,$bprofiles,
+        $adnResolver,new $atcls($on,$fake,$on),$bsession);
+    $adnBase=$atcls::BASES[$benv];
+    $kLocal=(string)$b1['accessKey'];$kExt='3304557'.str_pad('990001',43,'0',STR_PAD_LEFT);
+    $kRecv='3550308'.str_pad('990002',43,'0',STR_PAD_LEFT);
+    $nfseXml=static fn(string $key,string $emit,string $toma,string $vServ,string $num)=>
+        '<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">'."\n".'  <infNFSe Id="NFS'.$key.'">'."\n"
+        .'    <nNFSe>'.$num.'</nNFSe>'."\n".'    <emit><CNPJ>'.$emit.'</CNPJ></emit>'."\n"
+        .'    <DPS><infDPS Id="DPS'.$num.'"><dCompet>2026-12-15</dCompet><prest><CNPJ>'.$emit.'</CNPJ></prest>'
+        .'<toma><CNPJ>'.$toma.'</CNPJ></toma><valores><vServPrest><vServ>'.$vServ.'</vServ></vServPrest></valores>'
+        .'</infDPS></DPS>'."\n".'  </infNFSe>'."\n".'</NFSe>';
+    $xLocal=$nfseXml($kLocal,$cnpj,'11222333000181','100.00','501');
+    $xExt=$nfseXml($kExt,$cnpj,'11222333000181','250.00','9001');
+    $xRecv=$nfseXml($kRecv,'11222333000181',$cnpj,'75.00','42');
+    $xEvt='<evento xmlns="http://www.sped.fazenda.gov.br/nfse"><infEvento Id="EVT1"><chNFSe>'.$kLocal.'</chNFSe></infEvento></evento>';
+    $lote=static fn(array $docs,array $over=[])=>json_encode(array_replace(['StatusProcessamento'=>'DOCUMENTOS_LOCALIZADOS',
+        'LoteDFe'=>array_map(static fn(array $d)=>['NSU'=>$d[0],'ChaveAcesso'=>$d[1],'TipoDocumento'=>$d[2],'TipoEvento'=>$d[3],
+            'ArquivoXml'=>base64_encode(gzencode($d[4])),'DataHoraGeracao'=>'2026-12-15T10:00:00-03:00'],$docs),
+        'Alertas'=>[],'Erros'=>[],'TipoAmbiente'=>'HOMOLOGACAO','VersaoAplicativo'=>'synthetic',
+        'DataHoraProcessamento'=>'2026-12-15T10:00:00-03:00'],$over));
+    $none=[404,json_encode(['StatusProcessamento'=>'NENHUM_DOCUMENTO_LOCALIZADO','LoteDFe'=>[],'Alertas'=>[],'Erros'=>[]])];
+    $fake->onWire=null;$fake->log=[];$fake->urls=[];$fake->script=[[200,'{}']];
+    $aexpect2('disabled ADN transport: refused before any credential read or wire',
+        $bcode(static fn()=>$mkAdn(false)->sync($id,$cid,$cnpj))===$benv.'_submission_disabled'&&$fake->log===[]);
+    $aexpect2('page count is bounded',$bcode(static fn()=>$mkAdn(true)->sync($id,$cid,$cnpj,21))==='adn_pages_invalid'&&$fake->log===[]);
+    $fake->script=[[200,$lote([[1,$kLocal,'NFSE',null,$xLocal],[2,$kExt,'NFSE',null,$xExt],[3,$kRecv,'NFSE',null,$xRecv]])],
+        [200,$lote([[4,$kLocal,'EVENTO','101101',$xEvt]])],$none];
+    $adn=$mkAdn(true);
+    $s1=$adn->sync($id,$cid,$cnpj);
+    $q='?lote=true&cnpjConsulta='.$cnpj;
+    $aexpect2('sync: GET DFe by NSU on the official ADN contributor host, cursor advancing, until no documents',
+        $fake->urls===['GET '.$adnBase.'/DFe/0'.$q,'GET '.$adnBase.'/DFe/3'.$q,'GET '.$adnBase.'/DFe/4'.$q]);
+    $aexpect2('sync: documents stored and classified, cursor at the last NSU',($s1['lastNsu']??null)===4&&($s1['startNsu']??null)===0
+        &&($s1['finished']??null)===true&&($s1['stored']??null)===4&&($s1['pages']??null)===2
+        &&($s1['byRole']??null)===['emitted'=>2,'received'=>1,'intermediated'=>0,'event'=>1,'unknown'=>0]
+        &&($s1['readOnly']??null)===true&&!str_contains(json_encode($s1),'PRIVATE KEY'));
+    $st=$t->requestModule($a,$app,'GET',$cip.'/adn/status?issuerCnpj='.$cnpj,null);
+    $rec=$st['body']['reconciliation'][$benv]??[];
+    $aexpect2('status: cursor and reconciliation with the local NFS-e (issued elsewhere, cancelled elsewhere)',
+        ($st['code']??0)===200&&($st['body']['cursors'][0]['lastNsu']??null)===4&&array_key_exists('lastError',$st['body']['cursors'][0]??[])
+        &&$st['body']['cursors'][0]['lastError']===null
+        &&($rec['emittedKnownLocally']??null)===1&&($rec['emittedNotKnownLocally']??null)===1
+        &&($rec['cancellationEvents']??null)===1&&($rec['cancelledElsewhere']??null)===1);
+    $dl=$t->requestModule($a,$app,'GET',$cip.'/adn/documents?issuerCnpj='.$cnpj.'&role=emitted&notKnownOnly=1',null);
+    $aexpect2('documents: the NFS-e issued elsewhere, with its facts and without the XML',($dl['code']??0)===200
+        &&count($dl['body']['documents']??[])===1&&($dl['body']['documents'][0]['accessKey']??null)===$kExt
+        &&($dl['body']['documents'][0]['serviceMinor']??null)===25000&&($dl['body']['documents'][0]['nfseNumber']??null)==='9001'
+        &&($dl['body']['documents'][0]['competence']??null)==='2026-12-15'&&($dl['body']['documents'][0]['knownLocally']??null)===false
+        &&!array_key_exists('xml',$dl['body']['documents'][0]));
+    $all=$adn->documents($id,$cid,$cnpj,'','',false,0,2);
+    $page2=$adn->documents($id,$cid,$cnpj,'','',false,(int)$all['nextAfterId'],2);
+    $aexpect2('documents page by id; the known one links its local submission',count($all['documents'])===2
+        &&($all['documents'][0]['knownLocally']??null)===true&&($all['documents'][0]['local']['submissionId']??null)===(int)$b1row['id']
+        &&count($page2['documents'])===2&&$page2['nextAfterId']===null&&($page2['documents'][1]['eventType']??null)==='101101');
+    $one=$adn->document($id,$cid,$cnpj,(int)$dl['body']['documents'][0]['id']);
+    $aexpect2('one document returns the XML exactly as distributed',($one['xml']??null)===$xExt
+        &&($one['document']['xmlSha256']??null)===hash('sha256',$xExt));
+    $rep=$rpt->monthly($id,$cid,$cnpj,'2026-12',$benv);
+    $aexpect2('the monthly report counts the NFS-e issued elsewhere',($rep['adn']??null)===['emittedNotKnownLocally'=>1,'serviceMinor'=>25000]);
+    $fake->log=[];$fake->urls=[];$fake->script=[[200,$lote([[4,$kLocal,'EVENTO','101101',$xEvt]])]];
+    $s2=$adn->sync($id,$cid,$cnpj);
+    $aexpect2('a repeated NSU is not stored twice; the cursor stays and the run ends',($s2['duplicates']??null)===1
+        &&($s2['stored']??null)===0&&($s2['lastNsu']??null)===4&&($s2['finished']??null)===true
+        &&$fake->urls===['GET '.$adnBase.'/DFe/4'.$q]);
+    // A gzip payload inflating past 4 x XML_MAX is refused by the transport before nfse-php decodes it
+    $kBomb='3304557'.str_pad('990003',43,'0',STR_PAD_LEFT);
+    $fake->log=[];$fake->urls=[];
+    $fake->script=[[200,$lote([[5,$kBomb,'NFSE',null,str_repeat('<a/>',intdiv($ascls::XML_MAX*4,4)+1)]])]];
+    $tooLarge=null;
+    try{$adn->sync($id,$cid,$cnpj);}catch(\OCA\LibreFinanceNfse\Service\AdnSyncException $e){$tooLarge=$e;}
+    $st3=$adn->status($id,$cid,$cnpj);
+    $aexpect2('an oversized gzip payload is refused (adn_response_too_large), nothing stored, cursor kept',$tooLarge!==null
+        &&$tooLarge->getMessage()==='adn_response_too_large'&&$tooLarge->httpStatus===null&&count($fake->log)===1
+        &&($st3['cursors'][0]['lastNsu']??null)===4&&($st3['cursors'][0]['lastError']??null)==='adn_response_too_large'
+        &&count($adn->documents($id,$cid,$cnpj,'','',false,0,100)['documents'])===4);
+    $fake->log=[];$fake->urls=[];$fake->script=[[500,'{"Erros":[{"Codigo":"X","Descricao":"interno"}]}']];
+    $failed=null;
+    try{$adn->sync($id,$cid,$cnpj);}catch(\OCA\LibreFinanceNfse\Service\AdnSyncException $e){$failed=$e;}
+    $st2=$adn->status($id,$cid,$cnpj);
+    $aexpect2('an upstream failure: stable code and status only, cursor kept, error recorded',$failed!==null
+        &&$failed->getMessage()==='adn_query_failed'&&$failed->httpStatus===500&&count($fake->log)===1
+        &&($st2['cursors'][0]['lastNsu']??null)===4&&($st2['cursors'][0]['lastError']??null)==='adn_query_failed');
+    $apply=new \ReflectionMethod($ascls,'apply');
+    $stats=['documents'=>0,'stored'=>0,'duplicates'=>0,'withoutNsu'=>0,'byRole'=>array_fill_keys(['emitted','received','intermediated','event','unknown'],0)];
+    $dist=new \LibreCodeCoop\NfsePHP\Dto\AdnDistributionData('DOCUMENTOS_LOCALIZADOS',
+        [new \LibreCodeCoop\NfsePHP\Dto\AdnDocumentData(9,$kExt,'NFSE',null,$xExt)],[],[],'HOMOLOGACAO',null,'');
+    $concurrent=$bcode(static fn()=>$apply->invokeArgs($adn,[$id,$cid,$benv,$cnpj,$a,3,$dist,&$stats]));
+    $aexpect2('a batch is committed only with the cursor it was read from (fenced, rolled back otherwise)',
+        $concurrent==='adn_sync_concurrent'&&count($adn->documents($id,$cid,$cnpj,'','',false,0,100)['documents'])===4);
+    $guard=new $atcls(true,$fake,true);
+    $other=$atcls::BASES[$benv==='production'?'restricted':'production'];
+    foreach(['POST'=>['POST',$adnBase.'/DFe/0'.$q],'other environment host'=>['GET',$other.'/DFe/0'.$q],
+        'SEFIN host'=>['GET','https://sefin.producaorestrita.nfse.gov.br/SefinNacional/nfse'],
+        'malformed NSU'=>['GET',$adnBase.'/DFe/abc?lote=true'],'unlisted path'=>['GET',$adnBase.'/NFSe/'.$kExt],
+        'traversal'=>['GET',$adnBase.'/DFe/../0?lote=true']] as $label=>[$verb,$url]){
+        $fake->log=[];$blocked=false;
+        try{$guard->session($benv)->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:$verb,url:$url,headers:[],body:null,timeoutSeconds:5));}
+        catch(\Throwable $e){$blocked=true;}
+        $aexpect2('ADN guard refuses '.$label,$blocked&&$fake->log===[]);
+    }
+    $aexpect2('no certificate files remain after an ADN sync',glob(sys_get_temp_dir().'/lfn-adn-*')===[]);
+    $t->check('adn: grant viewer',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+    try{
+        $vs=[$t->requestModule($b,$app,'GET',$cip.'/adn/status?issuerCnpj='.$cnpj,null),
+            $t->requestModule($b,$app,'GET',$cip.'/adn/documents?issuerCnpj='.$cnpj,null),
+            $t->requestModule($b,$app,'GET',$cip.'/adn/documents/'.(int)$one['document']['id'].'?issuerCnpj='.$cnpj,null),
+            $t->requestModule($b,$app,'POST',$cip.'/adn/sync',['issuerCnpj'=>$cnpj])];
+        $aexpect2('a viewer reads the status and the document list, but not the XML nor sync',
+            array_column($vs,'code')===[200,200,403,403]&&count($vs[1]['body']['documents']??[])===4);
+    }finally{
+        $t->check('adn: revoke viewer',$a,'DELETE',$base.'/members/'.$b,null,200);
+    }
+    // XML parsing guards: a DOCTYPE or a document over XML_MAX is never parsed
+    $kBig='3304557'.str_pad('990004',43,'0',STR_PAD_LEFT);
+    $xBig=str_replace('<nNFSe>9002</nNFSe>','<nNFSe>9002</nNFSe><pad>'.str_repeat('x',$ascls::XML_MAX).'</pad>',
+        $nfseXml($kBig,$cnpj,'11222333000181','60.00','9002'));
+    $xDoctype='<?xml version="1.0"?><!DOCTYPE NFSe [<!ENTITY v "1.00">]>'.$xExt;
+    $rcls='OCA\\LibreFinanceNfse\\Service\\NfseReportService';
+    $aexpect2('XML with a DOCTYPE or over XML_MAX is not parsed (metadata and report values)',
+        $ascls::metadata($xExt)['key']===$kExt&&$ascls::metadata($xBig)['key']===null&&$ascls::metadata($xBig)['number']===null
+        &&$ascls::metadata($xDoctype)['key']===null&&$rcls::values($xDoctype)===null&&$rcls::values($xBig)===null);
+    // The cursor follows the documents of the page, not ultimoNSU; an oversized document keeps metadata and hash only
+    $fake->log=[];$fake->urls=[];
+    $fake->script=[[200,$lote([[5,$kBig,'NFSE',null,$xBig]],['UltimoNSU'=>99])],$none];
+    $s3=$adn->sync($id,$cid,$cnpj);
+    $aexpect2('a page with documents advances the cursor to its highest NSU, never to ultimoNSU',($s3['lastNsu']??null)===5
+        &&($s3['stored']??null)===1&&($s3['finished']??null)===true
+        &&$fake->urls===['GET '.$adnBase.'/DFe/4'.$q,'GET '.$adnBase.'/DFe/5'.$q]);
+    $bigDoc=$adn->documents($id,$cid,$cnpj,'','',false,0,100)['documents'];
+    $bigDoc=array_values(array_filter($bigDoc,static fn(array $d):bool=>($d['nsu']??null)===5))[0]??[];
+    $bigOne=$bigDoc===[]?[]:$adn->document($id,$cid,$cnpj,(int)$bigDoc['id']);
+    $aexpect2('an oversized ADN document keeps only its envelope metadata, size and hash',($bigDoc['accessKey']??null)===$kBig
+        &&array_key_exists('nfseNumber',$bigDoc)&&$bigDoc['nfseNumber']===null&&($bigDoc['xmlSize']??0)===strlen($xBig)
+        &&($bigDoc['xmlSha256']??null)===hash('sha256',$xBig)&&array_key_exists('xml',$bigOne)&&$bigOne['xml']===null);
+}finally{
+    $bsession->setUser(null);
+    foreach(['lfn_adn_documents','lfn_adn_cursors','lfn_bulk_runs','lfn_artifact_files','lfn_fiscal_artifacts',
+        'lfn_fiscal_cancellations','lfn_submission_events','lfn_submissions','lfn_invoice_nfse'] as $table){
+        $q=$bdb->getQueryBuilder();
+        $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$bint)))->executeStatement();
+    }
+    if(is_dir($adnRoot)){
+        $it=new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($adnRoot,\FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST);
+        foreach($it as $f){
+            if($f->isLink()||$f->isFile()){@chmod($f->getPathname(),0600);@unlink($f->getPathname());}
+            else{@rmdir($f->getPathname());}
+        }
+        @rmdir($adnRoot);
+    }
+}
+$bexpect('all bulk assertions executed',$bulkChecks>=28);
+$aexpect2('all ADN assertions executed',$adnChecks>=27);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
@@ -3331,4 +3764,6 @@ if(($approxChecks??0)>=13){echo 'LF_NFSE_APPROXIMATE_PASS'.PHP_EOL;}
 if(($invoiceChecks??0)>=44){echo 'LF_NFSE_INVOICE_PASS'.PHP_EOL;}
 if(($artifactChecks??0)>=24){echo 'LF_NFSE_ARTIFACTS_PASS'.PHP_EOL;}
 if(($mailChecks??0)>=41){echo 'LF_NFSE_EMAIL_PASS'.PHP_EOL;}
+if(($bulkChecks??0)>=29){echo 'LF_NFSE_BULK_PASS'.PHP_EOL;}
+if(($adnChecks??0)>=28){echo 'LF_NFSE_ADN_PASS'.PHP_EOL;}
 $t->finish();

@@ -116,44 +116,12 @@ final class MunicipalParametersService {
     }
 
     /**
-     * Short-lived 0600 PEM files of the client certificate in a private 0700 directory, removed
-     * before returning (the pinned client takes file paths).
+     * Short-lived PEM files of the client certificate (ClientCertificateFiles), removed before returning.
      * @param callable(CertConfig):array<string,mixed> $operation
      * @return array<string,mixed>
      */
     private function withFiles(FiscalCredentialMaterial $m, string $cnpj, callable $operation): array {
-        $parts = [];
-        if (!@openssl_pkcs12_read($m->container(), $parts, $m->password()) || !isset($parts['cert'], $parts['pkey'])) {
-            throw new FiscalCredentialException('credential_container_or_password_invalid');
-        }
-        $old = umask(0077);
-        $dir = sys_get_temp_dir() . '/lfn-par-' . bin2hex(random_bytes(12));
-        $files = [];
-        try {
-            if (!@mkdir($dir, 0700)) {
-                throw new FiscalCredentialException('credential_workspace_unavailable');
-            }
-            foreach (['transport-cert.pem' => (string)$parts['cert'], 'transport-key.pem' => (string)$parts['pkey']] as $name => $data) {
-                $files[$name] = $dir . '/' . $name;
-                if (file_put_contents($files[$name], $data) === false) {
-                    throw new FiscalCredentialException('credential_workspace_unavailable');
-                }
-                chmod($files[$name], 0600);
-            }
-            return $operation(new CertConfig($cnpj, '', 'unused', $files['transport-cert.pem'], $files['transport-key.pem']));
-        } finally {
-            foreach ($files as $file) {
-                if (is_file($file)) {
-                    @file_put_contents($file, str_repeat("\0", (int)@filesize($file)));
-                    @unlink($file);
-                }
-            }
-            if (is_dir($dir)) {
-                @rmdir($dir);
-            }
-            umask($old);
-            unset($parts);
-        }
+        return ClientCertificateFiles::with($m, $cnpj, 'lfn-par-', $operation);
     }
 
     private function requireLibrary(): void {

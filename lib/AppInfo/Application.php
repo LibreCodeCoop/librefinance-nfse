@@ -78,6 +78,24 @@ final class Application extends App implements IBootstrap {
                     null,
                     $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::PRODUCTION_CONFIG_KEY,false)===true);
             });
+        // ADN DF-e distribution (read-only, client certificate): same per-environment opt-ins, default off.
+        $context->registerService(\OCA\LibreFinanceNfse\Service\AdnDistributionTransport::class,
+            static function($c){
+                $config=$c->get(\OCP\IConfig::class);
+                return new \OCA\LibreFinanceNfse\Service\AdnDistributionTransport(
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::CONFIG_KEY,false)===true,
+                    null,
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::PRODUCTION_CONFIG_KEY,false)===true);
+            });
+        // Bulk NFS-e: loosely typed profile/gateway collaborators (see BulkNfseService), wired explicitly.
+        $context->registerService(\OCA\LibreFinanceNfse\Service\BulkNfseService::class,
+            static fn($c)=>new \OCA\LibreFinanceNfse\Service\BulkNfseService(
+                $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+                $c->get(\OCP\IDBConnection::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\InvoiceNfseService::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\IssuerProfileService::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalSubmissionGateway::class),
+                $c->get(\OCP\IUserSession::class)));
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalLookupService::class,
             static fn($c)=>new \OCA\LibreFinanceNfse\Service\FiscalLookupService(
                 $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),

@@ -2,14 +2,20 @@
 SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
 SPDX-License-Identifier: AGPL-3.0-or-later
 -->
-# Fiscal evidence and cancellation (restricted environment, API only)
+# Fiscal evidence and cancellation (API only)
 
-Version 0.5.0 adds retrieval and preservation of fiscal evidence and a cancellation
-operation on top of the restricted-environment submission of 0.4.0. Nothing here
-asserts official authorization, production fiscal validity or official schema
-compatibility: every response carries `restrictedOnly: true`,
-`productionFiscalValidity: false`, `officialSchemaVerified: false` and
-`authorizationStatus: null`. There is no UI in this release.
+Version 0.5.0 added retrieval and preservation of fiscal evidence and a cancellation
+operation on top of the restricted-environment submission of 0.4.0. Version 0.6.0
+extends both to the production environment (see [SUBMISSION.md](SUBMISSION.md)).
+Every operation runs in the environment stored with the submission, through that
+environment's fixed official host and its own server-owned opt-in
+(`librefinance_nfse_restricted_submission` or `librefinance_nfse_production_submission`,
+default off). Nothing here asserts official schema compatibility. Responses carry
+`environment`, `restrictedOnly` (`true` for a restricted submission),
+`productionFiscalValidity` (`true` only for an accepted production document),
+`officialSchemaVerified: false` and `authorizationStatus: null`; `fiscal-evidence` also
+reports `restrictedEvidenceEnabled` and `productionEvidenceEnabled`. There is no UI in
+this release.
 
 ## Routes
 
@@ -18,7 +24,7 @@ compatibility: every response carries `restrictedOnly: true`,
 | `GET /api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}/fiscal-evidence` | viewer | Submission identity, artifact metadata (id, kind, SHA-256, size), cancellation state. Never content, secrets or raw upstream bodies. |
 | `GET .../fiscal-evidence/{artifactId}` | operator | One artifact with `contentBase64`; size and SHA-256 are re-verified on every read (`artifact_integrity_failed` otherwise). |
 | `POST .../consult-fiscal-evidence` | operator | Read-only consultation by DPS identity (document) and by access key (cancellation event). |
-| `POST .../cancel-fiscal-document` | operator | Cancellation event 101101, sequence 1, of an accepted restricted document. |
+| `POST .../cancel-fiscal-document` | operator | Cancellation event 101101, sequence 1, of an accepted document, in the environment it was issued in. |
 
 Every read is scoped by workspace, company and draft; a foreign scope yields
 `draft_not_found`/`company_not_found`, never data. Company identity is verified through the
@@ -60,15 +66,19 @@ whose save failed (or that was preserved while the option was off) is not writte
 consultations; download it from the artifact route instead. Consultations are interactive (the signed-in
 operator), so the file is always written as that person.
 
-Until production issuing exists these are restricted-environment (non-fiscal) documents: only enable the
-option for a workspace whose NFS-e folder is meant for them.
+Documents of both environments use the same layout. Restricted-environment documents have no fiscal
+validity: only enable the option for a workspace whose NFS-e folder is meant for the environment its
+issuer profiles use.
 
 ## Cancellation
 
-Requires, in this order: operator role, company/CNPJ binding, restricted environment,
-`authorizeRestrictedCancellation` as a literal JSON `true`, the trusted server-owned opt-in
-(`librefinance_nfse_restricted_submission`, default off), a reason code (`1`, `2`, `9`) and
-15–255 character reason, an `idempotencyKey` (8–64 of `[A-Za-z0-9_.:-]`) and the exact
+Requires, in this order: operator role, company/CNPJ binding, `environment` (`restricted` or
+`production`, otherwise `environment_invalid`), `authorizeRestrictedCancellation` as a literal JSON
+`true`, for production also `authorizeProductionCancellation` as a literal JSON `true`
+(`production_authorization_required`, 422), the trusted server-owned opt-in of that environment
+(default off; `restricted_submission_disabled` / `production_submission_disabled`, 403), a reason
+code (`1`, `2`, `9`) and 15–255 character reason, an `idempotencyKey` (8–64 of `[A-Za-z0-9_.:-]`),
+a submission issued in that same environment (`submission_environment_mismatch`, 409) and the exact
 `expectedAccessKey` of an `accepted` submission.
 
 * One cancellation per document (`lfn_fiscal_cancellations`, unique submission and unique
@@ -82,8 +92,9 @@ Requires, in this order: operator role, company/CNPJ binding, restricted environ
   (`absent_after_consult`) permits an explicit, fenced retry with the same key; a `submitting` row
   is never reopened by absence alone.
 * A 2xx answer is `registered` only with an explicit `sucesso: true`; any other 2xx body is `uncertain`.
-* The signed event must carry the authorized reason code and text (`cMotivo`/`xMotivo`) or it is
-  refused (`event_identity_mismatch`) before the wire. An event read back is accepted only for type
+* The signed event must carry the authorized reason code and text (`cMotivo`/`xMotivo`) and the
+  environment's `tpAmb` (2 restricted, 1 production) or it is refused (`event_identity_mismatch`)
+  before the wire. An event read back is accepted only for type
   101101, sequence 1 and the exact access key.
 * The signed request is published as `cancellation_request_xml` whenever the cancellation is
   registered, whether the POST answered or a later consultation confirmed it (once per hash).
@@ -101,5 +112,5 @@ Requires, in this order: operator role, company/CNPJ binding, restricted environ
 * The restricted-environment answer formats for the event query (flat `eventoXmlGZipB64` and the
   nested `eventos` list) are those of the pinned client; real restricted behavior is unqualified.
 * Automated tests use a synthetic certificate and a controlled fake transport only; no real
-  transmission happens. Restricted-environment behavior must be qualified separately by the
-  coordinator.
+  transmission happens in either environment. Real restricted and production behavior must be
+  qualified separately by the coordinator.

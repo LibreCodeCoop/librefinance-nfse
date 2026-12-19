@@ -115,8 +115,21 @@ $t->checkModule('unknown simples option refused',$a,$app,'POST',$ip,
 $t->checkModule('apuration outside ME/EPP refused',$a,$app,'POST',$ip,
     array_replace($profile,['simplesOption'=>'1','simplesApuration'=>'2']),422,
     static fn(array $v):bool=>($v['error']??null)==='invalid_simples_apuration');
+foreach(['unknown'=>'staging','empty'=>'','upper case'=>'PRODUCTION','number'=>1] as $label=>$value){
+    $t->checkModule('unknown profile environment refused: '.$label,$a,$app,'POST',$ip,
+        array_replace($profile,['environment'=>$value]),422,
+        static fn(array $v):bool=>($v['error']??null)==='environment_invalid');
+}
+foreach(['zero'=>'0','above 49999'=>'50000','six digits'=>'000001','letters'=>'A1','negative'=>'-1','JSON number'=>7] as $label=>$value){
+    $t->checkModule('invalid DPS series refused: '.$label,$a,$app,'POST',$ip,
+        array_replace($profile,['dpsSeries'=>$value]),422,
+        static fn(array $v):bool=>($v['error']??null)==='dps_series_invalid');
+}
 $t->checkModule('save issuer profile revision',$a,$app,'POST',$ip,$profile,201,
     static fn(array $v):bool=>($v['revision']??null)===1);
+$t->checkModule('profile defaults to the restricted environment and series 00001',$a,$app,'GET',$ip,null,200,
+    static fn(array $v):bool=>($v['profile']['environment']??null)==='restricted'&&($v['profile']['dpsSeries']??null)==='00001'
+        &&($v['profile']['schemaVersion']??null)===3);
 $t->checkModule('identical profile replays revision',$a,$app,'POST',$ip,$profile,200,
     static fn(array $v):bool=>($v['replayed']??null)===true);
 $t->checkModule('changed profile appends revision',$a,$app,'POST',$ip,
@@ -441,8 +454,10 @@ PHP;
         /** @var list<string> */ public array $log=[];
         /** @var list<mixed> */ public array $script=[];
         public ?\Closure $onWire=null;
+        /** @var list<string> full URLs, to tell the environments' hosts apart */ public array $urls=[];
         public function request(\LibreCodeCoop\NfsePHP\Dto\HttpRequestData $r):\LibreCodeCoop\NfsePHP\Dto\HttpResponseData{
             $this->log[]=strtoupper($r->method).' '.parse_url($r->url,PHP_URL_PATH);
+            $this->urls[]=strtoupper($r->method).' '.$r->url;
             if($this->onWire!==null){($this->onWire)();}
             $next=array_shift($this->script)??[500,'{}'];
             if($next instanceof \Throwable){throw $next;}
@@ -481,8 +496,8 @@ PHP;
     $fake->log=[];$fake->script=[[201,$receiptJson]];
     $sexpect('disabled by default: no wire, no credential read',
         $scode(static fn()=>$mk(false,$fake)->submit($sbind(),$dps,$persist))==='restricted_submission_disabled'&&$fake->log===[]);
-    $sexpect('production environment refused even when enabled',
-        $scode(static fn()=>$mk(true,$fake)->submit($sbind('production'),$dps,$persist))==='restricted_environment_required'&&$fake->log===[]);
+    $sexpect('production refused while its own opt-in is off, even with restricted enabled',
+        $scode(static fn()=>$mk(true,$fake)->submit($sbind('production'),$dps,$persist))==='production_submission_disabled'&&$fake->log===[]);
     $sexpect('consultation also disabled by default',
         $scode(static fn()=>$mk(false,$fake)->consult($sbind(),'DPS1'))==='restricted_submission_disabled'&&$fake->log===[]);
     // Accepted receipt, evidence persisted before the wire, real signature
@@ -517,8 +532,8 @@ PHP;
     $fake->log=[];$fake->script=[[200,'']];
     $sexpect('numbering probe disabled by default',
         $scode(static fn()=>$mk(false,$fake)->probeUsedNumbers($sbind(),$pid,5,2,50))==='restricted_submission_disabled'&&$fake->log===[]);
-    $sexpect('numbering probe refuses the production environment',
-        $scode(static fn()=>$mk(true,$fake)->probeUsedNumbers($sbind('production'),$pid,5,2,50))==='restricted_environment_required'&&$fake->log===[]);
+    $sexpect('numbering probe refuses production while its opt-in is off',
+        $scode(static fn()=>$mk(true,$fake)->probeUsedNumbers($sbind('production'),$pid,5,2,50))==='production_submission_disabled'&&$fake->log===[]);
     $fake->log=[];$fake->script=[[200,''],[404,''],[200,''],[404,''],[404,''],[200,'']];
     $r=$mk(true,$fake)->probeUsedNumbers($sbind(),$pid,5,2,50);
     $sexpect('numbering probe finds the highest used number past a gap and stops after the free window',
@@ -594,6 +609,81 @@ PHP;
         catch(\Throwable $e){$blocked=true;}
         $sexpect('transport guard refuses '.$label,$blocked&&$fake->log===[]);
     }
+    // ---- Production environment (fake wire only): separate opt-in, official host, tpAmb 1, release 20260209 ----
+    $prodRev='synthetic-prod-1';
+    $pdir=$rootDir;
+    foreach(['fiscal-certificate','production','space-'.$id,'company-'.$cid,$prodRev] as $seg){
+        $pdir.='/'.$seg;if(!is_dir($pdir)){mkdir($pdir,0750);}
+    }
+    file_put_contents($pdir.'/binding.json',json_encode(array_replace($manifest,['environment'=>'production','credentialRevision'=>$prodRev])));
+    file_put_contents($pdir.'/certificate.pfx',$good['pfx']);file_put_contents($pdir.'/password',$password);
+    foreach(['binding.json','certificate.pfx','password'] as $f){chmod($pdir.'/'.$f,0600);}
+    $pbind=static fn(string $env='production'):CredBinding=>new CredBinding($id,$cid,$cnpj,$env,'dps-signing',4,$prodRev);
+    $mkp=static fn(bool $restricted,bool $production,\LibreCodeCoop\NfsePHP\Contracts\HttpTransportInterface $inner)
+        =>new $gcls($resolver,new $tcls($restricted,$inner,$production));
+    $sexpect('production transport is off by default',(new $tcls())->enabledFor('production')===false
+        &&(new $tcls(true,$fake))->enabledFor('production')===false&&(new $tcls(false,$fake,true))->enabledFor('restricted')===false);
+    $fake->log=[];$fake->script=[[201,$receiptJson]];
+    $sexpect('production disabled by default: refused before any credential read or wire',
+        $scode(static fn()=>$mkp(false,false,$fake)->submit($pbind(),$dps,$persist))==='production_submission_disabled'&&$fake->log===[]);
+    $sexpect('the production opt-in does not enable the restricted environment',
+        $scode(static fn()=>$mkp(false,true,$fake)->submit($sbind(),$dps,$persist))==='restricted_submission_disabled'&&$fake->log===[]);
+    $sexpect('a credential provisioned for restricted is not usable in production',
+        $code(static fn()=>$mkp(false,true,$fake)->submit($sbind('production'),$dps,$persist))==='credential_not_found'&&$fake->log===[]);
+    $pdps=new \LibreCodeCoop\NfsePHP\Dto\DpsData(cnpjPrestador:$cnpj,municipioIbge:'3304557',itemListaServico:'01.01',
+        valorServico:'100.00',aliquota:'2.00',discriminacao:'Synthetic development-only work',
+        tipoAmbiente:1,versaoAplicativo:'librefinance-nfse',numeroDps:'7',dataCompetencia:'2026-12-10',
+        codigoTributacaoNacional:'010101',documentoTomador:'11222333000181',nomeTomador:'Synthetic Recipient',
+        opcaoSimplesNacional:3,regimeEspecialTributacao:0,tributacaoIssqn:1,tipoRetencaoIss:1,
+        totalTributosPercentualFederal:'13.45',totalTributosPercentualEstadual:'0.00',totalTributosPercentualMunicipal:'2.00',
+        ibsCbsFinalidade:0,ibsCbsIndFinal:0,ibsCbsCodigoIndicadorOperacao:'100301',ibsCbsIndDest:0,ibsCbsCst:'000',
+        ibsCbsClassificacaoTributaria:'000001',codigoTributacaoMunicipal:'',codigoNbs:'115011000',
+        regimeApuracaoSimplesNacional:2,serie:'00042');
+    $pxml=(new \LibreCodeCoop\NfsePHP\Xml\XmlBuilder())->buildDps($pdps,'20260209');
+    $order=[];$fake->log=[];$fake->urls=[];$fake->script=[[201,$receiptJson]];
+    $fake->onWire=static function() use (&$order):void{$order[]='wire';};
+    $pr=$mkp(false,true,$fake)->submit($pbind(),$pdps,$persist,$pxml);
+    $fake->onWire=null;
+    $sexpect('production happy path: one POST to the official production host after evidence persistence',
+        ($pr['outcome']??null)==='accepted'&&$order===['persist','wire']
+        &&$fake->urls===['POST https://sefin.nfse.gov.br/SefinNacional/nfse']);
+    $sexpect('production DPS is signed with tpAmb 1, DPS layout 1.01 and the configured series in its identity',
+        is_string($pr['signedXml']??null)&&$verifySignature($pr['signedXml'])
+        &&str_contains($pr['signedXml'],'<tpAmb>1</tpAmb>')&&!str_contains($pr['signedXml'],'<tpAmb>2</tpAmb>')
+        &&preg_match('/<DPS[^>]*versao="1\.01"/',$pr['signedXml'])===1&&str_contains($pr['signedXml'],'<serie>00042</serie>')
+        &&str_contains($pr['signedXml'],'Id="DPS3304557'.'2'.$cnpj.'00042'.str_pad('7',15,'0',STR_PAD_LEFT).'"'));
+    $sexpect('production client uses the production release (20260209) and base URL',
+        \OCA\LibreFinanceNfse\Service\FiscalSubmissionGateway::environmentConfig('production')->dpsSchemaRelease==='20260209'
+        &&\OCA\LibreFinanceNfse\Service\FiscalSubmissionGateway::environmentConfig('production')->baseUrl==='https://sefin.nfse.gov.br/SefinNacional'
+        &&\OCA\LibreFinanceNfse\Service\FiscalSubmissionGateway::environmentConfig('restricted')->dpsSchemaRelease==='20261208');
+    $fake->log=[];$fake->urls=[];$fake->script=[[201,$receiptJson]];
+    $rr=$mkp(true,true,$fake)->submit($sbind(),$dps,$persist);
+    $sexpect('restricted path unchanged with both opt-ins on: restricted host, tpAmb 2, layout 1.02',
+        ($rr['outcome']??null)==='accepted'&&$fake->urls===['POST https://sefin.producaorestrita.nfse.gov.br/SefinNacional/nfse']
+        &&str_contains((string)$rr['signedXml'],'<tpAmb>2</tpAmb>')&&preg_match('/<DPS[^>]*versao="1\.02"/',(string)$rr['signedXml'])===1);
+    $fake->log=[];$fake->urls=[];$fake->script=[[404,'']];
+    $pc=$mkp(false,true,$fake)->consult($pbind(),'DPS000000000000000000000000000000000000000001');
+    $sexpect('production consultation is read-only on the production host',
+        ($pc['outcome']??null)==='absent'&&$fake->urls===['HEAD https://sefin.nfse.gov.br/SefinNacional/dps/000000000000000000000000000000000000000001']);
+    $both=new $tcls(true,$fake,true);
+    $pbase='https://sefin.nfse.gov.br/SefinNacional';
+    foreach(['restricted host in a production session'=>['production','POST',$base2.'/nfse'],
+        'production host in a restricted session'=>['restricted','POST',$pbase.'/nfse'],
+        'production host lookalike'=>['production','POST','https://sefin.nfse.gov.br.example.invalid/SefinNacional/nfse'],
+        'production userinfo trick'=>['production','POST','https://sefin.nfse.gov.br@example.invalid/SefinNacional/nfse'],
+        'production traversal'=>['production','GET',$pbase.'/dps/../nfse'],
+        'production unlisted method'=>['production','DELETE',$pbase.'/nfse/ABC']] as $label=>[$env,$m,$u]){
+        $fake->log=[];
+        $blocked=false;
+        try{$both->session($env)->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:$m,url:$u,headers:[],body:null,timeoutSeconds:5));}
+        catch(\Throwable $e){$blocked=true;}
+        $sexpect('transport guard refuses '.$label,$blocked&&$fake->log===[]);
+    }
+    $fake->log=[];$blocked=false;
+    try{(new $tcls(true,$fake))->session('production')->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:'POST',
+        url:$pbase.'/nfse',headers:[],body:null,timeoutSeconds:5));}catch(\Throwable $e){$blocked=true;}
+    $sexpect('a production session refuses the wire while production is off',$blocked&&$fake->log===[]);
+    $sexpect('unknown environment session refused',$scode(static fn()=>$both->session('staging'))==='environment_invalid');
     $sexpect('no credential files remain in the temporary area',glob(sys_get_temp_dir().'/lfn-sub-*')===[]);
     // ---- Installed database regressions: real IDBConnection, durable fencing only, fake wire only ----
     $haveNc=class_exists('OC',false)&&class_exists('OCP\\Server');
@@ -774,6 +864,38 @@ PHP;
             $sexpect('rolled-back row stays recoverable by consultation without another POST',
                 $repo->finalize($id5,['signing','submitting'],1,'accepted',['access_key'=>'SYNTHETICKEY0001'],null,$ev($sp1,'accepted'))===true
                 &&($get($id5)['status']??null)==='accepted'&&$events($id5)===1&&$fake->log===[]);
+            // Environments are separate SEFIN databases: the same series + number (and DPS id) once per environment
+            $zcnpj='33444555000100';
+            $zres=static fn(int $draft,string $env,string $serie='00001')=>$repo->reserve($sp1,1,$draft,
+                hash('sha256','synthetic-draft-'.$draft.'-'.$tag),4,'synthetic-ref-1',$zcnpj,$env,
+                $env==='production'?'20260209':'20261208','lfdbtest',$serie);
+            $zr=$zres(801,'restricted');$zp=$zres(802,'production');
+            $sexpect('same series and number reserved once per environment',
+                (int)$zr['dps_number']===1&&(int)$zp['dps_number']===1&&(int)$zr['id']!==(int)$zp['id']
+                &&($zr['environment']??null)==='restricted'&&($zp['environment']??null)==='production'
+                &&($zp['schema_release']??null)==='20260209');
+            $zid='DPS3304557'.'2'.$zcnpj.'00001'.str_pad('1',15,'0',STR_PAD_LEFT);
+            $sexpect('the same DPS id may be bound once in each environment',
+                $repo->bindDpsIdentity((int)$zr['id'],$zid,hash('sha256','a'))===true
+                &&$repo->bindDpsIdentity((int)$zp['id'],$zid,hash('sha256','b'))===true);
+            $zr2=$zres(803,'restricted');
+            $dupId=false;
+            try{$repo->bindDpsIdentity((int)$zr2['id'],$zid,hash('sha256','c'));}
+            catch(\OCP\DB\Exception $e){$dupId=$e->getReason()===\OCP\DB\Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION;}
+            $sexpect('the same DPS id is still unique within one environment',$dupId&&(int)$zr2['dps_number']===2);
+            $sexpect('next number is per environment and series',
+                $repo->nextNumber('restricted',$zcnpj)===3&&$repo->nextNumber('production',$zcnpj)===2
+                &&$repo->nextNumber('production',$zcnpj,'00042')===1);
+            $zs=$zres(804,'production','00042');
+            $sexpect('custom series is stored and numbered on its own',
+                ($zs['dps_serie']??null)==='00042'&&(int)$zs['dps_number']===1&&$repo->nextNumber('production',$zcnpj,'00042')===2);
+            $badSeries=[];
+            foreach(['00000','50000','1','abcde'] as $bs){
+                $badSeries[]=$scode(static fn()=>$repo->nextNumber('production',$zcnpj,$bs));
+            }
+            $sexpect('invalid series refused by the numbering',array_unique($badSeries)===['dps_series_invalid']);
+            $sexpect('unknown environment refused by the reservation',$scode(static fn()=>$zres(805,'staging'))==='environment_invalid'
+                &&$repo->find($sp1,1,805)===null);
         }finally{
             foreach([$sp1,$sp2] as $space){
                 $q=$db->getQueryBuilder();
@@ -852,6 +974,114 @@ PHP;
     $t->check('reactivate NFS-e after submission check',$a,'PUT',$base.'/modules/librefinance_nfse',['enabled'=>true],200);
     $t->checkModule('submission checks left drafts unchanged',$a,$app,'GET',$base.'/drafts',null,200,
         static fn(array $v):bool=>json_encode($v)===json_encode($list));
+    // ---- Production issuer profile over HTTP (default off: nothing can reach any wire) ----
+    $prodProfile=array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':'.$prodRev,
+        'environment'=>'production','dpsSeries'=>'42']);
+    $t->checkModule('production profile with series 42 saved as revision 6',$a,$app,'POST',$ip,$prodProfile,201,
+        static fn(array $v):bool=>($v['revision']??null)===6);
+    $t->checkModule('production profile stores the zero-padded series',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['environment']??null)==='production'&&($v['profile']['dpsSeries']??null)==='00042'
+            &&($v['profile']['revision']??null)===6);
+    $t->checkModule('padded series replays the same revision',$a,$app,'POST',$ip,array_replace($prodProfile,['dpsSeries'=>'00042']),200,
+        static fn(array $v):bool=>($v['replayed']??null)===true&&($v['revision']??null)===6);
+    $psub=$base.'/companies/'.$cid.'/drafts/'.$did.'/submit';
+    $pReq=array_replace($req,['environment'=>'production','schemaRelease'=>'20260209','expectedProfileRevision'=>6,
+        'authorizeRestrictedSubmission'=>true,'authorizeProductionSubmission'=>true]);
+    $t->checkModule('submit-restricted refuses a production profile',$a,$app,'POST',$sub,
+        array_replace($pReq,['environment'=>'restricted']),422,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_environment_required'&&!isset($v['submission']));
+    $t->checkModule('production submission is off by default',$a,$app,'POST',$psub,$pReq,403,
+        static fn(array $v):bool=>($v['error']??null)==='production_submission_disabled'&&!isset($v['submission']));
+    $noProdAuth=$pReq;unset($noProdAuth['authorizeProductionSubmission']);
+    foreach(['absent'=>null,'string true'=>'true','number one'=>1] as $label=>$value){
+        $t->checkModule('production submission needs the explicit production authorization: '.$label,$a,$app,'POST',$psub,
+            $value===null?$noProdAuth:array_replace($pReq,['authorizeProductionSubmission'=>$value]),422,
+            static fn(array $v):bool=>($v['error']??null)==='production_authorization_required'&&!isset($v['submission']));
+    }
+    $t->checkModule('the restricted authorization is still required for production',$a,$app,'POST',$psub,
+        array_replace($pReq,['authorizeRestrictedSubmission'=>false]),422,
+        static fn(array $v):bool=>($v['error']??null)==='explicit_authorization_required');
+    $t->checkModule('requested environment must match the profile',$a,$app,'POST',$psub,
+        array_replace($pReq,['environment'=>'restricted']),422,
+        static fn(array $v):bool=>($v['error']??null)==='environment_profile_mismatch');
+    $t->checkModule('unknown requested environment refused',$a,$app,'POST',$psub,
+        array_replace($pReq,['environment'=>'staging']),422,
+        static fn(array $v):bool=>($v['error']??null)==='environment_invalid');
+    $t->checkModule('refused production requests reserved nothing',$a,$app,'GET',$stat,null,200,
+        static fn(array $v):bool=>array_key_exists('submission',$v)&&$v['submission']===null
+            &&($v['productionSubmissionEnabled']??true)===false&&($v['restrictedSubmissionEnabled']??true)===false);
+    $t->checkModule('numbering follows the production profile',$a,$app,'GET',$numb.'?issuerCnpj='.$cnpj,null,200,
+        static fn(array $v):bool=>($v['environment']??null)==='production'&&($v['serie']??null)==='00042'
+            &&is_int($v['nextNumber']??null)&&($v['submissionEnabled']??true)===false
+            &&($v['productionSubmissionEnabled']??true)===false&&array_key_exists('restrictedSubmissionEnabled',$v));
+    $t->checkModule('numbering sync of a production profile is off by default (no wire)',$a,$app,'POST',$numb.'/sync',
+        ['issuerCnpj'=>$cnpj],403,static fn(array $v):bool=>($v['error']??null)==='production_submission_disabled');
+    // ---- Production submission through the real service, enabled production opt-in, fake wire only ----
+    $scls='OCA\\LibreFinanceNfse\\Service\\FiscalSubmissionService';
+    if($haveNc&&class_exists($scls)){
+        $pdb=\OCP\Server::get(\OCP\IDBConnection::class);
+        $pint=\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT;
+        $userSession=\OCP\Server::get(\OCP\IUserSession::class);
+        $userSession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+        $prodRepo=new $rcls($pdb);
+        $mkSvc=static fn(bool $restricted,bool $production)=>new $scls(
+            \OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+            \OCP\Server::get(\OCA\LibreFinanceNfse\Service\IssuerProfileService::class),
+            \OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class),
+            $prodRepo,$mkp($restricted,$production,$fake),$userSession,new \Psr\Log\NullLogger());
+        $psubmit=static fn(object $svc,array $over=[])=>$svc->submit($id,$cid,$did,$cnpj,$over['env']??'production',
+            array_key_exists('auth',$over)?$over['auth']:true,$hash,6,'2026-12-10',$facts,
+            array_key_exists('pauth',$over)?$over['pauth']:true,$over['required']??null);
+        try{
+            $fake->log=[];$fake->urls=[];$fake->script=[[201,$receiptJson]];
+            $sexpect('production enabled, production authorization missing: refused with nothing reserved or sent',
+                $scode(static fn()=>$psubmit($mkSvc(false,true),['pauth'=>null]))==='production_authorization_required'
+                &&$scode(static fn()=>$psubmit($mkSvc(false,true),['pauth'=>'true']))==='production_authorization_required'
+                &&$fake->log===[]&&$prodRepo->find($id,$cid,$did)===null);
+            $sexpect('production authorization without the production opt-in is refused with nothing sent',
+                $scode(static fn()=>$psubmit($mkSvc(true,false)))==='production_submission_disabled'
+                &&$fake->log===[]&&$prodRepo->find($id,$cid,$did)===null);
+            $sexpect('submit-restricted semantics refuse the production profile in the service too',
+                $scode(static fn()=>$psubmit($mkSvc(true,true),['env'=>'restricted','required'=>'restricted']))==='restricted_environment_required'
+                &&$fake->log===[]);
+            $before=$prodRepo->nextNumber('production',$cnpj,'00042');
+            $ps=$psubmit($mkSvc(false,true));
+            $prow=$prodRepo->find($id,$cid,$did)??[];
+            $sexpect('production submission accepted on the production host only',
+                ($ps['submission']['status']??null)==='accepted'&&($ps['submitted']??null)===true
+                &&$fake->urls===['POST https://sefin.nfse.gov.br/SefinNacional/nfse']);
+            $sexpect('production submission is recorded with environment, release 20260209, series and number',
+                ($prow['environment']??null)==='production'&&($prow['schema_release']??null)==='20260209'
+                &&($prow['dps_serie']??null)==='00042'&&(int)($prow['dps_number']??0)===$before
+                &&($prow['dps_id']??null)==='DPS3304557'.'2'.$cnpj.'00042'.str_pad((string)$before,15,'0',STR_PAD_LEFT)
+                &&str_contains((string)($prow['signed_xml']??''),'<tpAmb>1</tpAmb>')&&$verifySignature((string)($prow['signed_xml']??'')));
+            $sexpect('production projection: fiscal validity only for an accepted production document',
+                ($ps['submission']['environment']??null)==='production'&&($ps['submission']['restrictedOnly']??null)===false
+                &&($ps['submission']['productionFiscalValidity']??null)===true&&($ps['submission']['dpsSerie']??null)==='00042');
+            $sexpect('production numbering moved on for the configured series only',
+                $prodRepo->nextNumber('production',$cnpj,'00042')===$before+1);
+            $fake->log=[];
+            $replay=$psubmit($mkSvc(false,true));
+            $sexpect('accepted production submission replays without any POST',($replay['replayed']??null)===true&&$fake->log===[]);
+            $t->checkModule('restricted profile restored as revision 7',$a,$app,'POST',$ip,
+                array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-2']),201,
+                static fn(array $v):bool=>($v['revision']??null)===7);
+            $sexpect('the same draft revision is never reused in another environment',
+                $scode(static fn()=>$psubmit($mkSvc(true,true),['env'=>'restricted','pauth'=>null,'required'=>'restricted']))==='submission_environment_mismatch'
+                &&$fake->log===[]);
+        }finally{
+            $userSession->setUser(null);
+            foreach(['lfn_submission_events','lfn_submissions'] as $table){
+                $q=$pdb->getQueryBuilder();
+                $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$pint)))->executeStatement();
+            }
+        }
+    }else{
+        $sexpect('installed service available for the production submission regressions',false);
+        $t->checkModule('restricted profile restored as revision 7',$a,$app,'POST',$ip,
+            array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':synthetic-ref-2']),201,
+            static fn(array $v):bool=>($v['revision']??null)===7);
+    }
     $sexpect('all issue-specific submission assertions executed',$submissionChecks>=30);
     // ---- Fiscal evidence and cancellation (issue #13): synthetic certificate and controlled fake wire only ----
     $evidenceChecks=0;
@@ -882,9 +1112,15 @@ PHP;
     $noCancelAuth=$canReq;unset($noCancelAuth['authorizeRestrictedCancellation']);
     $t->checkModule('absent cancellation authorization denied',$a,$app,'POST',$ecan,$noCancelAuth,422,
         static fn(array $v):bool=>($v['error']??null)==='explicit_authorization_required');
-    $t->checkModule('production cancellation environment denied',$a,$app,'POST',$ecan,
+    $t->checkModule('production cancellation needs the explicit production authorization',$a,$app,'POST',$ecan,
         array_replace($canReq,['environment'=>'production']),422,
-        static fn(array $v):bool=>($v['error']??null)==='restricted_environment_required');
+        static fn(array $v):bool=>($v['error']??null)==='production_authorization_required');
+    $t->checkModule('production cancellation is off by default',$a,$app,'POST',$ecan,
+        array_replace($canReq,['environment'=>'production','authorizeProductionCancellation'=>true]),403,
+        static fn(array $v):bool=>($v['error']??null)==='production_submission_disabled'&&!isset($v['cancellation']));
+    $t->checkModule('unknown cancellation environment refused',$a,$app,'POST',$ecan,
+        array_replace($canReq,['environment'=>'staging']),422,
+        static fn(array $v):bool=>($v['error']??null)==='environment_invalid');
     $t->checkModule('unknown artifact refused',$a,$app,'GET',$evi.'/99999999',null,404,
         static fn(array $v):bool=>($v['error']??null)==='artifact_not_found');
     $t->checkModule('foreign company cannot read evidence',$a,$app,'GET',
@@ -957,9 +1193,9 @@ PHP;
         $scode(static fn()=>$emk(false,$fake)->lookupCancellation($ebind,$nfseKey))==='restricted_submission_disabled'&&$fake->log===[]);
     $eexpect('gateway cancellation disabled by default',
         $scode(static fn()=>$emk(false,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist))==='restricted_submission_disabled'&&$fake->log===[]);
-    $eexpect('gateway refuses the production environment even when enabled',
-        $scode(static fn()=>$emk(true,$fake)->retrieve($sbind('production'),'DPS1'))==='restricted_environment_required'
-        &&$scode(static fn()=>$emk(true,$fake)->cancel($sbind('production'),$nfseKey,'1',$reasonText,$persist))==='restricted_environment_required'
+    $eexpect('gateway refuses production while its own opt-in is off, even with restricted enabled',
+        $scode(static fn()=>$emk(true,$fake)->retrieve($sbind('production'),'DPS1'))==='production_submission_disabled'
+        &&$scode(static fn()=>$emk(true,$fake)->cancel($sbind('production'),$nfseKey,'1',$reasonText,$persist))==='production_submission_disabled'
         &&$fake->log===[]);
     $eguard=new $etcls(true,$fake);
     $ebase='https://sefin.producaorestrita.nfse.gov.br/SefinNacional';
@@ -986,6 +1222,27 @@ PHP;
         url:$ebase.'/nfse/'.$nfseKey.'/eventos/101101/1',headers:[],body:null,timeoutSeconds:5));}catch(\Throwable $e){$okGet=false;}
     $eexpect('only the cancellation session may POST the event and reads may fetch the event',
         $okPost&&$okGet&&$fake->log===[$evPost,$evGet]);
+    // Production evidence transport and cancellation: own opt-in, own host, tpAmb 1
+    $eboth=new $etcls(true,$fake,false,true);
+    $epbase='https://sefin.nfse.gov.br/SefinNacional';
+    foreach(['restricted host in a production cancellation session'=>['production','POST',$ebase.'/nfse/'.$nfseKey.'/eventos'],
+        'production host in a restricted cancellation session'=>['restricted','POST',$epbase.'/nfse/'.$nfseKey.'/eventos'],
+        'emission POST in a production cancellation session'=>['production','POST',$epbase.'/nfse']] as $label=>[$env,$m,$u]){
+        $fake->log=[];$blocked=false;
+        try{$eboth->session(true,$env)->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:$m,url:$u,headers:[],body:'{}',timeoutSeconds:5));}
+        catch(\Throwable $e){$blocked=true;}
+        $eexpect('evidence transport guard refuses '.$label,$blocked&&$fake->log===[]);
+    }
+    $epmk=static fn(bool $restricted,bool $production)=>new $egcls($resolver,new $etcls($restricted,$fake,false,$production));
+    $setWire([[200,'{"sucesso":true}']]);
+    $eexpect('production evidence is off by default',
+        $scode(static fn()=>$epmk(false,false)->cancel($pbind(),$nfseKey,'1',$reasonText,$persist))==='production_submission_disabled'
+        &&$fake->log===[]);
+    $setWire([[200,'{"sucesso":true}']]);$fake->urls=[];$psigned=null;
+    $pcr=$epmk(false,true)->cancel($pbind(),$nfseKey,'1',$reasonText,static function(string $s) use (&$psigned):void{$psigned=$s;});
+    $eexpect('production cancellation event: one POST on the production host, tpAmb 1, verifiable signature',
+        ($pcr['outcome']??null)==='registered'&&$fake->urls===['POST '.$epbase.'/nfse/'.$nfseKey.'/eventos']
+        &&is_string($psigned)&&str_contains($psigned,'<tpAmb>1</tpAmb>')&&$verifySignature($psigned));
 
     // Gateway: cancellation event is signed, persisted before the wire and never auto-retried
     $order=[];$setWire([[200,'{"sucesso":true}']]);
@@ -1079,6 +1336,11 @@ PHP;
     $matchRef=new \ReflectionMethod($escls,'eventMatches');
     $matchRef->setAccessible(true);
     $matcher=(new \ReflectionClass($escls))->newInstanceWithoutConstructor();
+    $eexpect('signed event tpAmb must match the environment',
+        is_string($signedEvent)&&is_string($psigned)
+        &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'1',$reasonText,'production')===false
+        &&$matchRef->invoke($matcher,$psigned,$nfseKey,'1',$reasonText,'production')===true
+        &&$matchRef->invoke($matcher,$psigned,$nfseKey,'1',$reasonText,'restricted')===false);
     $eexpect('signed event is bound to the authorized reason code and text',
         is_string($signedEvent)&&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'1',$reasonText)===true
         &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'2',$reasonText)===false
@@ -1131,10 +1393,18 @@ PHP;
         $eexpect('service consultation is off by default',$scode(static fn()=>$svcOff->consult($id,$cid,$did))==='restricted_submission_disabled'&&$fake->log===[]);
         $eexpect('service cancellation is off by default',
             $scode(static fn()=>$svcOff->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem))==='restricted_submission_disabled'&&$fake->log===[]);
-        $cancelCode=static fn(array $over=[])=>$scode(static fn()=>$svc->cancel($id,$cid,$did,
+        $cancelCode=static fn(array $over=[])=>$scode(static fn()=>($over['svc']??$svc)->cancel($id,$cid,$did,
             $over['cnpj']??$cnpj,$over['env']??'restricted',array_key_exists('auth',$over)?$over['auth']:true,
-            $over['key']??$nfseKey,$over['rc']??'1',$over['reason']??$reasonText,$over['idem']??$eidem));
-        $eexpect('cancellation environment must be restricted',$cancelCode(['env'=>'production'])==='restricted_environment_required');
+            $over['key']??$nfseKey,$over['rc']??'1',$over['reason']??$reasonText,$over['idem']??$eidem,$over['pauth']??null));
+        $eexpect('production cancellation needs the explicit production authorization',
+            $cancelCode(['env'=>'production'])==='production_authorization_required'
+            &&$cancelCode(['env'=>'production','pauth'=>'true'])==='production_authorization_required');
+        $eexpect('production cancellation refused while the production opt-in is off',
+            $cancelCode(['env'=>'production','pauth'=>true])==='production_submission_disabled');
+        $svcBoth=new $escls($fin,$subRepo,$evRepo,$epmk(true,true),$sess,new \Psr\Log\NullLogger());
+        $eexpect('a restricted document is never cancelled in production',
+            $cancelCode(['env'=>'production','pauth'=>true,'svc'=>$svcBoth])==='submission_environment_mismatch'
+            &&$cancelCode(['env'=>'staging'])==='environment_invalid'&&$fake->log===[]);
         foreach(['string true'=>'true','one'=>1,'null'=>null] as $label=>$value){
             $eexpect('service cancellation authorization literal true only: '.$label,$cancelCode(['auth'=>$value])==='explicit_authorization_required');
         }

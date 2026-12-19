@@ -15,6 +15,7 @@ Company-scoped issuer profiles (immutable revisions, scoped credential reference
 An API-only, offline DPS preparation (`docs/DPS-PREPARATION.md`) builds and validates an unsigned DPS with the pinned `nfse-php` revision; install the runtime with `composer install --no-dev --no-plugins --no-scripts` (PHP 8.3+, ext dom/libxml/mbstring/openssl). It never signs, reserves a number or contacts a fiscal service.
 
 Accepted NFS-e XML and DANFSe PDF can be saved in Nextcloud Files through LibreFinance itself, at the workspace's single NFS-e file layout template (configured in LibreFinance's file layout settings, kind NFS-e; default `{year}_Comprovantes de Pagamento/{month} - {month_name}/NFSe/{nfse_number}`): see `docs/ARTIFACT-PATHS.md`.
+Accepted NFS-e can be e-mailed to the taker (DANFSe and XML attached) through Nextcloud's mailer: off by default, automatic sending per company for production NFS-e only, manual send / resend with a log; see `docs/TAKER-EMAIL.md`.
 
 Per-category issuance policies (issue / do not issue, with justification and history) and fiscal associations of existing core taxes (ISSQN, PIS, COFINS, CSLL, IRRF, CP, IBS, CBS; due or withheld) are described in `docs/CATEGORY-AND-TAX-POLICIES.md`.
 

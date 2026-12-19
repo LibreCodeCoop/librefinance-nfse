@@ -144,8 +144,10 @@ next local number:
 ],
 ```
 
-Values must be positive integers keyed by a 14-digit CNPJ under `production` or
-`restricted`; anything else is ignored. A DPS rejected with E0014 is terminal: create
+Values must be integers from 1 through 2147483647 (the largest number the
+submission table stores) keyed by a 14-digit CNPJ under `production` or
+`restricted`; anything else is ignored. A reservation that would pass 2147483647
+is refused with `dps_number_exhausted`. A DPS rejected with E0014 is terminal: create
 a new draft after raising the floor. Gaps in the numbering are allowed.
 
 ## Known gaps and non-claims

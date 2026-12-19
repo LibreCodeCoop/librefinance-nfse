@@ -28,6 +28,8 @@ final class FiscalSubmissionRepository {
      * series+number with E0014.
      */
     public const NEXT_NUMBER_CONFIG_KEY = 'librefinance_nfse_dps_next_number';
+    /** Largest DPS number the `dps_number` column (4-byte integer) can store. */
+    public const MAX_NUMBER = 2147483647;
 
     /** @var array<string,array<string,int>> */
     private array $nextNumbers = [];
@@ -42,7 +44,7 @@ final class FiscalSubmissionRepository {
                 continue;
             }
             foreach ($byIssuer as $cnpj => $number) {
-                if (is_int($number) && $number >= 1 && $number <= 999999999999999
+                if (is_int($number) && $number >= 1 && $number <= self::MAX_NUMBER
                     && preg_match('/^\d{14}$/', (string)$cnpj) === 1) {
                     $this->nextNumbers[$environment][(string)$cnpj] = $number;
                 }
@@ -101,6 +103,10 @@ final class FiscalSubmissionRepository {
                 ->where($m->expr()->eq('issuer_cnpj', $m->createNamedParameter($issuerCnpj)))
                 ->andWhere($m->expr()->eq('dps_serie', $m->createNamedParameter(self::SERIE)));
             $next = max((int)$m->executeQuery()->fetchOne() + 1, $this->nextNumberFloor($environment, $issuerCnpj));
+            if ($next > self::MAX_NUMBER) {
+                // Never store a number that cannot be stored or submitted as reserved.
+                throw new \DomainException('dps_number_exhausted');
+            }
             $now = time();
             $i = IQueryBuilder::PARAM_INT;
             $q = $this->db->getQueryBuilder();

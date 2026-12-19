@@ -976,6 +976,13 @@ PHP;
         public function requireCompanyCnpj(int $s,string $m,int $c,string $cnpj):void{
             if(($this->companies[$s.':'.$c]??null)!==$cnpj){throw new \DomainException('company_not_found');}
         }
+        /** @var list<array<string,mixed>> */ public array $stored=[];
+        public ?string $fileError=null;
+        public function storeModuleFile(int $s,string $m,string $kind,string $subjectId,array $values,string $ext,string $content):array{
+            $this->stored[]=['space'=>$s,'module'=>$m,'kind'=>$kind,'subjectId'=>$subjectId,'values'=>$values,'ext'=>$ext,'content'=>$content];
+            if($this->fileError!==null){throw new \DomainException($this->fileError);}
+            return ['path'=>'/synthetic','evidence'=>[]];
+        }
     };
     $fin->companies[$id.':'.$cid]=$cnpj;
     $sess=new class{
@@ -994,7 +1001,7 @@ PHP;
         &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'2',$reasonText)===false
         &&$matchRef->invoke($matcher,$signedEvent,$nfseKey,'1',$reasonText.' & more')===false
         &&$matchRef->invoke($matcher,str_replace($reasonText,'',(string)$signedEvent),$nfseKey,'1',$reasonText)===false);
-    $svc=new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger());
+    $svc=new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger(),true);
     $svcOff=new $escls($fin,$subRepo,$evRepo,$emk(false,$fake),$sess,new \Psr\Log\NullLogger());
     $fetch=static function(string $table,string $where,int $value) use ($edb,$eint):array{
         $q=$edb->getQueryBuilder();
@@ -1101,6 +1108,13 @@ PHP;
         $eexpect('authoritative receipt resolves the ambiguous submission without reissuing',
             ($c4['submission']['status']??null)==='accepted'&&($c4['submission']['accessKey']??null)===$nfseKey
             &&($c4['submission']['nfseNumber']??null)==='77'&&$fake->log===$docLog);
+        $xmlStored=array_values(array_filter($fin->stored,static fn(array $f):bool=>$f['ext']==='xml'));
+        $eexpect('opt-in: the new NFS-e XML is saved once through the core file layout API, bound to its draft',
+            count($xmlStored)===1&&$xmlStored[0]['kind']==='nfse'&&$xmlStored[0]['module']==='librefinance_nfse'
+            &&$xmlStored[0]['subjectId']==='draft:'.$did&&$xmlStored[0]['content']===$nfseXml
+            &&($xmlStored[0]['values']['nfse_number']??null)==='77'&&($xmlStored[0]['values']['chave_acesso']??null)===$nfseKey
+            &&($xmlStored[0]['values']['cnpj']??null)===$cnpj&&preg_match('/^\d{4}-\d{2}-\d{2}$/D',(string)($xmlStored[0]['values']['date']??''))===1
+            &&($c4['document']['layoutFiles']['nfse_xml']??null)==='stored');
         $after=$subRepo->find($id,$cid,$did)??[];
         $eexpect('historical submission identity, DPS and signed evidence are preserved',
             $snapshot($after)===$snapshot($before)&&$verifySignature((string)$after['signed_xml'])
@@ -1129,6 +1143,21 @@ PHP;
             count(array_filter($fetch('lfn_fiscal_artifacts','submission_id',$sid),static fn(array $x):bool=>$x['kind']==='nfse_xml'))===1
             &&($c5['submission']['status']??null)==='accepted');
         $eexpect('consultation never POSTs',!in_array('POST /SefinNacional/nfse',$fake->log,true));
+        $eexpect('repeated consultation never saves the same NFS-e XML again',
+            count(array_filter($fin->stored,static fn(array $f):bool=>$f['ext']==='xml'))===1);
+        $saveRef=new \ReflectionMethod($escls,'saveLayoutFile');
+        $saveRef->setAccessible(true);
+        $saveRow=['space_id'=>$id,'draft_id'=>$did,'id'=>$sid];
+        $fin->fileError='file_root_not_configured';
+        $eexpect('a missing NFS-e folder is reported, never thrown',
+            $saveRef->invoke($svc,$saveRow,['date'=>'2026-11-20'],'xml','<x/>')==='file_root_not_configured');
+        $fin->fileError=null;
+        $storedBefore=count($fin->stored);
+        $eexpect('saving NFS-e files is off by default',
+            $saveRef->invoke(new $escls($fin,$subRepo,$evRepo,$emk(true,$fake),$sess,new \Psr\Log\NullLogger()),
+                $saveRow,['date'=>'2026-11-20'],'xml','<x/>')==='skipped'
+            &&$saveRef->invoke($svc,$saveRow,['date'=>'20/11/2026'],'xml','<x/>')==='invalid_file_date'
+            &&count($fin->stored)===$storedBefore);
 
         // Authorized retrieval and integrity
         $show=$svc->show($id,$cid,$did);

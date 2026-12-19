@@ -71,6 +71,20 @@ final class Application extends App implements IBootstrap {
                 $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
                 $c->get(\OCA\LibreFinanceNfse\Service\IbgeLocalityClient::class),
                 $c->get(\OCP\ICacheFactory::class)));
+        // Loosely typed submission/evidence collaborators (see InvoiceNfseService): wired explicitly.
+        $context->registerService(\OCA\LibreFinanceNfse\Service\InvoiceNfseService::class,
+            static fn($c)=>new \OCA\LibreFinanceNfse\Service\InvoiceNfseService(
+                $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+                $c->get(\OCP\IDBConnection::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\IssuerProfileService::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\CategoryIssuancePolicyService::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\DraftService::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceRepository::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalSubmissionService::class),
+                $c->get(\OCA\LibreFinanceNfse\Service\FiscalEvidenceService::class),
+                $c->get(\OCP\IUserSession::class)));
     }
     public function boot(IBootContext $context):void {}
 }

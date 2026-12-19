@@ -12,7 +12,11 @@ use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\IRequest;
 
-/** API-only. Restricted environment only; default off (server-owned opt-in). */
+/**
+ * API-only. Works in the environment the submission was issued in; each environment has its own
+ * server-owned opt-in (default off) and production cancellation needs an explicit production
+ * authorization per request.
+ */
 final class FiscalEvidenceController extends Controller {
     public function __construct(string $appName, IRequest $request, private FiscalEvidenceService $evidence) {
         parent::__construct($appName, $request);
@@ -58,8 +62,9 @@ final class FiscalEvidenceController extends Controller {
             // Raw request value, deliberately NOT a typed bool parameter: the framework would
             // coerce strings such as "true"/"1"/"off". Only a literal JSON boolean true passes.
             $authorized = $this->request->getParam('authorizeRestrictedCancellation');
+            $productionAuthorized = $this->request->getParam('authorizeProductionCancellation');
             $result = $this->evidence->cancel($spaceId, $companyId, $draftId, $issuerCnpj, $environment,
-                $authorized, $expectedAccessKey, $reasonCode, $reason, $idempotencyKey);
+                $authorized, $expectedAccessKey, $reasonCode, $reason, $idempotencyKey, $productionAuthorized);
             if (($result['recorded'] ?? true) === false) {
                 // The wire outcome could not be committed: never report it as final.
                 return new JSONResponse($result, 202);
@@ -91,11 +96,12 @@ final class FiscalEvidenceController extends Controller {
         return match ($code) {
             'space_not_found', 'module_not_found', 'company_not_found', 'draft_not_found',
                 'submission_not_found', 'artifact_not_found' => 404,
-            'permission_denied', 'module_disabled', 'restricted_submission_disabled' => 403,
+            'permission_denied', 'module_disabled', 'restricted_submission_disabled',
+                'production_submission_disabled' => 403,
             'authentication_required' => 401,
             'consultation_required', 'submission_in_progress', 'consultation_not_applicable',
                 'submission_not_accepted', 'access_key_mismatch', 'cancellation_conflict',
-                'idempotency_key_conflict', 'submission_state_changed' => 409,
+                'idempotency_key_conflict', 'submission_state_changed', 'submission_environment_mismatch' => 409,
             'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed' => 503,
             'artifact_integrity_failed' => 500,
             default => 422,

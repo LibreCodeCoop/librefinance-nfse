@@ -13,17 +13,22 @@ use LibreCodeCoop\NfsePHP\Exception\NetworkException;
 
 /**
  * Guard in front of the real (or, in tests, fake) HTTP transport for fiscal
- * evidence retrieval and cancellation. Default OFF: the same administrator-owned
- * system value as restricted submission must be boolean true. Only the official
- * restricted-environment host is reachable, with a fixed path allowlist; no
- * user-supplied endpoint exists. This guard can NEVER emit a document: POST
+ * evidence retrieval and cancellation. Default OFF, per environment: the same
+ * administrator-owned system values as submission must be boolean true
+ * (`librefinance_nfse_restricted_submission`, `librefinance_nfse_production_submission`).
+ * Each session is bound to one environment and only reaches that environment's
+ * official host, with a fixed path allowlist; no user-supplied endpoint exists. This guard can NEVER emit a document: POST
  * /nfse is not allowed, and the only POST (event registration) is available
  * solely to a session explicitly opened for cancellation. Redirects are never
  * followed. The last response is recorded so exact upstream evidence persists.
  */
 final class FiscalEvidenceTransport {
     public const CONFIG_KEY = 'librefinance_nfse_restricted_submission';
+    public const PRODUCTION_CONFIG_KEY = 'librefinance_nfse_production_submission';
     public const RESTRICTED_BASE = 'https://sefin.producaorestrita.nfse.gov.br/SefinNacional';
+    public const PRODUCTION_BASE = 'https://sefin.nfse.gov.br/SefinNacional';
+    /** Fixed allowlist: environment => official base URL. */
+    public const BASES = ['restricted' => self::RESTRICTED_BASE, 'production' => self::PRODUCTION_BASE];
     private const BODY_MAX = 1000000;
 
     private int $started = 0;
@@ -31,17 +36,40 @@ final class FiscalEvidenceTransport {
     private ?string $body = null;
     private ?string $bodySha256 = null;
 
+    /**
+     * @param bool $enabled restricted environment opt-in
+     * @param bool $productionEnabled production environment opt-in (separate, default off)
+     * @param string $environment environment this instance (session) is bound to
+     */
     public function __construct(private bool $enabled = false, private ?HttpTransportInterface $inner = null,
-        private bool $allowEventPost = false) {}
+        private bool $allowEventPost = false, private bool $productionEnabled = false,
+        private string $environment = 'restricted') {
+        if (!isset(self::BASES[$environment])) {
+            throw new \DomainException('environment_invalid');
+        }
+    }
 
+    /** Whether the environment this instance is bound to is enabled. */
     public function enabled(): bool {
-        return $this->enabled;
+        return $this->enabledFor($this->environment);
+    }
+
+    public function enabledFor(string $environment): bool {
+        return match ($environment) {
+            'restricted' => $this->enabled,
+            'production' => $this->productionEnabled,
+            default => false,
+        };
+    }
+
+    public function environment(): string {
+        return $this->environment;
     }
 
     /** Load the packaged dependency only for an explicitly enabled operation. */
     public function requireRuntime(): void {
-        if (!$this->enabled) {
-            throw new \DomainException('restricted_submission_disabled');
+        if (!$this->enabled()) {
+            throw new \DomainException($this->environment . '_submission_disabled');
         }
         $autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
         if (!interface_exists(HttpTransportInterface::class) && is_file($autoload)) {
@@ -62,9 +90,12 @@ final class FiscalEvidenceTransport {
         };
     }
 
-    /** Fresh per-operation instance with its own evidence counters; event POST only on request. */
-    public function session(bool $allowEventPost = false): self {
-        return new self($this->enabled, $this->inner, $allowEventPost);
+    /**
+     * Fresh per-operation instance bound to one environment, with its own evidence counters;
+     * event POST only on request.
+     */
+    public function session(bool $allowEventPost = false, string $environment = 'restricted'): self {
+        return new self($this->enabled, $this->inner, $allowEventPost, $this->productionEnabled, $environment);
     }
 
     public function started(): int {
@@ -77,8 +108,8 @@ final class FiscalEvidenceTransport {
     }
 
     public function request(HttpRequestData $request): HttpResponseData {
-        if (!$this->enabled) {
-            throw new NetworkException('restricted submission disabled');
+        if (!$this->enabled()) {
+            throw new NetworkException($this->environment . ' submission disabled');
         }
         $this->guard($request);
         $this->started++;
@@ -125,7 +156,8 @@ final class FiscalEvidenceTransport {
     }
 
     private function guard(HttpRequestData $r): void {
-        $prefix = self::RESTRICTED_BASE . '/';
+        // Only the official base of THIS session's environment; never the other one.
+        $prefix = self::BASES[$this->environment] . '/';
         $method = strtoupper($r->method);
         $url = $r->url;
         if (!str_starts_with($url, $prefix) || preg_match('/[?#@\\\\\s]|\.\./', substr($url, strlen($prefix))) === 1) {

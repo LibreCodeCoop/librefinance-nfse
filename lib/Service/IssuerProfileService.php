@@ -24,7 +24,12 @@ use OCP\IUserSession;
  * independently verified against the current official XSD/annexes.
  */
 final class IssuerProfileService {
-    public const SCHEMA_VERSION = 2;
+    /** 3: adds the fiscal environment and the DPS series to the revisioned facts. */
+    public const SCHEMA_VERSION = 3;
+    /** SEFIN environments: produção restrita (tpAmb 2) and produção (tpAmb 1). */
+    public const ENVIRONMENTS = ['restricted', 'production'];
+    public const DEFAULT_ENVIRONMENT = 'restricted';
+    public const DEFAULT_DPS_SERIES = '00001';
     /** opSimpNac: 1 not optant, 2 MEI, 3 ME/EPP */
     public const SIMPLES_OPTIONS = ['1', '2', '3'];
     /** regApTribSN, required only when opSimpNac = 3 */
@@ -79,6 +84,7 @@ final class IssuerProfileService {
                 'apuration' => $row['simples_apuration'] === null ? null : (string)$row['simples_apuration'],
                 'special' => (string)$row['special_regime'], 'issqn' => (string)$row['issqn_taxation'],
                 'credential' => (string)$row['credential_ref'],
+                'environment' => self::rowEnvironment($row), 'series' => self::rowSeries($row),
             ];
             $codes = array_merge($this->formatProblems($spaceId, $companyId, $facts),
                 $this->semanticProblems($facts));
@@ -108,10 +114,15 @@ final class IssuerProfileService {
         ];
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * @param ?string $environment 'restricted' | 'production'; null means the default (restricted)
+     * @param ?string $dpsSeries 1..5 digits, 1..49999, stored zero-padded; null or '' means 00001
+     * @return array<string,mixed>
+     */
     public function save(int $spaceId, int $companyId, string $issuerCnpj, string $municipalityCode,
         string $serviceCode, string $simplesOption, ?string $simplesApuration, string $specialRegime,
-        string $issqnTaxation, string $credentialRef, ?string $municipalRegistration = null): array {
+        string $issqnTaxation, string $credentialRef, ?string $municipalRegistration = null,
+        ?string $environment = null, ?string $dpsSeries = null): array {
         $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
         $norm = static function (?string $v): ?string {
             $v = $v === null ? null : trim($v);
@@ -127,6 +138,8 @@ final class IssuerProfileService {
             'special' => trim($specialRegime),
             'issqn' => trim($issqnTaxation),
             'credential' => trim($credentialRef),
+            'environment' => $environment ?? self::DEFAULT_ENVIRONMENT,
+            'series' => self::normalizeSeries($dpsSeries),
         ];
         $problems = $this->formatProblems($spaceId, $companyId, $facts);
         if ($problems !== []) {
@@ -134,13 +147,15 @@ final class IssuerProfileService {
         }
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $facts['cnpj']);
 
-        $hash = hash('sha256', json_encode([self::SCHEMA_VERSION, $facts['cnpj'], $facts['municipality'],
-            $facts['service'], $facts['registration'], $facts['simples'], $facts['apuration'],
-            $facts['special'], $facts['issqn'], $facts['credential']], JSON_THROW_ON_ERROR));
+        $hash = self::hashOf(self::SCHEMA_VERSION, $facts);
         $this->db->beginTransaction();
         try {
             $latest = $this->latest($spaceId, $companyId);
-            if ($latest !== null && $latest['profile_hash'] === $hash) {
+            if ($latest !== null && ($latest['profile_hash'] === $hash
+                || ((int)$latest['schema_version'] < self::SCHEMA_VERSION
+                    && $facts['environment'] === self::DEFAULT_ENVIRONMENT && $facts['series'] === self::DEFAULT_DPS_SERIES
+                    && $latest['profile_hash'] === self::hashOf((int)$latest['schema_version'], $facts)))) {
+                // Also an unchanged revision stored before environment/series existed (they read as the defaults).
                 $this->db->commit();
                 return ['revision' => (int)$latest['revision'], 'replayed' => true, 'emissionAvailable' => false];
             }
@@ -158,6 +173,7 @@ final class IssuerProfileService {
                 'simples_apuration' => [$facts['apuration'], $facts['apuration'] === null ? IQueryBuilder::PARAM_NULL : $s],
                 'special_regime' => [$facts['special'], $s], 'issqn_taxation' => [$facts['issqn'], $s],
                 'credential_ref' => [$facts['credential'], $s],
+                'environment' => [$facts['environment'], $s], 'dps_series' => [$facts['series'], $s],
                 'created_by' => [$this->uid(), $s], 'created_at' => [time(), $i],
             ];
             $params = [];
@@ -177,9 +193,51 @@ final class IssuerProfileService {
         }
     }
 
+    /**
+     * Canonical revision hash. Schema 2 revisions predate environment and series, so their
+     * hash is reproduced without them (replay of an unchanged legacy revision).
+     * @param array<string,mixed> $f
+     */
+    private static function hashOf(int $schemaVersion, array $f): string {
+        $values = [$schemaVersion, $f['cnpj'], $f['municipality'], $f['service'], $f['registration'], $f['simples'],
+            $f['apuration'], $f['special'], $f['issqn'], $f['credential']];
+        if ($schemaVersion >= 3) {
+            $values[] = $f['environment'];
+            $values[] = $f['series'];
+        }
+        return hash('sha256', json_encode($values, JSON_THROW_ON_ERROR));
+    }
+
+    /** '' / null -> default; 1..5 digits -> zero-padded; anything else is kept as is (and refused). */
+    private static function normalizeSeries(?string $series): string {
+        $series = $series === null ? '' : trim($series);
+        if ($series === '') {
+            return self::DEFAULT_DPS_SERIES;
+        }
+        return preg_match('/^[0-9]{1,5}$/D', $series) === 1 ? str_pad($series, 5, '0', STR_PAD_LEFT) : $series;
+    }
+
+    /** @param array<string,mixed> $row */
+    private static function rowEnvironment(array $row): string {
+        $v = $row['environment'] ?? null;
+        return is_string($v) && $v !== '' ? $v : self::DEFAULT_ENVIRONMENT;
+    }
+
+    /** @param array<string,mixed> $row */
+    private static function rowSeries(array $row): string {
+        $v = $row['dps_series'] ?? null;
+        return is_string($v) && $v !== '' ? $v : self::DEFAULT_DPS_SERIES;
+    }
+
     /** @param array<string,mixed> $f @return list<string> */
     private function formatProblems(int $spaceId, int $companyId, array $f): array {
         $codes = [];
+        if (!in_array($f['environment'], self::ENVIRONMENTS, true)) {
+            $codes[] = 'environment_invalid';
+        }
+        if (!FiscalSubmissionRepository::validSerie((string)$f['series'])) {
+            $codes[] = 'dps_series_invalid';
+        }
         if (!DraftService::validCnpj((string)$f['cnpj'])) {
             $codes[] = 'invalid_cnpj';
         }
@@ -269,6 +327,8 @@ final class IssuerProfileService {
             'specialRegime' => $row['special_regime'],
             'issqnTaxation' => $row['issqn_taxation'],
             'credentialRef' => $row['credential_ref'],
+            'environment' => self::rowEnvironment($row),
+            'dpsSeries' => self::rowSeries($row),
             'createdAt' => (int)$row['created_at'],
         ];
     }

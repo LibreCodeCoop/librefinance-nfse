@@ -12,15 +12,21 @@ use LibreCodeCoop\NfsePHP\Dto\HttpResponseData;
 use LibreCodeCoop\NfsePHP\Exception\NetworkException;
 
 /**
- * Guard in front of the real (or, in tests, fake) HTTP transport. Default OFF:
- * the administrator-owned system value `librefinance_nfse_restricted_submission`
- * must be boolean true. Only the official restricted-environment host and a
- * fixed set of paths are reachable; no user-supplied endpoint exists. It records
+ * Guard in front of the real (or, in tests, fake) HTTP transport. Default OFF,
+ * per environment, through administrator-owned system values that must be
+ * boolean true: `librefinance_nfse_restricted_submission` (produção restrita)
+ * and `librefinance_nfse_production_submission` (produção). Each session is
+ * bound to one environment and can only reach that environment's official
+ * host and a fixed set of paths; no user-supplied endpoint exists. It records
  * the last response so that the exact upstream evidence can be persisted.
  */
 final class FiscalSubmissionTransport {
     public const CONFIG_KEY = 'librefinance_nfse_restricted_submission';
+    public const PRODUCTION_CONFIG_KEY = 'librefinance_nfse_production_submission';
     public const RESTRICTED_BASE = 'https://sefin.producaorestrita.nfse.gov.br/SefinNacional';
+    public const PRODUCTION_BASE = 'https://sefin.nfse.gov.br/SefinNacional';
+    /** Fixed allowlist: environment => official base URL. */
+    public const BASES = ['restricted' => self::RESTRICTED_BASE, 'production' => self::PRODUCTION_BASE];
     private const BODY_MAX = 1000000;
 
     private int $started = 0;
@@ -28,16 +34,39 @@ final class FiscalSubmissionTransport {
     private ?string $body = null;
     private ?string $bodySha256 = null;
 
-    public function __construct(private bool $enabled = false, private ?HttpTransportInterface $inner = null) {}
+    /**
+     * @param bool $enabled restricted environment opt-in
+     * @param bool $productionEnabled production environment opt-in (separate, default off)
+     * @param string $environment environment this instance (session) is bound to
+     */
+    public function __construct(private bool $enabled = false, private ?HttpTransportInterface $inner = null,
+        private bool $productionEnabled = false, private string $environment = 'restricted') {
+        if (!isset(self::BASES[$environment])) {
+            throw new \DomainException('environment_invalid');
+        }
+    }
 
+    /** Whether the environment this instance is bound to is enabled. */
     public function enabled(): bool {
-        return $this->enabled;
+        return $this->enabledFor($this->environment);
+    }
+
+    public function enabledFor(string $environment): bool {
+        return match ($environment) {
+            'restricted' => $this->enabled,
+            'production' => $this->productionEnabled,
+            default => false,
+        };
+    }
+
+    public function environment(): string {
+        return $this->environment;
     }
 
     /** Load the packaged dependency only for an explicitly enabled operation. */
     public function requireRuntime(): void {
-        if (!$this->enabled) {
-            throw new \DomainException('restricted_submission_disabled');
+        if (!$this->enabled()) {
+            throw new \DomainException($this->environment . '_submission_disabled');
         }
         $autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
         if (!interface_exists(HttpTransportInterface::class) && is_file($autoload)) {
@@ -59,9 +88,9 @@ final class FiscalSubmissionTransport {
         };
     }
 
-    /** Fresh per-operation instance with its own evidence counters. */
-    public function session(): self {
-        return new self($this->enabled, $this->inner);
+    /** Fresh per-operation instance bound to one environment, with its own evidence counters. */
+    public function session(string $environment = 'restricted'): self {
+        return new self($this->enabled, $this->inner, $this->productionEnabled, $environment);
     }
 
     /** Number of requests that passed the guards and were handed to the wire. */
@@ -75,8 +104,8 @@ final class FiscalSubmissionTransport {
     }
 
     public function request(HttpRequestData $request): HttpResponseData {
-        if (!$this->enabled) {
-            throw new NetworkException('restricted submission disabled');
+        if (!$this->enabled()) {
+            throw new NetworkException($this->environment . ' submission disabled');
         }
         $this->guard($request);
         $this->started++;
@@ -130,7 +159,8 @@ final class FiscalSubmissionTransport {
     }
 
     private function guard(HttpRequestData $r): void {
-        $prefix = self::RESTRICTED_BASE . '/';
+        // Only the official base of THIS session's environment; never the other one.
+        $prefix = self::BASES[$this->environment] . '/';
         $method = strtoupper($r->method);
         $url = $r->url;
         if (!str_starts_with($url, $prefix) || preg_match('/[?#@\\\\\s]|\.\./', substr($url, strlen($prefix))) === 1) {

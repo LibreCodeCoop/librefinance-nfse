@@ -18,8 +18,10 @@ use LibreCodeCoop\NfsePHP\Http\NfseClient;
 use LibreCodeCoop\NfsePHP\Xml\DpsSigner;
 
 /**
- * Adapter over the pinned nfse-php NfseClient / DpsSigner. Restricted
- * environment only (fixed official host, no caller-supplied endpoint). Secret
+ * Adapter over the pinned nfse-php NfseClient / DpsSigner, for the environment
+ * of the credential binding (restricted or production), each with its fixed
+ * official host and DPS schema release and its own server-owned opt-in (no
+ * caller-supplied endpoint). Secret
  * material is obtained solely through FiscalCredentialResolver::withMaterial,
  * lives in memory plus short-lived 0600 files in a private 0700 directory
  * (required by the pinned signer and TLS transport) and is removed before this
@@ -32,12 +34,18 @@ use LibreCodeCoop\NfsePHP\Xml\DpsSigner;
 final class FiscalSubmissionGateway {
     /** 4xx statuses that do NOT prove the DPS was not processed. */
     private const AMBIGUOUS_CLIENT_STATUSES = [408, 409, 425, 429];
+    /** environment => DPS schema release the client builds and the official host expects. */
+    public const SCHEMA_RELEASES = [
+        'restricted' => '20261208', // EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261208 (vendor loads lazily)
+        'production' => '20260209', // EnvironmentConfig::SCHEMA_RELEASE_PRODUCTION_20260209
+    ];
 
     public function __construct(private FiscalCredentialResolver $resolver,
         private FiscalSubmissionTransport $transport) {}
 
-    public function enabled(): bool {
-        return $this->transport->enabled();
+    /** Whether the server-owned opt-in of the environment is on (restricted by default). */
+    public function enabled(string $environment = 'restricted'): bool {
+        return $this->transport->enabledFor($environment);
     }
 
     /**
@@ -48,8 +56,7 @@ final class FiscalSubmissionGateway {
      */
     public function submit(FiscalCredentialBinding $binding, DpsData $dps, callable $beforeNetwork,
         ?string $preparedXml = null): array {
-        $this->requireRestricted($binding);
-        $session = $this->transport->session();
+        $session = $this->openSession($binding);
         $signedXml = null;
         $fingerprint = null;
         $result = $this->resolver->withMaterial($binding,
@@ -83,8 +90,7 @@ final class FiscalSubmissionGateway {
      * @throws FiscalCredentialException
      */
     public function consult(FiscalCredentialBinding $binding, string $dpsId): array {
-        $this->requireRestricted($binding);
-        $session = $this->transport->session();
+        $session = $this->openSession($binding);
         $result = $this->resolver->withMaterial($binding,
             function (FiscalCredentialMaterial $m, array $meta) use ($binding, $dpsId, $session): array {
                 return $this->withFiles($m, $binding, $session, function (NfseClient $client) use ($dpsId, $session): array {
@@ -126,8 +132,7 @@ final class FiscalSubmissionGateway {
      */
     public function probeUsedNumbers(FiscalCredentialBinding $binding, callable $idFor, int $start,
         int $window, int $max): array {
-        $this->requireRestricted($binding);
-        $session = $this->transport->session();
+        $session = $this->openSession($binding);
         $result = $this->resolver->withMaterial($binding,
             function (FiscalCredentialMaterial $m, array $meta) use ($binding, $session, $idFor, $start, $window, $max): array {
                 return $this->withFiles($m, $binding, $session, static function (NfseClient $client)
@@ -164,14 +169,36 @@ final class FiscalSubmissionGateway {
         return $status !== null && $status >= 200 && $status < 300;
     }
 
-    private function requireRestricted(FiscalCredentialBinding $b): void {
-        if ($b->environment !== 'restricted' || $b->purpose !== 'dps-signing') {
-            throw new DomainException('restricted_environment_required');
+    /**
+     * Environment gate: a known environment, the signing purpose and that environment's own
+     * opt-in. Returns a fresh transport session bound to exactly that environment.
+     */
+    private function openSession(FiscalCredentialBinding $b): FiscalSubmissionTransport {
+        if (!isset(self::SCHEMA_RELEASES[$b->environment])) {
+            throw new DomainException('environment_invalid');
         }
-        if (!$this->transport->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
+        if ($b->purpose !== 'dps-signing') {
+            throw new DomainException('invalid_credential_scope');
         }
-        $this->transport->requireRuntime();
+        if (!$this->transport->enabledFor($b->environment)) {
+            throw new DomainException($b->environment . '_submission_disabled');
+        }
+        $session = $this->transport->session($b->environment);
+        $session->requireRuntime();
+        return $session;
+    }
+
+    /** Official client configuration of the environment; never a caller-supplied endpoint. */
+    public static function environmentConfig(string $environment): EnvironmentConfig {
+        $release = self::SCHEMA_RELEASES[$environment] ?? null;
+        if ($release === null) {
+            throw new DomainException('environment_invalid');
+        }
+        $env = new EnvironmentConfig($environment === 'restricted', null, 30, $release);
+        if ($env->baseUrl !== FiscalSubmissionTransport::BASES[$environment]) {
+            throw new DomainException('environment_invalid');
+        }
+        return $env;
     }
 
     /** @return array<string,mixed> */
@@ -257,7 +284,7 @@ final class FiscalSubmissionGateway {
                     return $signed;
                 }
             };
-            $env = new EnvironmentConfig(true, null, 30, EnvironmentConfig::SCHEMA_RELEASE_RESTRICTED_20261208);
+            $env = self::environmentConfig($b->environment);
             $cert = new CertConfig($b->issuerCnpj, $pfxPath, 'unused', $certPath, $keyPath);
             $client = new NfseClient($env, $cert, $store, $signer, null, $session->asHttpTransport());
             return $operation($client, $signer);

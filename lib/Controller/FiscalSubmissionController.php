@@ -12,24 +12,53 @@ use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\IRequest;
 
-/** API-only. Restricted environment only; default off (server-owned opt-in). */
+/**
+ * API-only. Each SEFIN environment (restricted, production) has its own server-owned opt-in,
+ * default off; production also requires an explicit production authorization per request.
+ */
 final class FiscalSubmissionController extends Controller {
     public function __construct(string $appName, IRequest $request, private FiscalSubmissionService $submissions) {
         parent::__construct($appName, $request);
     }
 
-    /** @param array<string,mixed> $facts */
+    /**
+     * Restricted environment only (kept for existing clients): refuses a production profile.
+     * @param array<string,mixed> $facts
+     */
     #[NoAdminRequired]
     #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}/submit-restricted')]
     public function submit(int $spaceId, int $companyId, int $draftId, string $issuerCnpj = '',
         string $environment = '', string $expectedRequestHash = '',
         int $expectedProfileRevision = 0, string $fiscalDate = '', array $facts = []): JSONResponse {
+        return $this->doSubmit($spaceId, $companyId, $draftId, $issuerCnpj, $environment, $expectedRequestHash,
+            $expectedProfileRevision, $fiscalDate, $facts, 'restricted');
+    }
+
+    /**
+     * Submission to the environment of the issuer profile (restricted or production).
+     * @param array<string,mixed> $facts
+     */
+    #[NoAdminRequired]
+    #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/drafts/{draftId}/submit')]
+    public function submitToProfileEnvironment(int $spaceId, int $companyId, int $draftId, string $issuerCnpj = '',
+        string $environment = '', string $expectedRequestHash = '',
+        int $expectedProfileRevision = 0, string $fiscalDate = '', array $facts = []): JSONResponse {
+        return $this->doSubmit($spaceId, $companyId, $draftId, $issuerCnpj, $environment, $expectedRequestHash,
+            $expectedProfileRevision, $fiscalDate, $facts, null);
+    }
+
+    /** @param array<string,mixed> $facts */
+    private function doSubmit(int $spaceId, int $companyId, int $draftId, string $issuerCnpj, string $environment,
+        string $expectedRequestHash, int $expectedProfileRevision, string $fiscalDate, array $facts,
+        ?string $requiredEnvironment): JSONResponse {
         try {
-            // Raw request value, deliberately NOT a typed bool parameter: the framework would
+            // Raw request values, deliberately NOT typed bool parameters: the framework would
             // coerce strings such as "true"/"1"/"off". Only a literal JSON boolean true passes.
             $authorized = $this->request->getParam('authorizeRestrictedSubmission');
+            $productionAuthorized = $this->request->getParam('authorizeProductionSubmission');
             $result = $this->submissions->submit($spaceId, $companyId, $draftId, $issuerCnpj, $environment,
-                $authorized, $expectedRequestHash, $expectedProfileRevision, $fiscalDate, $facts);
+                $authorized, $expectedRequestHash, $expectedProfileRevision, $fiscalDate, $facts,
+                $productionAuthorized, $requiredEnvironment);
             if (isset($result['submission'])) {
                 if (($result['recorded'] ?? true) === false) {
                     // The wire outcome could not be committed: never report it as final.
@@ -116,11 +145,13 @@ final class FiscalSubmissionController extends Controller {
         return match ($code) {
             'space_not_found', 'module_not_found', 'company_not_found', 'draft_not_found',
                 'submission_not_found' => 404,
-            'permission_denied', 'module_disabled', 'restricted_submission_disabled' => 403,
+            'permission_denied', 'module_disabled', 'restricted_submission_disabled',
+                'production_submission_disabled' => 403,
             'authentication_required' => 401,
             'consultation_required', 'submission_in_progress', 'consultation_not_applicable',
                 'stale_profile_revision', 'stale_draft_revision', 'revision_conflict',
-                'reservation_conflict', 'dps_identity_mismatch', 'submission_state_changed' => 409,
+                'reservation_conflict', 'dps_identity_mismatch', 'submission_state_changed',
+                'submission_environment_mismatch' => 409,
             'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed' => 503,
             default => 422,
         };

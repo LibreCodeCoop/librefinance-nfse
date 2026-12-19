@@ -19,14 +19,15 @@ use OCP\IDBConnection;
  * only the durable status/attempt fence is (see FiscalSubmissionService).
  */
 final class FiscalSubmissionRepository {
-    public const SERIE = '00001';
+    /** Series used when an issuer profile does not configure one. */
+    public const DEFAULT_SERIE = '00001';
     public const TABLE = 'lfn_submissions';
     /**
      * Administrator-owned system value: the first DPS number LibreFinance may use, per
      * environment and issuer CNPJ, e.g. ['production' => ['29842527000145' => 80]].
-     * Needed when the issuer already sent DPS with this series outside this
-     * installation (a previous system, another installation): SEFIN refuses a reused
-     * series+number with E0014.
+     * It applies to the series configured in the issuer profile. Needed when the issuer
+     * already sent DPS with that series outside this installation (a previous system,
+     * another installation): SEFIN refuses a reused series+number with E0014.
      */
     public const NEXT_NUMBER_CONFIG_KEY = 'librefinance_nfse_dps_next_number';
     /** Largest DPS number the `dps_number` column (4-byte integer) can store. */
@@ -103,13 +104,26 @@ final class FiscalSubmissionRepository {
         $this->appConfig->setValueInt('librefinance_nfse', $key, $lastIssued + 1);
     }
 
-    /** The number the next reservation for the issuer would take (no write). */
-    public function nextNumber(string $environment, string $issuerCnpj): int {
+    /**
+     * The number the next reservation for the issuer would take in the environment and series
+     * (no write). Each environment is a separate SEFIN database, so numbering is per
+     * environment + CNPJ + series.
+     */
+    public function nextNumber(string $environment, string $issuerCnpj, string $serie = self::DEFAULT_SERIE): int {
+        if (!self::validSerie($serie)) {
+            throw new \DomainException('dps_series_invalid');
+        }
         $m = $this->db->getQueryBuilder();
         $m->select($m->func()->max('dps_number'))->from(self::TABLE)
             ->where($m->expr()->eq('issuer_cnpj', $m->createNamedParameter($issuerCnpj)))
-            ->andWhere($m->expr()->eq('dps_serie', $m->createNamedParameter(self::SERIE)));
+            ->andWhere($m->expr()->eq('environment', $m->createNamedParameter($environment)))
+            ->andWhere($m->expr()->eq('dps_serie', $m->createNamedParameter($serie)));
         return max((int)$m->executeQuery()->fetchOne() + 1, $this->nextNumberFloor($environment, $issuerCnpj));
+    }
+
+    /** Official DPS series: five digits, 00001..49999. */
+    public static function validSerie(string $serie): bool {
+        return preg_match('/^[0-9]{5}$/D', $serie) === 1 && (int)$serie >= 1 && (int)$serie <= 49999;
     }
 
     private static function validScope(string $environment, string $issuerCnpj): bool {
@@ -147,17 +161,21 @@ final class FiscalSubmissionRepository {
      */
     public function reserve(int $spaceId, int $companyId, int $draftId, string $requestHash,
         int $profileRevision, string $credentialRevision, string $issuerCnpj, string $environment,
-        string $schemaRelease, string $uid): array {
-        // The DPS identity (issuer CNPJ + series + number) is global to the issuer, not
-        // to a workspace: number across ALL spaces/companies sharing the issuer. Only
-        // the aggregate maximum is read; no other tenant's row is returned. Bounded
-        // retries apply only to the exact uniqueness conflict.
+        string $schemaRelease, string $uid, string $serie = self::DEFAULT_SERIE): array {
+        // The DPS identity (issuer CNPJ + series + number) is global to the issuer within one
+        // environment (each environment is a separate SEFIN database), not to a workspace:
+        // number across ALL spaces/companies sharing the issuer. Only the aggregate maximum
+        // is read; no other tenant's row is returned. Bounded retries apply only to the
+        // exact uniqueness conflict.
+        if (!self::validScope($environment, $issuerCnpj)) {
+            throw new \DomainException('environment_invalid');
+        }
         for ($attempt = 0; $attempt < 8; $attempt++) {
             $existing = $this->find($spaceId, $companyId, $draftId, $requestHash);
             if ($existing !== null) {
                 return $existing;
             }
-            $next = $this->nextNumber($environment, $issuerCnpj);
+            $next = $this->nextNumber($environment, $issuerCnpj, $serie);
             if ($next > self::MAX_NUMBER) {
                 // Never store a number that cannot be stored or submitted as reserved.
                 throw new \DomainException('dps_number_exhausted');
@@ -175,7 +193,7 @@ final class FiscalSubmissionRepository {
                 'issuer_cnpj' => $q->createNamedParameter($issuerCnpj),
                 'environment' => $q->createNamedParameter($environment),
                 'schema_release' => $q->createNamedParameter($schemaRelease),
-                'dps_serie' => $q->createNamedParameter(self::SERIE),
+                'dps_serie' => $q->createNamedParameter($serie),
                 'dps_number' => $q->createNamedParameter($next, $i),
                 'status' => $q->createNamedParameter('reserved'),
                 'attempts' => $q->createNamedParameter(0, $i),

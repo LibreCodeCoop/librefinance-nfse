@@ -12,22 +12,25 @@ use OCP\IUserSession;
 use Psr\Log\LoggerInterface;
 
 /**
- * Restricted-environment (producao restrita) submission of a prepared DPS.
- * Default OFF (trusted, server-owned opt-in). Nothing here asserts official
- * authorization or schema compatibility: an "accepted" status only records that
- * the restricted gateway returned a complete receipt, which has no production
- * fiscal validity.
+ * Submission of a prepared DPS to the SEFIN environment of the issuer profile:
+ * produção restrita (tpAmb 2, no fiscal validity) or produção (tpAmb 1). Each
+ * environment has its own trusted, server-owned opt-in, default OFF; production
+ * additionally requires an explicit production authorization in every request.
+ * Nothing here asserts official schema compatibility: an "accepted" status
+ * records that the environment's gateway returned a complete receipt.
  *
- * Order of effects: core authorization and company/CNPJ binding -> opt-in and
- * explicit request authorization -> offline validation (no writes) -> durable
+ * Order of effects: core authorization and company/CNPJ binding -> explicit
+ * request authorization, environment of the profile and its opt-in -> offline
+ * validation (no writes) -> durable
  * reservation of the DPS identity -> credential lookup -> signing (evidence
  * persisted) -> network. Unknown outcomes stay "uncertain"; a POST is never
  * repeated automatically and any further attempt requires a prior consultation
  * by DPS identity that found the DPS absent.
  */
 final class FiscalSubmissionService {
-    public const ENVIRONMENT = 'restricted';
-    public const SCHEMA_RELEASE = '20261208';
+    public const ENVIRONMENTS = ['restricted', 'production'];
+    /** environment => tpAmb of the DPS and of its events */
+    public const TP_AMB = ['restricted' => '2', 'production' => '1'];
     /** Statuses from which an explicit operator submit may proceed. */
     public const SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
     /** Statuses whose real outcome is unknown: only consultation may resolve them. */
@@ -46,31 +49,59 @@ final class FiscalSubmissionService {
         private LoggerInterface $logger) {}
 
     /**
+     * @param string $environment environment the caller expects ('' = the profile's); it must
+     *        match the issuer profile, which is the only source of the environment
+     * @param mixed $productionAuthorized literal true required (in addition to $authorized) when
+     *        the environment is production
+     * @param ?string $requiredEnvironment set by an environment-specific route (submit-restricted)
      * @param array<string,mixed> $facts
      * @return array<string,mixed>
      */
     public function submit(int $spaceId, int $companyId, int $draftId, string $issuerCnpj, string $environment,
         mixed $authorized, string $expectedRequestHash, int $expectedProfileRevision, string $fiscalDate,
-        array $facts): array {
+        array $facts, mixed $productionAuthorized = null, ?string $requiredEnvironment = null): array {
         $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
         $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
         $uid = $this->uid();
         // Request-shape gates first (they reveal nothing and precede any credential or wire use).
-        if ($environment !== self::ENVIRONMENT) {
-            throw new DomainException('restricted_environment_required');
+        if ($requiredEnvironment !== null && $environment !== $requiredEnvironment) {
+            throw new DomainException($requiredEnvironment . '_environment_required');
+        }
+        if ($environment !== '' && !in_array($environment, self::ENVIRONMENTS, true)) {
+            throw new DomainException('environment_invalid');
         }
         // Literal JSON boolean true only: no truthy strings, numbers, null or absence.
         if ($authorized !== true) {
             throw new DomainException('explicit_authorization_required');
         }
-        if (!$this->gateway->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
+        // The environment is a fact of the issuer profile (revisioned), never of the request.
+        $current = $this->profiles->get($spaceId, $companyId, $cnpj)['profile'];
+        $env = $current === null ? ($environment !== '' ? $environment : IssuerProfileService::DEFAULT_ENVIRONMENT)
+            : (string)$current['environment'];
+        if ($requiredEnvironment !== null && $env !== $requiredEnvironment) {
+            throw new DomainException($requiredEnvironment . '_environment_required');
         }
+        if ($environment !== '' && $environment !== $env) {
+            throw new DomainException('environment_profile_mismatch');
+        }
+        if ($env === 'production' && $productionAuthorized !== true) {
+            // Production is only reachable with BOTH the server opt-in and this explicit request flag.
+            throw new DomainException('production_authorization_required');
+        }
+        if (!$this->gateway->enabled($env)) {
+            throw new DomainException($env . '_submission_disabled');
+        }
+        $release = DpsPreparationService::ENVIRONMENTS[$env][1];
+        $serie = $current === null ? FiscalSubmissionRepository::DEFAULT_SERIE : (string)$current['dpsSeries'];
 
         $existing = $expectedRequestHash === '' ? null
             : $this->repo->find($spaceId, $companyId, $draftId, $expectedRequestHash);
         if ($existing !== null) {
+            if ((string)$existing['environment'] !== $env) {
+                // One submission per immutable draft revision: never reuse it in another environment.
+                throw new DomainException('submission_environment_mismatch');
+            }
             $status = (string)$existing['status'];
             if (in_array($status, self::AMBIGUOUS, true)) {
                 throw new DomainException('consultation_required');
@@ -83,29 +114,30 @@ final class FiscalSubmissionService {
 
         // Offline validation first: no reservation, credential or network on failure.
         [$pre] = $this->preparation->prepareForSubmission($spaceId, $companyId, $draftId, $cnpj,
-            $expectedRequestHash, $expectedProfileRevision, self::ENVIRONMENT, self::SCHEMA_RELEASE,
-            $fiscalDate, $facts);
+            $expectedRequestHash, $expectedProfileRevision, $env, $release, $fiscalDate, $facts);
         if (($pre['prepared'] ?? false) !== true) {
             return $pre + ['submitted' => false];
         }
         $profile = $this->profiles->get($spaceId, $companyId, $cnpj)['profile'];
-        if ($profile === null || (int)$profile['revision'] !== $expectedProfileRevision) {
+        if ($profile === null || (int)$profile['revision'] !== $expectedProfileRevision
+            || (string)$profile['environment'] !== $env || (string)$profile['dpsSeries'] !== $serie) {
             throw new DomainException('stale_profile_revision');
         }
         try {
+            // The credential is bound to the profile's environment (the resolver compares it).
             $binding = FiscalCredentialBinding::fromReference((string)$profile['credentialRef'], $spaceId,
-                $companyId, $cnpj, self::ENVIRONMENT, 'dps-signing', (int)$profile['revision']);
+                $companyId, $cnpj, $env, 'dps-signing', (int)$profile['revision']);
         } catch (FiscalCredentialException $e) {
             return ['prepared' => false, 'submitted' => false, 'error' => $e->getMessage(),
                 'codes' => [$e->getMessage()], 'authorizationStatus' => null, 'emissionAvailable' => false];
         }
 
         $row = $existing ?? $this->repo->reserve($spaceId, $companyId, $draftId, $expectedRequestHash,
-            (int)$profile['revision'], $binding->credentialRevision, $cnpj, self::ENVIRONMENT,
-            self::SCHEMA_RELEASE, $uid);
+            (int)$profile['revision'], $binding->credentialRevision, $cnpj, $env, $release, $uid, $serie);
         $id = (int)$row['id'];
         if ((int)$row['profile_revision'] !== (int)$profile['revision']
-            || (string)$row['credential_revision'] !== $binding->credentialRevision) {
+            || (string)$row['credential_revision'] !== $binding->credentialRevision
+            || (string)$row['environment'] !== $env || (string)$row['dps_serie'] !== $serie) {
             throw new DomainException('stale_profile_revision');
         }
         if (!in_array((string)$row['status'], self::SUBMITTABLE, true)) {
@@ -113,8 +145,8 @@ final class FiscalSubmissionService {
         }
 
         [$final, $dps] = $this->preparation->prepareForSubmission($spaceId, $companyId, $draftId, $cnpj,
-            $expectedRequestHash, $expectedProfileRevision, self::ENVIRONMENT, self::SCHEMA_RELEASE,
-            $fiscalDate, $facts, (string)$row['dps_number']);
+            $expectedRequestHash, $expectedProfileRevision, $env, $release, $fiscalDate, $facts,
+            (string)$row['dps_number']);
         if (($final['prepared'] ?? false) !== true || $dps === null) {
             return $final + ['submitted' => false];
         }
@@ -140,8 +172,9 @@ final class FiscalSubmissionService {
             throw new DomainException('submission_in_progress');
         }
 
-        $before = function (string $signed) use ($id, $dpsId, $attempt, $prepared): void {
-            if ($this->dpsId($signed) !== $dpsId || !str_contains($signed, '<tpAmb>2</tpAmb>')
+        $tpAmb = '<tpAmb>' . self::TP_AMB[$env] . '</tpAmb>';
+        $before = function (string $signed) use ($id, $dpsId, $attempt, $prepared, $tpAmb): void {
+            if ($this->dpsId($signed) !== $dpsId || !str_contains($signed, $tpAmb)
                 || !$this->sameDocumentWithoutSignature($signed, $prepared)) {
                 // Not the validated, hashed document: nothing is persisted as sent, no wire.
                 throw new DomainException('dps_identity_mismatch');
@@ -165,7 +198,7 @@ final class FiscalSubmissionService {
             // SEFIN already holds this series and number (sent from elsewhere): learn the used
             // numbers now so the next draft does not collide again. Read-only, best effort.
             try {
-                $numbering = $this->syncWith($binding, $cnpj, (string)$profile['municipalityCode'], $uid);
+                $numbering = $this->syncWith($binding, $cnpj, (string)$profile['municipalityCode'], $uid, $serie);
             } catch (\Throwable $e) {
                 $this->logger->warning('librefinance_nfse numbering sync after E0014 failed',
                     ['app' => 'librefinance_nfse', 'submissionId' => $id, 'exception' => $e::class]);
@@ -177,16 +210,28 @@ final class FiscalSubmissionService {
     }
 
     /**
-     * Next DPS number of the issuer (series 00001, restricted environment).
+     * Next DPS number of the issuer in the environment and series of its profile (defaults:
+     * restricted, 00001, while no profile exists).
      * @return array<string,mixed>
      */
     public function numbering(int $spaceId, int $companyId, string $issuerCnpj): array {
         $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
         $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
-        return ['environment' => self::ENVIRONMENT, 'serie' => FiscalSubmissionRepository::SERIE,
-            'nextNumber' => $this->repo->nextNumber(self::ENVIRONMENT, $cnpj),
-            'restrictedSubmissionEnabled' => $this->gateway->enabled()];
+        [$env, $serie] = $this->numberingScope($spaceId, $companyId, $cnpj);
+        return ['environment' => $env, 'serie' => $serie,
+            'nextNumber' => $this->repo->nextNumber($env, $cnpj, $serie),
+            'restrictedSubmissionEnabled' => $this->gateway->enabled('restricted'),
+            'productionSubmissionEnabled' => $this->gateway->enabled('production'),
+            'submissionEnabled' => $this->gateway->enabled($env)];
+    }
+
+    /** @return array{0:string,1:string} environment and series of the issuer profile */
+    private function numberingScope(int $spaceId, int $companyId, string $cnpj): array {
+        $profile = $this->profiles->get($spaceId, $companyId, $cnpj)['profile'];
+        return $profile === null
+            ? [IssuerProfileService::DEFAULT_ENVIRONMENT, FiscalSubmissionRepository::DEFAULT_SERIE]
+            : [(string)$profile['environment'], (string)$profile['dpsSeries']];
     }
 
     /**
@@ -203,10 +248,11 @@ final class FiscalSubmissionService {
         if (!is_int($lastIssued)) {
             throw new DomainException('last_issued_number_invalid');
         }
-        $this->repo->setLastIssued(self::ENVIRONMENT, $cnpj, $lastIssued);
+        [$env] = $this->numberingScope($spaceId, $companyId, $cnpj);
+        $this->repo->setLastIssued($env, $cnpj, $lastIssued);
         $this->logger->info('librefinance_nfse last issued DPS number set', [
             'app' => 'librefinance_nfse', 'event' => 'fiscal_numbering_manual', 'uid' => $uid,
-            'spaceId' => $spaceId, 'companyId' => $companyId, 'lastIssued' => $lastIssued]);
+            'spaceId' => $spaceId, 'companyId' => $companyId, 'environment' => $env, 'lastIssued' => $lastIssued]);
         return $this->numbering($spaceId, $companyId, $cnpj);
     }
 
@@ -221,25 +267,31 @@ final class FiscalSubmissionService {
         $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
         $uid = $this->uid();
-        if (!$this->gateway->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
-        }
         $profile = $this->profiles->get($spaceId, $companyId, $cnpj)['profile'];
+        $env = $profile === null ? IssuerProfileService::DEFAULT_ENVIRONMENT : (string)$profile['environment'];
+        if (!$this->gateway->enabled($env)) {
+            throw new DomainException($env . '_submission_disabled');
+        }
         if ($profile === null) {
             throw new DomainException('issuer_profile_missing');
         }
         $binding = FiscalCredentialBinding::fromReference((string)$profile['credentialRef'], $spaceId,
-            $companyId, $cnpj, self::ENVIRONMENT, 'dps-signing', (int)$profile['revision']);
-        return $this->syncWith($binding, $cnpj, (string)$profile['municipalityCode'], $uid);
+            $companyId, $cnpj, $env, 'dps-signing', (int)$profile['revision']);
+        return $this->syncWith($binding, $cnpj, (string)$profile['municipalityCode'], $uid, (string)$profile['dpsSeries']);
     }
 
-    /** @return array<string,mixed> */
-    private function syncWith(FiscalCredentialBinding $binding, string $cnpj, string $municipality, string $uid): array {
+    /** Read-only lookups in the binding's environment, for the profile's series. @return array<string,mixed> */
+    private function syncWith(FiscalCredentialBinding $binding, string $cnpj, string $municipality, string $uid,
+        string $serie): array {
         if (preg_match('/^\d{7}$/D', $municipality) !== 1) {
             throw new DomainException('issuer_profile_missing');
         }
-        $start = $this->repo->nextNumber(self::ENVIRONMENT, $cnpj);
-        $idFor = static fn(int $n): string => 'DPS' . $municipality . '2' . $cnpj . FiscalSubmissionRepository::SERIE
+        if (!FiscalSubmissionRepository::validSerie($serie)) {
+            throw new DomainException('dps_series_invalid');
+        }
+        $env = $binding->environment;
+        $start = $this->repo->nextNumber($env, $cnpj, $serie);
+        $idFor = static fn(int $n): string => 'DPS' . $municipality . '2' . $cnpj . $serie
             . str_pad((string)$n, 15, '0', STR_PAD_LEFT);
         try {
             $out = $this->gateway->probeUsedNumbers($binding, $idFor, $start, self::NUMBERING_WINDOW,
@@ -250,16 +302,16 @@ final class FiscalSubmissionService {
         $highest = is_int($out['highestUsed'] ?? null) ? $out['highestUsed'] : null;
         if ($highest !== null) {
             // Only numbers SEFIN confirmed as used move the floor, even after a partial scan.
-            $this->repo->raiseSyncedFloor(self::ENVIRONMENT, $cnpj, $highest + 1);
+            $this->repo->raiseSyncedFloor($env, $cnpj, $highest + 1);
         }
-        $next = $this->repo->nextNumber(self::ENVIRONMENT, $cnpj);
+        $next = $this->repo->nextNumber($env, $cnpj, $serie);
         $this->logger->info('librefinance_nfse DPS numbering synchronized', [
             'app' => 'librefinance_nfse', 'event' => 'fiscal_numbering_sync', 'uid' => $uid,
-            'spaceId' => $binding->spaceId, 'companyId' => $binding->companyId, 'start' => $start,
+            'spaceId' => $binding->spaceId, 'companyId' => $binding->companyId, 'environment' => $env, 'start' => $start,
             'highestUsed' => $highest, 'next' => $next, 'checked' => (int)($out['checked'] ?? 0),
             'code' => $out['code'] ?? null,
         ]);
-        return ['environment' => self::ENVIRONMENT, 'serie' => FiscalSubmissionRepository::SERIE,
+        return ['environment' => $env, 'serie' => $serie,
             'previousNextNumber' => $start, 'nextNumber' => $next, 'highestUsed' => $highest,
             'checked' => (int)($out['checked'] ?? 0), 'complete' => ($out['outcome'] ?? null) === 'ok',
             'code' => $out['code'] ?? null];
@@ -277,7 +329,8 @@ final class FiscalSubmissionService {
         // lookups above and below instead; a foreign company or draft yields draft_not_found.
         $row = $this->repo->find($spaceId, $companyId, $draftId);
         return ['submission' => $row === null ? null : $this->present($row),
-            'restrictedSubmissionEnabled' => $this->gateway->enabled()];
+            'restrictedSubmissionEnabled' => $this->gateway->enabled('restricted'),
+            'productionSubmissionEnabled' => $this->gateway->enabled('production')];
     }
 
     /**
@@ -303,10 +356,12 @@ final class FiscalSubmissionService {
         }
         $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, (string)$draft['issuer_cnpj']);
         $uid = $this->uid();
-        if (!$this->gateway->enabled()) {
-            throw new DomainException('restricted_submission_disabled');
-        }
         $row = $this->repo->find($spaceId, $companyId, $draftId);
+        // Consultation happens in the environment the submission was reserved for.
+        $env = $row === null ? IssuerProfileService::DEFAULT_ENVIRONMENT : (string)$row['environment'];
+        if (!$this->gateway->enabled($env)) {
+            throw new DomainException($env . '_submission_disabled');
+        }
         if ($row === null) {
             throw new DomainException('submission_not_found');
         }
@@ -330,7 +385,7 @@ final class FiscalSubmissionService {
             // The immutable binding stored at reservation, never the latest profile.
             try {
                 $binding = new FiscalCredentialBinding($spaceId, $companyId, (string)$row['issuer_cnpj'],
-                    self::ENVIRONMENT, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
+                    $env, 'dps-signing', (int)$row['profile_revision'], (string)$row['credential_revision']);
                 $out = $this->gateway->consult($binding, (string)$row['dps_id']);
             } catch (FiscalCredentialException $e) {
                 $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'receipt' => null, 'httpStatus' => null,
@@ -426,8 +481,9 @@ final class FiscalSubmissionService {
                 ['app' => 'librefinance_nfse', 'submissionId' => $id, 'kind' => $kind, 'exception' => $e::class]);
             return 'error';
         }
-        $this->logger->info('librefinance_nfse restricted submission', [
+        $this->logger->info('librefinance_nfse fiscal submission', [
             'app' => 'librefinance_nfse', 'event' => 'fiscal_submission_' . $kind, 'uid' => $uid,
+            'environment' => (string)$row['environment'],
             'spaceId' => (int)$row['space_id'], 'companyId' => (int)$row['company_id'], 'submissionId' => $id,
             'outcome' => $outcome, 'status' => $status, 'code' => $out['code'] ?? null, 'recorded' => $ok,
         ]);
@@ -511,7 +567,9 @@ final class FiscalSubmissionService {
             'nfseNumber' => $r['nfse_number'], 'issuedAt' => $r['issued_at'], 'errorCode' => $r['error_code'],
             'consultationRequired' => in_array($status, self::AMBIGUOUS, true),
             'retryAllowed' => in_array($status, self::SUBMITTABLE, true),
-            'restrictedOnly' => true, 'productionFiscalValidity' => false,
+            // Derived from the environment: only an accepted production document has fiscal validity.
+            'restrictedOnly' => (string)$r['environment'] === 'restricted',
+            'productionFiscalValidity' => (string)$r['environment'] === 'production' && $status === 'accepted',
             'officialSchemaVerified' => false, 'authorizationStatus' => null,
             'createdAt' => (int)$r['created_at'], 'updatedAt' => (int)$r['updated_at'],
         ];

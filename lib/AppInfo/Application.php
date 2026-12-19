@@ -19,13 +19,15 @@ final class Application extends App implements IBootstrap {
             static fn($c)=>new \OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider(
                 $c->get(\OCP\IConfig::class)->getSystemValueString(
                     \OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider::CONFIG_KEY,'')));
-        // Trusted, server-owned opt-in for restricted-environment submission. Off unless the
-        // administrator sets the system value to boolean true; no request can enable it.
+        // Trusted, server-owned opt-ins, one per environment (restricted, production). Each is off
+        // unless the administrator sets its system value to boolean true; no request can enable it.
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::class,
             static function($c){
+                $config=$c->get(\OCP\IConfig::class);
                 return new \OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport(
-                    $c->get(\OCP\IConfig::class)->getSystemValue(
-                        \OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::CONFIG_KEY,false)===true);
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::CONFIG_KEY,false)===true,
+                    null,
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalSubmissionTransport::PRODUCTION_CONFIG_KEY,false)===true);
             });
         // Administrator-owned DPS next-number floor per environment and issuer (system value).
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::class,
@@ -46,12 +48,14 @@ final class Application extends App implements IBootstrap {
                 // NFS-e XML/PDF where the workspace's NFS-e file layout says. Default off.
                 $c->get(\OCP\IConfig::class)->getSystemValue(
                     \OCA\LibreFinanceNfse\Service\FiscalEvidenceService::LAYOUT_FILES_CONFIG_KEY, false) === true));
-        // Same trusted, server-owned opt-in for evidence retrieval and cancellation; default off.
+        // Same trusted, server-owned opt-ins for evidence retrieval and cancellation; default off.
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::class,
             static function($c){
+                $config=$c->get(\OCP\IConfig::class);
                 return new \OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport(
-                    $c->get(\OCP\IConfig::class)->getSystemValue(
-                        \OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::CONFIG_KEY,false)===true);
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::CONFIG_KEY,false)===true,
+                    null,false,
+                    $config->getSystemValue(\OCA\LibreFinanceNfse\Service\FiscalEvidenceTransport::PRODUCTION_CONFIG_KEY,false)===true);
             });
     }
     public function boot(IBootContext $context):void {}

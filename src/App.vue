@@ -71,6 +71,10 @@ const emptyProfile=()=>({simplesOption:'',simplesApuration:'',specialRegime:'',i
   serviceCode:'',municipalityCode:'',municipalRegistration:'',credentialRef:''})
 const pf=ref(emptyProfile())
 const readiness=ref(null)
+const numbering=ref(null)
+const syncBusy=ref(false)
+const syncMessage=ref('')
+const lastIssued=ref('')
 const profileBusy=ref(false)
 const profileLoading=ref(false)
 let profileSeq=0
@@ -79,7 +83,7 @@ function selectedIssuer(){return companies.value.find(c=>c.id===Number(selectedC
 async function loadProfile(){
   // Reset first: values of a previously selected company must never be saved for another.
   const seq=++profileSeq
-  readiness.value=null;pf.value=emptyProfile()
+  readiness.value=null;pf.value=emptyProfile();numbering.value=null;syncMessage.value=''
   const company=selectedIssuer()
   if(!company){profileLoading.value=false;return}
   profileLoading.value=true // form stays locked so edits cannot be overwritten by the fetched profile
@@ -93,6 +97,10 @@ async function loadProfile(){
       municipalityCode:p.municipalityCode,municipalRegistration:p.municipalRegistration||'',
       credentialRef:p.credentialRef}}
     readiness.value=r
+    if(canEdit.value){
+      const n=await api(path+'/dps-numbering'+query)
+      if(seq===profileSeq)numbering.value=n
+    }
   } catch(e){if(seq===profileSeq)error.value=e.response?.data?.error||e.message}
   finally{if(seq===profileSeq)profileLoading.value=false}
 }
@@ -116,6 +124,40 @@ async function saveProfile(){
     }
   }catch(e){error.value=e.response?.data?.error||e.message}
   finally{profileBusy.value=false}
+}
+async function syncNumbering(){
+  if(syncBusy.value)return
+  const company=selectedIssuer()
+  if(!company)return
+  syncBusy.value=true;error.value='';syncMessage.value=''
+  const seq=profileSeq
+  try {
+    const r=await api('/companies/'+company.id+'/dps-numbering/sync','POST',{issuerCnpj:company.tax_id})
+    if(seq!==profileSeq)return
+    syncMessage.value=(r.highestUsed===null
+      ?'Nenhum número usado encontrado na SEFIN a partir do '+r.previousNextNumber+'.'
+      :'A SEFIN já tem DPS até o número '+r.highestUsed+'.')
+      +' Próximo número: '+r.nextNumber+'.'
+      +(r.complete?'':' Verificação parcial ('+r.code+'): sincronize de novo.')
+    numbering.value={...numbering.value,nextNumber:r.nextNumber}
+  } catch(e){if(seq===profileSeq)error.value=e.response?.data?.error||e.message}
+  finally{syncBusy.value=false}
+}
+async function saveLastIssued(){
+  if(syncBusy.value)return
+  const company=selectedIssuer()
+  if(!company)return
+  const value=String(lastIssued.value).trim()
+  if(!/^\d{1,10}$/.test(value)){error.value='Informe o número da última DPS emitida (somente dígitos).';return}
+  syncBusy.value=true;error.value='';syncMessage.value=''
+  const seq=profileSeq
+  try {
+    const r=await api('/companies/'+company.id+'/dps-numbering','PUT',{issuerCnpj:company.tax_id,lastIssuedNumber:Number(value)})
+    if(seq!==profileSeq)return
+    numbering.value=r;lastIssued.value=''
+    syncMessage.value='Número salvo. Próximo número: '+r.nextNumber+'.'
+  } catch(e){if(seq===profileSeq)error.value=e.response?.data?.error||e.message}
+  finally{syncBusy.value=false}
 }
 watch(selectedCompanyId,loadProfile)
 // The apuration regime only applies to ME/EPP; the select is disabled otherwise, so clear it.
@@ -185,6 +227,18 @@ onMounted(load)
         <ul v-if="readiness.codes.length"><li v-for="code in readiness.codes" :key="code">{{code}}</li></ul>
         <p>Bloqueios de emissão (sempre ativos nesta versão):</p>
         <ul><li v-for="code in readiness.emissionBlockers" :key="code">{{code}}</li></ul>
+      </div>
+      <div v-if="numbering" data-test="dps-numbering">
+        <h3>Numeração de DPS</h3>
+        <p>Série {{numbering.serie}} (produção restrita) · próximo número: <strong>{{numbering.nextNumber}}</strong>.</p>
+        <p>Se esta empresa já emitiu notas por outro sistema, sincronize: o LibreFinance consulta na SEFIN quais números já foram usados e passa a usar o seguinte. Nenhuma nota é emitida.</p>
+        <button type="button" :disabled="syncBusy||!numbering.restrictedSubmissionEnabled" @click="syncNumbering">Sincronizar numeração com a SEFIN</button>
+        <p v-if="!numbering.restrictedSubmissionEnabled">Envio à produção restrita desativado pelo administrador.</p>
+        <form class="lfn-form" @submit.prevent="saveLastIssued">
+          <label>Último número de DPS emitido (informar manualmente)<input v-model.trim="lastIssued" inputmode="numeric" maxlength="10" placeholder="Ex.: 14"></label>
+          <button type="submit" :disabled="syncBusy">Salvar número</button>
+        </form>
+        <p v-if="syncMessage" role="status">{{syncMessage}}</p>
       </div>
     </section>
     <section class="lfn-panel">

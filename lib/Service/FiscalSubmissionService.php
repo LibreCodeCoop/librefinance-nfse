@@ -35,6 +35,10 @@ final class FiscalSubmissionService {
     public const CONSULTABLE = ['signing', 'submitting', 'uncertain', 'absent_after_consult'];
     /** Age after which a signing row (no possible wire activity yet) may be fenced away. */
     public const SIGNING_FENCE_AFTER = 300;
+    /** Numbering synchronization stops after this many consecutive free numbers... */
+    public const NUMBERING_WINDOW = 20;
+    /** ...or after this many lookups. */
+    public const NUMBERING_MAX_PROBES = 200;
 
     public function __construct(private FinanceApi $finance, private IssuerProfileService $profiles,
         private DpsPreparationService $preparation, private FiscalSubmissionRepository $repo,
@@ -156,9 +160,109 @@ final class FiscalSubmissionService {
                 'responseSha256' => null, 'responseBody' => null, 'signedXml' => null, 'fingerprint' => null];
         }
         $recorded = $this->record($row, $id, 'submit', $attempt, $out, $uid, ['signing', 'submitting'], null);
+        $numbering = null;
+        if ((string)$out['outcome'] === 'rejected' && str_contains((string)($out['responseBody'] ?? ''), '"E0014"')) {
+            // SEFIN already holds this series and number (sent from elsewhere): learn the used
+            // numbers now so the next draft does not collide again. Read-only, best effort.
+            try {
+                $numbering = $this->syncWith($binding, $cnpj, (string)$profile['municipalityCode'], $uid);
+            } catch (\Throwable $e) {
+                $this->logger->warning('librefinance_nfse numbering sync after E0014 failed',
+                    ['app' => 'librefinance_nfse', 'submissionId' => $id, 'exception' => $e::class]);
+            }
+        }
         $row = $this->repo->find($spaceId, $companyId, $draftId, $expectedRequestHash) ?? $row;
         return ['submission' => $this->present($row), 'replayed' => false, 'submitted' => true,
-            'recorded' => $recorded === 'ok'];
+            'recorded' => $recorded === 'ok', 'numbering' => $numbering];
+    }
+
+    /**
+     * Next DPS number of the issuer (series 00001, restricted environment).
+     * @return array<string,mixed>
+     */
+    public function numbering(int $spaceId, int $companyId, string $issuerCnpj): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
+        return ['environment' => self::ENVIRONMENT, 'serie' => FiscalSubmissionRepository::SERIE,
+            'nextNumber' => $this->repo->nextNumber(self::ENVIRONMENT, $cnpj),
+            'restrictedSubmissionEnabled' => $this->gateway->enabled()];
+    }
+
+    /**
+     * Records the last DPS number the issuer already issued elsewhere (e.g. a previous
+     * system); the next number becomes the following one unless this installation already
+     * reserved higher numbers. No wire.
+     * @return array<string,mixed>
+     */
+    public function setLastIssuedNumber(int $spaceId, int $companyId, string $issuerCnpj, mixed $lastIssued): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
+        $uid = $this->uid();
+        if (!is_int($lastIssued)) {
+            throw new DomainException('last_issued_number_invalid');
+        }
+        $this->repo->setLastIssued(self::ENVIRONMENT, $cnpj, $lastIssued);
+        $this->logger->info('librefinance_nfse last issued DPS number set', [
+            'app' => 'librefinance_nfse', 'event' => 'fiscal_numbering_manual', 'uid' => $uid,
+            'spaceId' => $spaceId, 'companyId' => $companyId, 'lastIssued' => $lastIssued]);
+        return $this->numbering($spaceId, $companyId, $cnpj);
+    }
+
+    /**
+     * Synchronizes the issuer's DPS numbering with SEFIN: looks up, by DPS identity and
+     * read-only, the numbers from the next local one on, and moves the next number past
+     * the highest one SEFIN already holds. Never sends a DPS.
+     * @return array<string,mixed>
+     */
+    public function syncNumbering(int $spaceId, int $companyId, string $issuerCnpj): array {
+        $this->finance->requireModule($spaceId, DraftService::MODULE, 'operator');
+        $cnpj = (string)preg_replace('/\D+/', '', $issuerCnpj);
+        $this->finance->requireCompanyCnpj($spaceId, DraftService::MODULE, $companyId, $cnpj);
+        $uid = $this->uid();
+        if (!$this->gateway->enabled()) {
+            throw new DomainException('restricted_submission_disabled');
+        }
+        $profile = $this->profiles->get($spaceId, $companyId, $cnpj)['profile'];
+        if ($profile === null) {
+            throw new DomainException('issuer_profile_missing');
+        }
+        $binding = FiscalCredentialBinding::fromReference((string)$profile['credentialRef'], $spaceId,
+            $companyId, $cnpj, self::ENVIRONMENT, 'dps-signing', (int)$profile['revision']);
+        return $this->syncWith($binding, $cnpj, (string)$profile['municipalityCode'], $uid);
+    }
+
+    /** @return array<string,mixed> */
+    private function syncWith(FiscalCredentialBinding $binding, string $cnpj, string $municipality, string $uid): array {
+        if (preg_match('/^\d{7}$/D', $municipality) !== 1) {
+            throw new DomainException('issuer_profile_missing');
+        }
+        $start = $this->repo->nextNumber(self::ENVIRONMENT, $cnpj);
+        $idFor = static fn(int $n): string => 'DPS' . $municipality . '2' . $cnpj . FiscalSubmissionRepository::SERIE
+            . str_pad((string)$n, 15, '0', STR_PAD_LEFT);
+        try {
+            $out = $this->gateway->probeUsedNumbers($binding, $idFor, $start, self::NUMBERING_WINDOW,
+                self::NUMBERING_MAX_PROBES);
+        } catch (FiscalCredentialException $e) {
+            $out = ['outcome' => 'uncertain', 'code' => $e->getMessage(), 'highestUsed' => null, 'checked' => 0];
+        }
+        $highest = is_int($out['highestUsed'] ?? null) ? $out['highestUsed'] : null;
+        if ($highest !== null) {
+            // Only numbers SEFIN confirmed as used move the floor, even after a partial scan.
+            $this->repo->raiseSyncedFloor(self::ENVIRONMENT, $cnpj, $highest + 1);
+        }
+        $next = $this->repo->nextNumber(self::ENVIRONMENT, $cnpj);
+        $this->logger->info('librefinance_nfse DPS numbering synchronized', [
+            'app' => 'librefinance_nfse', 'event' => 'fiscal_numbering_sync', 'uid' => $uid,
+            'spaceId' => $binding->spaceId, 'companyId' => $binding->companyId, 'start' => $start,
+            'highestUsed' => $highest, 'next' => $next, 'checked' => (int)($out['checked'] ?? 0),
+            'code' => $out['code'] ?? null,
+        ]);
+        return ['environment' => self::ENVIRONMENT, 'serie' => FiscalSubmissionRepository::SERIE,
+            'previousNextNumber' => $start, 'nextNumber' => $next, 'highestUsed' => $highest,
+            'checked' => (int)($out['checked'] ?? 0), 'complete' => ($out['outcome'] ?? null) === 'ok',
+            'code' => $out['code'] ?? null];
     }
 
     /** @return array<string,mixed> */

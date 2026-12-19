@@ -511,6 +511,31 @@ PHP;
     $fake->log=[];$fake->script=[[201,$receiptJson]];
     $r=$mk(true,$fake)->submit($sbind(),$dps,static function(string $s):void{throw new \DomainException('submission_in_progress');});
     $sexpect('failed evidence persistence blocks the wire',($r['outcome']??null)==='not_sent'&&$fake->log===[]);
+    // Numbering synchronization: read-only HEAD lookups, one credential read, bounded
+    $pid=static fn(int $n):string=>'DPS'.str_pad((string)$n,42,'0',STR_PAD_LEFT);
+    $heads=static fn(array $log):bool=>$log!==[]&&array_filter($log,static fn(string $l):bool=>!str_starts_with($l,'HEAD /SefinNacional/dps/'))===[];
+    $fake->log=[];$fake->script=[[200,'']];
+    $sexpect('numbering probe disabled by default',
+        $scode(static fn()=>$mk(false,$fake)->probeUsedNumbers($sbind(),$pid,5,2,50))==='restricted_submission_disabled'&&$fake->log===[]);
+    $sexpect('numbering probe refuses the production environment',
+        $scode(static fn()=>$mk(true,$fake)->probeUsedNumbers($sbind('production'),$pid,5,2,50))==='restricted_environment_required'&&$fake->log===[]);
+    $fake->log=[];$fake->script=[[200,''],[404,''],[200,''],[404,''],[404,''],[200,'']];
+    $r=$mk(true,$fake)->probeUsedNumbers($sbind(),$pid,5,2,50);
+    $sexpect('numbering probe finds the highest used number past a gap and stops after the free window',
+        ($r['outcome']??null)==='ok'&&($r['highestUsed']??null)===7&&($r['checked']??null)===5&&count($fake->log)===5
+        &&$heads($fake->log)&&$fake->log[0]==='HEAD /SefinNacional/dps/'.substr($pid(5),3));
+    $fake->log=[];$fake->script=[[404,''],[404,'']];
+    $r=$mk(true,$fake)->probeUsedNumbers($sbind(),$pid,5,2,50);
+    $sexpect('numbering probe with nothing used reports no highest number',
+        ($r['outcome']??null)==='ok'&&array_key_exists('highestUsed',$r)&&$r['highestUsed']===null&&$heads($fake->log));
+    $fake->log=[];$fake->script=[[200,''],[503,'{}']];
+    $r=$mk(true,$fake)->probeUsedNumbers($sbind(),$pid,5,2,50);
+    $sexpect('numbering probe failure is partial and keeps what was confirmed',
+        ($r['outcome']??null)==='uncertain'&&($r['code']??null)==='consult_failed'&&($r['highestUsed']??null)===5);
+    $fake->log=[];$fake->script=[[200,''],[200,''],[200,''],[200,'']];
+    $r=$mk(true,$fake)->probeUsedNumbers($sbind(),$pid,5,2,3);
+    $sexpect('numbering probe is bounded',($r['outcome']??null)==='uncertain'&&($r['code']??null)==='probe_limit_reached'
+        &&($r['highestUsed']??null)===7&&count($fake->log)===3);
     // Consultation by DPS identity (read-only, before any retry)
     $fake->log=[];$fake->script=[[404,'']];
     $r=$mk(true,$fake)->consult($sbind(),'DPS000000000000000000000000000000000000000001');
@@ -624,6 +649,16 @@ PHP;
                 $xrepo->reserve($sp1,1,904,hash('sha256','synthetic-draft-904-'.$tag),4,'synthetic-ref-1',$xcnpj,'restricted','20261208','lfdbtest');}
             catch(\DomainException $e){$exhausted=$e->getMessage()==='dps_number_exhausted';}
             $sexpect('a reservation past the storable DPS number is refused',$exhausted&&$repo->find($sp1,1,904)===null);
+            $apc=\OCP\Server::get(\OCP\IAppConfig::class);$ycnpj='22333444000155';
+            $ykey='dps_next_number.restricted.'.$ycnpj;$apc->deleteKey('librefinance_nfse',$ykey);
+            $yrepo=new $rcls($db,['restricted'=>[$ycnpj=>40]],$apc);
+            $y0=$yrepo->nextNumber('restricted',$ycnpj);
+            $yrepo->raiseSyncedFloor('restricted',$ycnpj,90);$yrepo->raiseSyncedFloor('restricted',$ycnpj,60);
+            $yrepo->raiseSyncedFloor('production',$ycnpj,0);$yrepo->raiseSyncedFloor('unknown',$ycnpj,500);
+            $sexpect('synchronized floor only rises and combines with the administrator floor',
+                $y0===40&&$yrepo->nextNumber('restricted',$ycnpj)===90&&$yrepo->nextNumber('production',$ycnpj)===1
+                &&(new $rcls($db,[],$apc))->nextNumber('restricted',$ycnpj)===90);
+            $apc->deleteKey('librefinance_nfse',$ykey);
             $sexpect('another scope cannot read a reservation',$repo->find($sp2,1,1)===null&&$repo->find($sp1,2,1)===null
                 &&(int)($repo->find($sp2,2,1)['id']??0)===(int)$r2['id']);
             // Fenced claim and stale claimant
@@ -776,12 +811,40 @@ PHP;
         $base.'/companies/99999999/drafts/'.$did.'/submission-status',null,404);
     $t->checkModule('unknown draft status refused',$a,$app,'GET',
         $base.'/companies/'.$cid.'/drafts/99999999/submission-status',null,404);
+    $numb=$base.'/companies/'.$cid.'/dps-numbering';
+    $t->checkModule('numbering starts without an operator-declared number',$a,$app,'PUT',$numb,
+        ['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>0],200);
+    $n0=(int)($t->checkModule('next DPS number is shown to an operator',$a,$app,'GET',$numb.'?issuerCnpj='.$cnpj,null,200,
+        static fn(array $v):bool=>is_int($v['nextNumber']??null)&&$v['nextNumber']>=1&&($v['serie']??null)==='00001'
+            &&($v['environment']??null)==='restricted')['nextNumber']??0);
+    $t->checkModule('operator sets the last DPS number issued elsewhere',$a,$app,'PUT',$numb,
+        ['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>$n0+5000],200,static fn(array $v):bool=>($v['nextNumber']??null)===$n0+5001);
+    $t->checkModule('a lower last issued number corrects it',$a,$app,'PUT',$numb,
+        ['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>$n0+3000],200,static fn(array $v):bool=>($v['nextNumber']??null)===$n0+3001);
+    $t->checkModule('a last issued number below reserved numbers never reuses them',$a,$app,'PUT',$numb,
+        ['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>1],200,static fn(array $v):bool=>($v['nextNumber']??null)===max($n0,2));
+    foreach(['string'=>'12','negative'=>-1,'too large'=>2147483647,'missing'=>null] as $label=>$value){
+        $t->checkModule('invalid last issued number refused: '.$label,$a,$app,'PUT',$numb,
+            ['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>$value],422,
+            static fn(array $v):bool=>($v['error']??null)==='last_issued_number_invalid');
+    }
+    $t->checkModule('clearing the last issued number',$a,$app,'PUT',$numb,
+        ['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>0],200,static fn(array $v):bool=>($v['nextNumber']??null)===$n0);
+    $t->checkModule('numbering sync is off by default (no wire)',$a,$app,'POST',$numb.'/sync',['issuerCnpj'=>$cnpj],403,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled');
+    $t->checkModule('foreign company numbering refused',$a,$app,'GET',
+        $base.'/companies/99999999/dps-numbering?issuerCnpj='.$cnpj,null,404);
+    $t->checkModule('outsider cannot read numbering',$b,$app,'GET',$numb.'?issuerCnpj='.$cnpj,null,404);
+    $t->checkModule('outsider cannot sync numbering',$b,$app,'POST',$numb.'/sync',['issuerCnpj'=>$cnpj],404);
+    $t->checkModule('outsider cannot set the last issued number',$b,$app,'PUT',$numb,['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>9],404);
     $t->checkModule('outsider cannot submit',$b,$app,'POST',$sub,$subReq,404);
     $t->checkModule('outsider cannot read status',$b,$app,'GET',$stat,null,404);
     $t->checkModule('outsider cannot consult',$b,$app,'POST',$cons,null,404);
     $t->check('grant viewer for submission check',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
     $t->checkModule('viewer cannot submit',$b,$app,'POST',$sub,$subReq,403);
     $t->checkModule('viewer cannot consult',$b,$app,'POST',$cons,null,403);
+    $t->checkModule('viewer cannot sync numbering',$b,$app,'POST',$numb.'/sync',['issuerCnpj'=>$cnpj],403);
+    $t->checkModule('viewer cannot set the last issued number',$b,$app,'PUT',$numb,['issuerCnpj'=>$cnpj,'lastIssuedNumber'=>9],403);
     $t->checkModule('viewer can read submission status',$b,$app,'GET',$stat,null,200);
     $t->check('revoke viewer after submission check',$a,'DELETE',$base.'/members/'.$b,null,200);
     $t->check('disable NFS-e before submission check',$a,'PUT',$base.'/modules/librefinance_nfse',['enabled'=>false],200);

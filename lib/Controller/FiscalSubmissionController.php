@@ -64,6 +64,38 @@ final class FiscalSubmissionController extends Controller {
         }
     }
 
+    #[NoAdminRequired]
+    #[FrontpageRoute(verb: 'GET', url: '/api/spaces/{spaceId}/companies/{companyId}/dps-numbering')]
+    public function numbering(int $spaceId, int $companyId, string $issuerCnpj = ''): JSONResponse {
+        try {
+            return new JSONResponse($this->submissions->numbering($spaceId, $companyId, $issuerCnpj), 200);
+        } catch (DomainException $e) {
+            return new JSONResponse(['error' => $e->getMessage()], $this->mapStatus($e->getMessage(), []));
+        }
+    }
+
+    #[NoAdminRequired]
+    #[FrontpageRoute(verb: 'PUT', url: '/api/spaces/{spaceId}/companies/{companyId}/dps-numbering')]
+    public function setLastIssuedNumber(int $spaceId, int $companyId, string $issuerCnpj = ''): JSONResponse {
+        try {
+            // Raw value: only a JSON integer is accepted (no numeric strings).
+            return new JSONResponse($this->submissions->setLastIssuedNumber($spaceId, $companyId, $issuerCnpj,
+                $this->request->getParam('lastIssuedNumber')), 200);
+        } catch (DomainException $e) {
+            return new JSONResponse(['error' => $e->getMessage()], $this->mapStatus($e->getMessage(), []));
+        }
+    }
+
+    #[NoAdminRequired]
+    #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/dps-numbering/sync')]
+    public function syncNumbering(int $spaceId, int $companyId, string $issuerCnpj = ''): JSONResponse {
+        try {
+            return new JSONResponse($this->submissions->syncNumbering($spaceId, $companyId, $issuerCnpj), 200);
+        } catch (DomainException $e) {
+            return new JSONResponse(['error' => $e->getMessage()], $this->mapStatus($e->getMessage(), []));
+        }
+    }
+
     private function submissionStatus(string $status, bool $replayed): int {
         if ($replayed) {
             return 200;

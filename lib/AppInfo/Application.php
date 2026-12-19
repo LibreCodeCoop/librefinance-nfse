@@ -32,7 +32,8 @@ final class Application extends App implements IBootstrap {
             static fn($c)=>new \OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository(
                 $c->get(\OCP\IDBConnection::class),
                 $c->get(\OCP\IConfig::class)->getSystemValue(
-                    \OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::NEXT_NUMBER_CONFIG_KEY,[])));
+                    \OCA\LibreFinanceNfse\Service\FiscalSubmissionRepository::NEXT_NUMBER_CONFIG_KEY,[]),
+                $c->get(\OCP\IAppConfig::class)));
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalEvidenceService::class,
             static fn($c)=>new \OCA\LibreFinanceNfse\Service\FiscalEvidenceService(
                 $c->get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),

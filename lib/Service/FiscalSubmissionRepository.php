@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace OCA\LibreFinanceNfse\Service;
 
 use OCP\DB\QueryBuilder\IQueryBuilder;
+use OCP\IAppConfig;
 use OCP\IDBConnection;
 
 /**
@@ -34,8 +35,12 @@ final class FiscalSubmissionRepository {
     /** @var array<string,array<string,int>> */
     private array $nextNumbers = [];
 
+    /** App config key prefix of the floor learned by synchronizing with SEFIN. */
+    public const SYNCED_KEY_PREFIX = 'dps_next_number.';
+
     /** @param mixed $nextNumbers system value; anything malformed is ignored */
-    public function __construct(private IDBConnection $db, mixed $nextNumbers = []) {
+    public function __construct(private IDBConnection $db, mixed $nextNumbers = [],
+        private ?IAppConfig $appConfig = null) {
         if (!is_array($nextNumbers)) {
             return;
         }
@@ -54,7 +59,61 @@ final class FiscalSubmissionRepository {
 
     /** First number this installation may use for the issuer in the environment. */
     public function nextNumberFloor(string $environment, string $issuerCnpj): int {
-        return $this->nextNumbers[$environment][$issuerCnpj] ?? 1;
+        return max($this->nextNumbers[$environment][$issuerCnpj] ?? 1, $this->syncedFloor($environment, $issuerCnpj));
+    }
+
+    /** Floor learned from SEFIN (see raiseSyncedFloor); 1 when none. */
+    public function syncedFloor(string $environment, string $issuerCnpj): int {
+        if ($this->appConfig === null || !self::validScope($environment, $issuerCnpj)) {
+            return 1;
+        }
+        $v = $this->appConfig->getValueInt('librefinance_nfse', self::SYNCED_KEY_PREFIX . $environment . '.' . $issuerCnpj, 0);
+        return $v >= 1 && $v <= self::MAX_NUMBER ? $v : 1;
+    }
+
+    /**
+     * Records that SEFIN already holds DPS numbers below $number for the issuer. Only ever
+     * raises the floor: a lower or equal value changes nothing.
+     */
+    public function raiseSyncedFloor(string $environment, string $issuerCnpj, int $number): void {
+        if ($this->appConfig === null || !self::validScope($environment, $issuerCnpj)
+            || $number < 1 || $number > self::MAX_NUMBER || $number <= $this->syncedFloor($environment, $issuerCnpj)) {
+            return;
+        }
+        $this->appConfig->setValueInt('librefinance_nfse', self::SYNCED_KEY_PREFIX . $environment . '.' . $issuerCnpj, $number);
+    }
+
+    /**
+     * Operator-declared last DPS number already issued outside this installation: the
+     * learned floor becomes $lastIssued + 1 (it may go down to correct a typo; numbers
+     * this installation reserved are never reused, see nextNumber). 0 clears it.
+     */
+    public function setLastIssued(string $environment, string $issuerCnpj, int $lastIssued): void {
+        if ($this->appConfig === null || !self::validScope($environment, $issuerCnpj)) {
+            throw new \DomainException('numbering_unavailable');
+        }
+        if ($lastIssued < 0 || $lastIssued >= self::MAX_NUMBER) {
+            throw new \DomainException('last_issued_number_invalid');
+        }
+        $key = self::SYNCED_KEY_PREFIX . $environment . '.' . $issuerCnpj;
+        if ($lastIssued === 0) {
+            $this->appConfig->deleteKey('librefinance_nfse', $key);
+            return;
+        }
+        $this->appConfig->setValueInt('librefinance_nfse', $key, $lastIssued + 1);
+    }
+
+    /** The number the next reservation for the issuer would take (no write). */
+    public function nextNumber(string $environment, string $issuerCnpj): int {
+        $m = $this->db->getQueryBuilder();
+        $m->select($m->func()->max('dps_number'))->from(self::TABLE)
+            ->where($m->expr()->eq('issuer_cnpj', $m->createNamedParameter($issuerCnpj)))
+            ->andWhere($m->expr()->eq('dps_serie', $m->createNamedParameter(self::SERIE)));
+        return max((int)$m->executeQuery()->fetchOne() + 1, $this->nextNumberFloor($environment, $issuerCnpj));
+    }
+
+    private static function validScope(string $environment, string $issuerCnpj): bool {
+        return in_array($environment, ['restricted', 'production'], true) && preg_match('/^\d{14}$/D', $issuerCnpj) === 1;
     }
 
     /** @return array<string,mixed>|null */
@@ -98,11 +157,7 @@ final class FiscalSubmissionRepository {
             if ($existing !== null) {
                 return $existing;
             }
-            $m = $this->db->getQueryBuilder();
-            $m->select($m->func()->max('dps_number'))->from(self::TABLE)
-                ->where($m->expr()->eq('issuer_cnpj', $m->createNamedParameter($issuerCnpj)))
-                ->andWhere($m->expr()->eq('dps_serie', $m->createNamedParameter(self::SERIE)));
-            $next = max((int)$m->executeQuery()->fetchOne() + 1, $this->nextNumberFloor($environment, $issuerCnpj));
+            $next = $this->nextNumber($environment, $issuerCnpj);
             if ($next > self::MAX_NUMBER) {
                 // Never store a number that cannot be stored or submitted as reserved.
                 throw new \DomainException('dps_number_exhausted');

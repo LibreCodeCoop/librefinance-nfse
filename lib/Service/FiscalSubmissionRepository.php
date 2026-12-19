@@ -20,8 +20,42 @@ use OCP\IDBConnection;
 final class FiscalSubmissionRepository {
     public const SERIE = '00001';
     public const TABLE = 'lfn_submissions';
+    /**
+     * Administrator-owned system value: the first DPS number LibreFinance may use, per
+     * environment and issuer CNPJ, e.g. ['production' => ['29842527000145' => 80]].
+     * Needed when the issuer already sent DPS with this series outside this
+     * installation (a previous system, another installation): SEFIN refuses a reused
+     * series+number with E0014.
+     */
+    public const NEXT_NUMBER_CONFIG_KEY = 'librefinance_nfse_dps_next_number';
+    /** Largest DPS number the `dps_number` column (4-byte integer) can store. */
+    public const MAX_NUMBER = 2147483647;
 
-    public function __construct(private IDBConnection $db) {}
+    /** @var array<string,array<string,int>> */
+    private array $nextNumbers = [];
+
+    /** @param mixed $nextNumbers system value; anything malformed is ignored */
+    public function __construct(private IDBConnection $db, mixed $nextNumbers = []) {
+        if (!is_array($nextNumbers)) {
+            return;
+        }
+        foreach ($nextNumbers as $environment => $byIssuer) {
+            if (!in_array($environment, ['restricted', 'production'], true) || !is_array($byIssuer)) {
+                continue;
+            }
+            foreach ($byIssuer as $cnpj => $number) {
+                if (is_int($number) && $number >= 1 && $number <= self::MAX_NUMBER
+                    && preg_match('/^\d{14}$/', (string)$cnpj) === 1) {
+                    $this->nextNumbers[$environment][(string)$cnpj] = $number;
+                }
+            }
+        }
+    }
+
+    /** First number this installation may use for the issuer in the environment. */
+    public function nextNumberFloor(string $environment, string $issuerCnpj): int {
+        return $this->nextNumbers[$environment][$issuerCnpj] ?? 1;
+    }
 
     /** @return array<string,mixed>|null */
     public function draft(int $spaceId, int $companyId, int $draftId): ?array {
@@ -68,7 +102,11 @@ final class FiscalSubmissionRepository {
             $m->select($m->func()->max('dps_number'))->from(self::TABLE)
                 ->where($m->expr()->eq('issuer_cnpj', $m->createNamedParameter($issuerCnpj)))
                 ->andWhere($m->expr()->eq('dps_serie', $m->createNamedParameter(self::SERIE)));
-            $next = (int)$m->executeQuery()->fetchOne() + 1;
+            $next = max((int)$m->executeQuery()->fetchOne() + 1, $this->nextNumberFloor($environment, $issuerCnpj));
+            if ($next > self::MAX_NUMBER) {
+                // Never store a number that cannot be stored or submitted as reserved.
+                throw new \DomainException('dps_number_exhausted');
+            }
             $now = time();
             $i = IQueryBuilder::PARAM_INT;
             $q = $this->db->getQueryBuilder();

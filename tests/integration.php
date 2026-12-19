@@ -604,6 +604,26 @@ PHP;
                 count(array_unique($numbers))===5&&(int)$r2['dps_number']>(int)$r1['dps_number']);
             $sexpect('reservation is idempotent per immutable draft revision',
                 (int)$reserve($sp1,1,1)['id']===(int)$r1['id']&&(int)$reserve($sp1,1,1)['dps_number']===(int)$r1['dps_number']);
+            // Administrator floor: numbers already used outside this installation are skipped
+            $floor=(int)$r5['dps_number']+1000;
+            $floorRepo=new $rcls($db,['restricted'=>[$cnpj=>$floor],'production'=>[$cnpj=>$floor+5000],
+                'unknown'=>[$cnpj=>7],'restricted '=>'x']);
+            $freserve=static fn(int $draft)=>$floorRepo->reserve($sp1,1,$draft,
+                hash('sha256','synthetic-draft-'.$draft.'-'.$tag),4,'synthetic-ref-1',$cnpj,'restricted','20261208','lfdbtest');
+            $f1=$freserve(901);$f2=$freserve(902);
+            $sexpect('configured next DPS number is the first one used for that environment',
+                (int)$f1['dps_number']===$floor&&(int)$f2['dps_number']===$floor+1);
+            $sexpect('malformed next-number values are ignored',
+                (new $rcls($db,['restricted'=>[$cnpj=>'9'],'production'=>[$cnpj=>0]]))->nextNumberFloor('restricted',$cnpj)===1
+                &&(new $rcls($db,'x'))->nextNumberFloor('production',$cnpj)===1
+                &&(new $rcls($db,['restricted'=>[$cnpj=>2147483648]]))->nextNumberFloor('restricted',$cnpj)===1
+                &&$floorRepo->nextNumberFloor('production',$cnpj)===$floor+5000);
+            // Separate synthetic issuer so the exhausted number does not affect the checks below
+            $exhausted=false;$xcnpj='11222333000181';$xrepo=new $rcls($db,['restricted'=>[$xcnpj=>2147483647]]);
+            try{$xrepo->reserve($sp1,1,903,hash('sha256','synthetic-draft-903-'.$tag),4,'synthetic-ref-1',$xcnpj,'restricted','20261208','lfdbtest');
+                $xrepo->reserve($sp1,1,904,hash('sha256','synthetic-draft-904-'.$tag),4,'synthetic-ref-1',$xcnpj,'restricted','20261208','lfdbtest');}
+            catch(\DomainException $e){$exhausted=$e->getMessage()==='dps_number_exhausted';}
+            $sexpect('a reservation past the storable DPS number is refused',$exhausted&&$repo->find($sp1,1,904)===null);
             $sexpect('another scope cannot read a reservation',$repo->find($sp2,1,1)===null&&$repo->find($sp1,2,1)===null
                 &&(int)($repo->find($sp2,2,1)['id']??0)===(int)$r2['id']);
             // Fenced claim and stale claimant

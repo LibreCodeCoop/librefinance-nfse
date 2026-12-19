@@ -129,7 +129,7 @@ $t->checkModule('save issuer profile revision',$a,$app,'POST',$ip,$profile,201,
     static fn(array $v):bool=>($v['revision']??null)===1);
 $t->checkModule('profile defaults to the restricted environment and series 00001',$a,$app,'GET',$ip,null,200,
     static fn(array $v):bool=>($v['profile']['environment']??null)==='restricted'&&($v['profile']['dpsSeries']??null)==='00001'
-        &&($v['profile']['schemaVersion']??null)===3);
+        &&($v['profile']['schemaVersion']??null)===4);
 $t->checkModule('identical profile replays revision',$a,$app,'POST',$ip,$profile,200,
     static fn(array $v):bool=>($v['replayed']??null)===true);
 $t->checkModule('changed profile appends revision',$a,$app,'POST',$ip,
@@ -1679,6 +1679,369 @@ PHP;
         }
     }
     $eexpect('all issue-specific evidence assertions executed',$evidenceChecks>=60);
+    // ---- Issuer profile schema 4: company fiscal settings ported from akaunting-nfse (no wire, fake transports only) ----
+    $fiscalChecks=0;
+    $fexpect=static function(string $label,bool $cond) use ($expect,&$fiscalChecks):void{
+        $fiscalChecks++;$expect('fiscal settings: '.$label,$cond);
+    };
+    $fp=array_replace($profile,['credentialRef'=>'nc-secret:'.$id.':'.$cid.':'.$rev,'environment'=>'restricted','dpsSeries'=>'00001']);
+    $proc=str_repeat('1',30);
+    $startRev=(int)($t->checkModule('fiscal settings: latest revision before schema 4 checks',$a,$app,'GET',$ip,null,200)['profile']['revision']??0);
+    $refusals=[
+        'UF with a digit'=>[['uf'=>'R1'],'uf_invalid'],
+        'UF as JSON number'=>[['uf'=>12],'uf_invalid'],
+        'unknown UF'=>[['uf'=>'XX'],'uf_invalid'],
+        'UF of another state than the IBGE municipality'=>[['uf'=>'SP'],'uf_municipality_mismatch'],
+        'municipality of another state than the UF'=>[['uf'=>'RJ','municipalityCode'=>'3550308'],'uf_municipality_mismatch'],
+        'municipality name over 255 characters'=>[['municipalityName'=>str_repeat('a',256)],'municipality_name_invalid'],
+        'phone with letters'=>[['providerPhone'=>'21 3333-444a'],'provider_phone_invalid'],
+        'phone with fewer than 6 digits'=>[['providerPhone'=>'12-345'],'provider_phone_invalid'],
+        'phone over 25 characters'=>[['providerPhone'=>str_repeat('1',26)],'provider_phone_invalid'],
+        'malformed e-mail'=>[['providerEmail'=>'not-an-email'],'provider_email_invalid'],
+        'e-mail over 80 characters'=>[['providerEmail'=>str_repeat('a',75).'@example.com'],'provider_email_invalid'],
+        'establishment confirmation as string'=>[['providerEstablishmentConfirmed'=>'true'],'establishment_confirmation_invalid'],
+        'ISS retention type 4'=>[['issRetentionType'=>'4'],'iss_retention_type_invalid'],
+        'ISS retention type as JSON number'=>[['issRetentionType'=>1],'iss_retention_type_invalid'],
+        'immunity required for tribISSQN 2'=>[['issqnTaxation'=>'2'],'issqn_immunity_type_missing'],
+        'immunity type 6'=>[['issqnTaxation'=>'2','issqnImmunityType'=>'6'],'issqn_immunity_type_invalid'],
+        'result country required for tribISSQN 3'=>[['issqnTaxation'=>'3'],'issqn_result_country_missing'],
+        'result country BR'=>[['issqnTaxation'=>'3','issqnResultCountry'=>'br'],'issqn_result_country_invalid'],
+        'result country with 3 letters'=>[['issqnTaxation'=>'3','issqnResultCountry'=>'USA'],'issqn_result_country_invalid'],
+        'malformed result country even when not exporting'=>[['issqnResultCountry'=>'U1'],'issqn_result_country_invalid'],
+        'suspension type 3'=>[['issqnSuspensionType'=>'3','issqnSuspensionProcess'=>$proc],'issqn_suspension_type_invalid'],
+        'suspension without process number'=>[['issqnSuspensionType'=>'1'],'issqn_suspension_process_missing'],
+        'process number with 29 digits'=>[['issqnSuspensionType'=>'1','issqnSuspensionProcess'=>str_repeat('1',29)],'issqn_suspension_process_invalid'],
+        'process number without suspension type'=>[['issqnSuspensionProcess'=>$proc],'issqn_suspension_type_missing'],
+        'suspension outside tribISSQN 1'=>[['issqnTaxation'=>'2','issqnImmunityType'=>'1','issqnSuspensionType'=>'1','issqnSuspensionProcess'=>$proc],'issqn_suspension_not_allowed'],
+        'unknown emission policy'=>[['emissionPolicy'=>'auto'],'emission_policy_invalid'],
+        'PIS/COFINS CST with letters'=>[['pisCofinsCst'=>'ab'],'piscofins_cst_invalid'],
+        'PIS/COFINS CST with 3 digits'=>[['pisCofinsCst'=>'123'],'piscofins_cst_invalid'],
+        'PIS/COFINS CST outside TSTipoCST (10)'=>[['pisCofinsCst'=>'10'],'piscofins_cst_invalid'],
+        'PIS/COFINS CST outside TSTipoCST (48)'=>[['pisCofinsCst'=>'48'],'piscofins_cst_invalid'],
+        'PIS/COFINS CST outside TSTipoCST (76)'=>[['pisCofinsCst'=>'76'],'piscofins_cst_invalid'],
+        'PIS/COFINS CST as JSON number'=>[['pisCofinsCst'=>1],'piscofins_cst_invalid'],
+        'PIS/COFINS retention with 2 digits'=>[['pisCofinsRetentionType'=>'10'],'piscofins_retention_type_invalid'],
+        'PIS/COFINS retention 1 (withheld amounts not modelled)'=>[['pisCofinsRetentionType'=>'1'],'piscofins_retention_type_invalid'],
+        'PIS/COFINS retention 3 (withheld amounts not modelled)'=>[['pisCofinsRetentionType'=>'3'],'piscofins_retention_type_invalid'],
+        'PIS/COFINS retention 9 (withheld amounts not modelled)'=>[['pisCofinsRetentionType'=>'9'],'piscofins_retention_type_invalid'],
+        'IBS/CBS flag as string'=>[['ibsCbsEnabled'=>'yes'],'ibscbs_enabled_invalid'],
+        'IBS/CBS enabled without cIndOp'=>[['ibsCbsEnabled'=>true,'ibsCbsIndDest'=>'0','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_operation_indicator_missing'],
+        'IBS/CBS enabled without indDest'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_ind_dest_missing'],
+        'IBS/CBS enabled without CST'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsClassification'=>'000001'],'ibscbs_cst_missing'],
+        'IBS/CBS enabled without cClassTrib'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000'],'ibscbs_classification_missing'],
+        'IBS/CBS indDest 2'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'2','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_ind_dest_invalid'],
+        'IBS/CBS indFinal 2'=>[['ibsCbsEnabled'=>true,'ibsCbsIndFinal'=>'2','ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_ind_final_invalid'],
+        'IBS/CBS cIndOp with 5 digits'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'10030','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_operation_indicator_invalid'],
+        'IBS/CBS CST with 2 digits'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'00','ibsCbsClassification'=>'000001'],'ibscbs_cst_invalid'],
+        'IBS/CBS cClassTrib with 1 digit'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000','ibsCbsClassification'=>'1'],'ibscbs_classification_invalid'],
+        'malformed IBS/CBS CST even while disabled'=>[['ibsCbsEnabled'=>false,'ibsCbsCst'=>'12'],'ibscbs_cst_invalid'],
+    ];
+    foreach($refusals as $label=>[$over,$errorCode]){
+        $t->checkModule('fiscal settings refused: '.$label,$a,$app,'POST',$ip,array_replace($fp,$over),422,
+            static fn(array $v):bool=>($v['error']??null)===$errorCode);
+    }
+    $t->checkModule('fiscal settings: refusals appended no revision',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['revision']??null)===$startRev);
+    $full=array_replace($fp,['uf'=>'rj','municipalityName'=>'Rio de Janeiro','providerPhone'=>'+55 (21) 3333-4444',
+        'providerEmail'=>'fiscal@example.com','providerEstablishmentConfirmed'=>true,'issRetentionType'=>'2',
+        'issqnSuspensionType'=>'1','issqnSuspensionProcess'=>$proc,'issqnResultCountry'=>'US','issqnImmunityType'=>'1',
+        'emissionPolicy'=>'emit_on_send','pisCofinsCst'=>'1','pisCofinsRetentionType'=>'2','ibsCbsEnabled'=>true,
+        'ibsCbsIndFinal'=>'1','ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000',
+        'ibsCbsClassification'=>'000001']);
+    $r1=$startRev+1;
+    $t->checkModule('fiscal settings: complete company settings saved as a schema 4 revision',$a,$app,'POST',$ip,$full,201,
+        static fn(array $v):bool=>($v['revision']??null)===$r1);
+    $saved=$t->checkModule('fiscal settings: stored, normalized and dependent ISSQN details cleared',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['schemaVersion']??null)===4&&($v['profile']['uf']??null)==='RJ'
+            &&($v['profile']['municipalityName']??null)==='Rio de Janeiro'&&($v['profile']['providerPhone']??null)==='+55 (21) 3333-4444'
+            &&($v['profile']['providerEmail']??null)==='fiscal@example.com'&&($v['profile']['issRetentionType']??null)==='2'
+            &&($v['profile']['issqnSuspensionType']??null)==='1'&&($v['profile']['issqnSuspensionProcess']??null)===str_repeat('1',30)
+            &&array_key_exists('issqnResultCountry',$v['profile'])&&$v['profile']['issqnResultCountry']===null
+            &&array_key_exists('issqnImmunityType',$v['profile'])&&$v['profile']['issqnImmunityType']===null
+            &&($v['profile']['emissionPolicy']??null)==='emit_on_send'&&($v['profile']['pisCofinsCst']??null)==='01'
+            &&($v['profile']['pisCofinsRetentionType']??null)==='2'&&($v['profile']['ibsCbsEnabled']??null)===true
+            &&($v['profile']['ibsCbsIndFinal']??null)==='1'&&($v['profile']['ibsCbsClassification']??null)==='000001');
+    $est1=$saved['profile']['providerEstablishment']??[];
+    $fexpect('establishment confirmation records who, when and the bound CNPJ and municipality',
+        ($saved['profile']['providerEstablishmentConfirmed']??null)===true&&($est1['confirmed']??null)===true
+        &&($est1['confirmedBy']??null)===$a&&is_int($est1['confirmedAt']??null)&&$est1['confirmedAt']>0
+        &&($est1['issuerCnpj']??null)===$cnpj&&($est1['municipalityCode']??null)==='3304557');
+    $t->checkModule('fiscal settings: identical schema 4 profile replays',$a,$app,'POST',$ip,$full,200,
+        static fn(array $v):bool=>($v['replayed']??null)===true&&($v['revision']??null)===$r1);
+    $t->checkModule('fiscal settings: a save without the settings inherits them (replay)',$a,$app,'POST',$ip,$fp,200,
+        static fn(array $v):bool=>($v['replayed']??null)===true&&($v['revision']??null)===$r1);
+    $t->checkModule('fiscal settings: JSON null also inherits (replay)',$a,$app,'POST',$ip,
+        array_replace($fp,['providerPhone'=>null,'ibsCbsEnabled'=>null,'providerEstablishmentConfirmed'=>null]),200,
+        static fn(array $v):bool=>($v['replayed']??null)===true&&($v['revision']??null)===$r1);
+    $t->checkModule('fiscal settings: profile with complete settings is locally ready',$a,$app,'GET',$ready,null,200,
+        static fn(array $v):bool=>($v['profileComplete']??null)===true&&($v['revision']??null)===$r1);
+    // DPS: the profile settings reach the prepared XML; request facts cannot change them
+    $plainFacts=$facts;unset($plainFacts['issWithholding'],$plainFacts['ibsCbs']);
+    $freq=static fn(int $revn,array $f)=>array_replace($req,['expectedProfileRevision'=>$revn,'facts'=>$f]);
+    $node=static function(string $xml,string $tag):?string{
+        $d=new DOMDocument();
+        if($xml===''||!@$d->loadXML($xml)){return null;}
+        $n=$d->getElementsByTagName($tag);
+        return $n->length===1?$n->item(0)->textContent:null;
+    };
+    $t->checkModule('fiscal settings: differing request ISS withholding is refused (profile wins)',$a,$app,'POST',$prep,
+        $freq($r1,array_diff_key($facts,['ibsCbs'=>1])),422,
+        static fn(array $v):bool=>in_array('iss_withholding_profile_conflict',$v['codes']??[],true)&&!isset($v['xml']));
+    $t->checkModule('fiscal settings: differing request IBS/CBS classification is refused (profile wins)',$a,$app,'POST',$prep,
+        $freq($r1,array_replace($plainFacts,['ibsCbs'=>['cst'=>'200']])),422,
+        static fn(array $v):bool=>in_array('ibscbs_profile_conflict',$v['codes']??[],true)&&!isset($v['xml']));
+    $t->checkModule('fiscal settings: request facts repeating the profile values are accepted',$a,$app,'POST',$prep,
+        $freq($r1,array_replace($facts,['issWithholding'=>2,'ibsCbs'=>['indFinal'=>1,'operationIndicator'=>'100301',
+            'recipientIndicator'=>0,'cst'=>'000','classification'=>'000001']])),200,
+        static fn(array $v):bool=>($v['prepared']??null)===true);
+    $t->checkModule('fiscal settings: prepared DPS carries the profile contact, ISSQN, PIS/COFINS and IBS/CBS values',$a,$app,'POST',$prep,
+        $freq($r1,$plainFacts),200,
+        static fn(array $v):bool=>($v['prepared']??null)===true
+            &&$node((string)$v['xml'],'fone')==='552133334444'&&$node((string)$v['xml'],'email')==='fiscal@example.com'
+            &&$node((string)$v['xml'],'tribISSQN')==='1'&&$node((string)$v['xml'],'tpRetISSQN')==='2'
+            &&$node((string)$v['xml'],'tpSusp')==='1'&&$node((string)$v['xml'],'nProcesso')===str_repeat('1',30)
+            &&$node((string)$v['xml'],'cPaisResult')===null&&$node((string)$v['xml'],'tpImunidade')===null
+            &&$node((string)$v['xml'],'tpRetPisCofins')===null&&preg_match('#<piscofins>\s*<CST>01</CST>\s*</piscofins>#',(string)$v['xml'])===1
+            &&$node((string)$v['xml'],'indFinal')==='1'&&$node((string)$v['xml'],'cIndOp')==='100301'
+            &&$node((string)$v['xml'],'cClassTrib')==='000001'&&$node((string)$v['xml'],'indDest')==='0');
+    $r2=$r1+1;
+    $t->checkModule('fiscal settings: switching to immunity clears the inherited suspension',$a,$app,'POST',$ip,
+        array_replace($fp,['issqnTaxation'=>'2','issqnImmunityType'=>'1']),201,
+        static fn(array $v):bool=>($v['revision']??null)===$r2);
+    $t->checkModule('fiscal settings: immunity stored, suspension cleared, other settings inherited',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['issqnImmunityType']??null)==='1'&&$v['profile']['issqnSuspensionType']===null
+            &&$v['profile']['issqnSuspensionProcess']===null&&($v['profile']['providerPhone']??null)==='+55 (21) 3333-4444'
+            &&($v['profile']['emissionPolicy']??null)==='emit_on_send'&&($v['profile']['ibsCbsEnabled']??null)===true
+            &&($v['profile']['providerEstablishment']['confirmedAt']??null)===($est1['confirmedAt']??-1)
+            &&($v['profile']['providerEstablishment']['confirmedBy']??null)===$a);
+    $t->checkModule('fiscal settings: immunity reaches the DPS (tpImunidade, no exigSusp)',$a,$app,'POST',$prep,$freq($r2,$plainFacts),200,
+        static fn(array $v):bool=>($v['prepared']??null)===true&&$node((string)$v['xml'],'tribISSQN')==='2'
+            &&$node((string)$v['xml'],'tpImunidade')==='1'&&$node((string)$v['xml'],'exigSusp')===null);
+    $r3=$r2+1;
+    $t->checkModule('fiscal settings: export with a lower-case country',$a,$app,'POST',$ip,
+        array_replace($fp,['issqnTaxation'=>'3','issqnResultCountry'=>'us']),201,
+        static fn(array $v):bool=>($v['revision']??null)===$r3);
+    $t->checkModule('fiscal settings: export stores the upper-case country and clears the immunity',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['issqnResultCountry']??null)==='US'&&$v['profile']['issqnImmunityType']===null);
+    $t->checkModule('fiscal settings: export reaches the DPS (cPaisResult)',$a,$app,'POST',$prep,$freq($r3,$plainFacts),200,
+        static fn(array $v):bool=>($v['prepared']??null)===true&&$node((string)$v['xml'],'tribISSQN')==='3'
+            &&$node((string)$v['xml'],'cPaisResult')==='US');
+    $r4=$r3+1;
+    $t->checkModule('fiscal settings: taxable again; explicit empty values clear phone and IBS/CBS is disabled; CST 0',$a,$app,'POST',$ip,
+        array_replace($fp,['providerPhone'=>'','ibsCbsEnabled'=>false,'pisCofinsCst'=>'0','pisCofinsRetentionType'=>'0']),201,
+        static fn(array $v):bool=>($v['revision']??null)===$r4);
+    $t->checkModule('fiscal settings: country cleared, phone cleared, every IBS/CBS detail nulled',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>$v['profile']['issqnResultCountry']===null&&$v['profile']['providerPhone']===null
+            &&($v['profile']['ibsCbsEnabled']??null)===false&&$v['profile']['ibsCbsIndFinal']===null
+            &&$v['profile']['ibsCbsOperationIndicator']===null&&$v['profile']['ibsCbsIndDest']===null
+            &&$v['profile']['ibsCbsCst']===null&&$v['profile']['ibsCbsClassification']===null
+            &&($v['profile']['providerEmail']??null)==='fiscal@example.com'&&($v['profile']['pisCofinsCst']??null)==='00'
+            &&($v['profile']['pisCofinsRetentionType']??null)==='0');
+    $t->checkModule('fiscal settings: with IBS/CBS disabled the per-draft classification is required again',$a,$app,'POST',$prep,
+        $freq($r4,$plainFacts),422,
+        static fn(array $v):bool=>in_array('ibscbs_classification_missing_or_invalid',$v['codes']??[],true));
+    $t->checkModule('fiscal settings: per-draft IBS/CBS facts are used while disabled; no phone, no PIS/COFINS for CST 00',$a,$app,'POST',$prep,
+        $freq($r4,array_diff_key($facts,['issWithholding'=>1])),200,
+        static fn(array $v):bool=>($v['prepared']??null)===true&&$node((string)$v['xml'],'indFinal')==='0'
+            &&$node((string)$v['xml'],'fone')===null&&$node((string)$v['xml'],'email')==='fiscal@example.com'
+            &&$node((string)$v['xml'],'piscofins')===null&&$node((string)$v['xml'],'tpRetPisCofins')===null);
+    // Establishment confirmation is bound to the CNPJ and municipality
+    $t->checkModule('fiscal settings: a municipality of another state than the inherited UF is refused',$a,$app,'POST',$ip,
+        array_replace($fp,['municipalityCode'=>'3550308']),422,
+        static fn(array $v):bool=>($v['error']??null)==='uf_municipality_mismatch');
+    $r5=$r4+1;
+    $t->checkModule('fiscal settings: changing the municipality (and UF) while asking for confirmation',$a,$app,'POST',$ip,
+        array_replace($fp,['uf'=>'SP','municipalityCode'=>'3550308','providerEstablishmentConfirmed'=>true]),201,
+        static fn(array $v):bool=>($v['revision']??null)===$r5);
+    $t->checkModule('fiscal settings: a municipality change invalidates the confirmation even when still requested',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['providerEstablishmentConfirmed']??null)===false
+            &&($v['profile']['providerEstablishment']['confirmed']??null)===false
+            &&$v['profile']['providerEstablishment']['confirmedBy']===null&&$v['profile']['providerEstablishment']['confirmedAt']===null);
+    $r6=$r5+1;
+    $t->checkModule('fiscal settings: reverting the municipality cannot resurrect the old confirmation',$a,$app,'POST',$ip,
+        array_replace($fp,['uf'=>'RJ','providerEstablishmentConfirmed'=>true]),201,
+        static fn(array $v):bool=>($v['revision']??null)===$r6);
+    $t->checkModule('fiscal settings: still unconfirmed right after the identity changed back',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['providerEstablishmentConfirmed']??null)===false);
+    $r7=$r6+1;
+    $t->checkModule('fiscal settings: confirmation with an unchanged identity',$a,$app,'POST',$ip,
+        array_replace($fp,['providerEstablishmentConfirmed'=>true]),201,
+        static fn(array $v):bool=>($v['revision']??null)===$r7);
+    $t->checkModule('fiscal settings: a new confirmation records the operator again',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['providerEstablishment']['confirmed']??null)===true
+            &&($v['profile']['providerEstablishment']['confirmedBy']??null)===$a
+            &&($v['profile']['providerEstablishment']['municipalityCode']??null)==='3304557');
+    $r8=$r7+1;
+    $t->checkModule('fiscal settings: explicit false withdraws the confirmation',$a,$app,'POST',$ip,
+        array_replace($fp,['providerEstablishmentConfirmed'=>false]),201,
+        static fn(array $v):bool=>($v['revision']??null)===$r8);
+    $t->checkModule('fiscal settings: withdrawn confirmation has no evidence',$a,$app,'GET',$ip,null,200,
+        static fn(array $v):bool=>($v['profile']['providerEstablishment']['confirmed']??null)===false
+            &&($v['profile']['emissionPolicy']??null)==='emit_on_send');
+    // Roles: viewers read the settings but cannot change them; outsiders see nothing
+    $lk=$base.'/lookups';
+    $mpar=$base.'/companies/'.$cid.'/municipal-parameters';
+    $mparReq=['issuerCnpj'=>$cnpj,'serviceCode'=>'010101000','competence'=>'2026-12-10'];
+    foreach(['UFs'=>['GET',$lk.'/ufs',null],'municipalities'=>['GET',$lk.'/municipalities/RJ',null],
+        'LC 116 services'=>['GET',$lk.'/lc116-services?q=inform',null],'national services'=>['GET',$lk.'/national-services?q=sistemas',null],
+        'municipal parameters'=>['POST',$mpar,$mparReq]] as $label=>[$verb,$url,$body]){
+        $t->checkModule('outsider cannot use lookup: '.$label,$b,$app,$verb,$url,$body,404);
+    }
+    $t->checkModule('outsider cannot save fiscal settings',$b,$app,'POST',$ip,$full,404);
+    $t->check('grant viewer for fiscal settings checks',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+    $t->checkModule('viewer cannot read the issuer profile (operator only, as before schema 4)',$b,$app,'GET',$ip,null,403,
+        static fn(array $v):bool=>($v['error']??null)==='permission_denied'&&!isset($v['profile']));
+    $t->checkModule('viewer cannot save fiscal settings',$b,$app,'POST',$ip,$full,403);
+    foreach(['UFs'=>['GET',$lk.'/ufs',null],'municipalities'=>['GET',$lk.'/municipalities/RJ',null],
+        'LC 116 services'=>['GET',$lk.'/lc116-services?q=inform',null],'national services'=>['GET',$lk.'/national-services?q=sistemas',null],
+        'municipal parameters'=>['POST',$mpar,$mparReq]] as $label=>[$verb,$url,$body]){
+        $t->checkModule('viewer cannot use lookup: '.$label,$b,$app,$verb,$url,$body,403);
+    }
+    $t->check('revoke viewer after fiscal settings checks',$a,'DELETE',$base.'/members/'.$b,null,200);
+    // Offline lookups over HTTP (bundled catalogs only; IBGE is never called here)
+    $t->checkModule('LC 116 search is accent-insensitive and returns the profile notation',$a,$app,'GET',$lk.'/lc116-services?q=inform%C3%A1tica',null,200,
+        static fn(array $v):bool=>in_array('01.06',array_column($v['services']??[],'profileCode'),true)
+            &&in_array('0107',array_column($v['services']??[],'code'),true));
+    $t->checkModule('national services filtered by LC 116 item',$a,$app,'GET',$lk.'/national-services?lc116=01.01',null,200,
+        static fn(array $v):bool=>in_array('010101',array_column($v['services']??[],'code'),true)
+            &&array_filter($v['services']??[],static fn(array $s):bool=>!str_starts_with($s['code'],'0101'))===[]);
+    $t->checkModule('national services: LC 116 prefix first, then the text query, then the limit',$a,$app,'GET',
+        $lk.'/national-services?lc116=01.01&q=desenvolvimento&limit=1',null,200,
+        static fn(array $v):bool=>array_column($v['services']??[],'code')===['010101']);
+    $t->checkModule('national services query too long refused',$a,$app,'GET',$lk.'/national-services?q='.str_repeat('a',101),null,422,
+        static fn(array $v):bool=>($v['error']??null)==='lookup_query_invalid');
+    $t->checkModule('municipalities of a malformed UF refused before any lookup',$a,$app,'GET',$lk.'/municipalities/R1',null,422,
+        static fn(array $v):bool=>($v['error']??null)==='uf_invalid');
+    $t->checkModule('municipal parameters are off by default (no certificate read, no wire)',$a,$app,'POST',$mpar,$mparReq,403,
+        static fn(array $v):bool=>($v['error']??null)==='restricted_submission_disabled');
+    if($haveNc){
+        $userSession=\OCP\Server::get(\OCP\IUserSession::class);
+        $userSession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+        try{
+            // IBGE lookups through a fake client: success, cache, fallbacks and lookup_unavailable
+            $ibgeCls='OCA\\LibreFinanceNfse\\Service\\IbgeLocalityClient';
+            $realIbge=new $ibgeCls(\OCP\Server::get(\OCP\Http\Client\IClientService::class));
+            $refused=false;
+            try{$realIbge->fetch('/estados/../../x');}catch(\RuntimeException $e){$refused=true;}
+            $fexpect('IBGE client refuses any path outside the localities API before the network',$refused);
+            $fakeIbge=new class(\OCP\Server::get(\OCP\Http\Client\IClientService::class)) extends \OCA\LibreFinanceNfse\Service\IbgeLocalityClient{
+                /** @var list<string> */ public array $calls=[];
+                /** @var list<mixed> */ public array $script=[];
+                public function fetch(string $path):mixed{
+                    $this->calls[]=$path;
+                    $next=array_shift($this->script);
+                    if($next instanceof \Throwable){throw $next;}
+                    return $next;
+                }
+            };
+            $lcls='OCA\\LibreFinanceNfse\\Service\\FiscalLookupService';
+            $mkLookup=static fn(string $ns)=>new $lcls(\OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+                $fakeIbge,\OCP\Server::get(\OCP\ICacheFactory::class),'t'.$tag.$ns);
+            $lsvc=$mkLookup('a');
+            $fakeIbge->calls=[];
+            $fakeIbge->script=[[['id'=>35,'sigla'=>'SP','nome'=>'São Paulo'],['id'=>33,'sigla'=>'RJ','nome'=>'Rio de Janeiro'],['sigla'=>'X']]];
+            $u1=$lsvc->ufs($id);$u2=$lsvc->ufs($id);
+            $fexpect('UFs from IBGE, sorted by name, malformed rows dropped',($u1['source']??null)==='ibge'
+                &&array_column($u1['ufs']??[],'uf')===['RJ','SP']);
+            $fexpect('UFs are cached after a successful IBGE answer',$u2===$u1&&$fakeIbge->calls===['/estados']);
+            $fakeIbge->calls=[];
+            $fakeIbge->script=[[['id'=>3304557,'nome'=>'Rio de Janeiro'],['id'=>3300100,'nome'=>'Angra dos Reis'],['id'=>'x','nome'=>'']]];
+            $m1=$lsvc->municipalities($id,'rj');$m2=$lsvc->municipalities($id,'RJ');
+            $fexpect('municipalities from IBGE, sorted, malformed rows dropped',($m1['source']??null)==='ibge'&&($m1['uf']??null)==='RJ'
+                &&array_column($m1['municipalities']??[],'code')===['3300100','3304557']);
+            $fexpect('municipalities are cached per UF',$m2===$m1&&$fakeIbge->calls===['/estados/RJ/municipios']);
+            $lsvc2=$mkLookup('b');
+            $fakeIbge->calls=[];
+            $fakeIbge->script=[new \RuntimeException('down'),new \RuntimeException('down'),new \RuntimeException('down'),['unexpected'=>'shape']];
+            $u3=$lsvc2->ufs($id);
+            $fexpect('UFs fall back to the static list when IBGE fails',($u3['source']??null)==='fallback'&&count($u3['ufs']??[])===27
+                &&in_array('DF',array_column($u3['ufs'],'uf'),true));
+            $m3=$lsvc2->municipalities($id,'RJ');
+            $fexpect('municipalities fall back offline to the official NFS-e table',($m3['source']??null)==='nfse_catalog'
+                &&in_array('3304557',array_column($m3['municipalities']??[],'code'),true)
+                &&array_filter($m3['municipalities'],static fn(array $m):bool=>!str_starts_with($m['code'],'33'))===[]);
+            $fexpect('no municipality list for an unknown UF: lookup_unavailable',$scode(static fn()=>$lsvc2->municipalities($id,'ZZ'))==='lookup_unavailable');
+            $fexpect('an unusable IBGE answer also falls back (and is not cached)',($lsvc2->municipalities($id,'SP')['source']??null)==='nfse_catalog'
+                &&$fakeIbge->calls===['/estados','/estados/RJ/municipios','/estados/ZZ/municipios','/estados/SP/municipios']);
+            $fakeIbge->calls=[];
+            $fexpect('malformed UF refused without a lookup',$scode(static fn()=>$lsvc2->municipalities($id,'R1'))==='uf_invalid'&&$fakeIbge->calls===[]);
+            // Municipal parameters (ADN parametrização) with the synthetic certificate and a fake wire
+            $mrev=$t->checkModule('fiscal settings: profile with the provisioned restricted credential',$a,$app,'GET',$ip,null,200,
+                static fn(array $v):bool=>($v['profile']['credentialRef']??null)==='nc-secret:'.$id.':'.$cid.':'.$rev);
+            $mtcls='OCA\\LibreFinanceNfse\\Service\\MunicipalParametersTransport';
+            $mscls='OCA\\LibreFinanceNfse\\Service\\MunicipalParametersService';
+            $mkPar=static fn(bool $on)=>new $mscls(\OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class),
+                \OCP\Server::get(\OCA\LibreFinanceNfse\Service\IssuerProfileService::class),$resolver,new $mtcls($on,$fake));
+            $adn='https://adn.producaorestrita.nfse.gov.br/parametrizacao/3304557';
+            $fake->log=[];$fake->urls=[];$fake->script=[[200,'{"aliquota":"2.00"}']];
+            $fexpect('municipal parameters disabled by default: no credential read, no wire',
+                $scode(static fn()=>$mkPar(false)->consult($id,$cid,$cnpj,'','010101000','2026-12-10'))==='restricted_submission_disabled'
+                &&$fake->log===[]);
+            $fexpect('municipal parameters refuse a malformed service code before the wire',
+                $scode(static fn()=>$mkPar(true)->consult($id,$cid,$cnpj,'','0101','2026-12-10'))==='municipal_service_code_invalid'&&$fake->log===[]);
+            $fexpect('municipal parameters refuse an invalid competence before the wire',
+                $scode(static fn()=>$mkPar(true)->consult($id,$cid,$cnpj,'','010101000','2026-02-30'))==='competence_invalid'&&$fake->log===[]);
+            $fake->script=[[200,'{"convenio":{"aderente":true}}'],[200,'{"aliquota":"2.00"}'],[404,'{"mensagem":"sem regimes"}'],[200,'{"retencoes":[]}']];
+            $mp=$mkPar(true)->consult($id,$cid,$cnpj,'','01.01.01.000','2026-12-10');
+            $fexpect('municipal parameters: four read-only GETs to the official restricted ADN host',$fake->urls===[
+                'GET '.$adn.'/convenio','GET '.$adn.'/01.01.01.000/2026-12-10/aliquota',
+                'GET '.$adn.'/01.01.01.000/2026-12-10/regimes_especiais','GET '.$adn.'/2026-12-10/retencoes']);
+            $fexpect('municipal parameters: decoded answers, a 404 kept as inconclusive, profile environment',
+                ($mp['environment']??null)==='restricted'&&($mp['parameters']['aliquota']['aliquota']??null)==='2.00'
+                &&($mp['outcomes']['regimesEspeciais']??null)==='http_404'&&($mp['outcomes']['convenio']??null)==='decoded_response'
+                &&array_key_exists('regimesEspeciais',$mp['parameters']??[])&&$mp['parameters']['regimesEspeciais']===null
+                &&($mp['inconclusive']??null)===['convenio'=>false,'aliquota'=>false,'regimesEspeciais'=>true,'retencoes'=>false]
+                &&!str_contains(json_encode($mp),'sem regimes')
+                &&($mp['municipalityCode']??null)==='3304557'&&($mp['serviceCode']??null)==='010101000'
+                &&!str_contains(json_encode($mp),'PRIVATE KEY')&&!str_contains(json_encode($mp),$password));
+            $fake->log=[];$fake->urls=[];$fake->script=[[500,'{"erro":"interno"}']];
+            $failed=null;
+            try{$mkPar(true)->consult($id,$cid,$cnpj,'','010101000','2026-12-10');}
+            catch(\OCA\LibreFinanceNfse\Service\MunicipalParametersException $e){$failed=$e;}
+            $fexpect('municipal parameters: an upstream failure yields a stable code and status only',
+                $failed!==null&&$failed->getMessage()==='municipal_parameters_query_failed'&&$failed->httpStatus===500
+                &&count($fake->log)===1);
+            $guard=new $mtcls(true,$fake);
+            foreach(['SEFIN host'=>['GET','https://sefin.producaorestrita.nfse.gov.br/SefinNacional/nfse'],
+                'production host in a restricted session'=>['GET','https://adn.nfse.gov.br/parametrizacao/3304557/convenio'],
+                'POST'=>['POST',$adn.'/convenio'],'traversal'=>['GET',$adn.'/../3550308/convenio'],
+                'unlisted path'=>['GET',$adn.'/beneficio']] as $label=>[$verb,$url]){
+                $fake->log=[];$blocked=false;
+                try{$guard->session('restricted')->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:$verb,url:$url,headers:[],body:null,timeoutSeconds:5));}
+                catch(\Throwable $e){$blocked=true;}
+                $fexpect('municipal parameters guard refuses '.$label,$blocked&&$fake->log===[]);
+            }
+            $fexpect('no certificate files remain after municipal parameters',glob(sys_get_temp_dir().'/lfn-par-*')===[]);
+            // A revision stored before schema 4 (legacy) reads neutral and replays when re-saved unchanged
+            $ldb=\OCP\Server::get(\OCP\IDBConnection::class);
+            $legacyRev=$r8+1;
+            $legacyHash=hash('sha256',json_encode([3,$cnpj,'3304557','01.01',null,'3','2','0','1',$fp['credentialRef'],'restricted','00001']));
+            $lq=$ldb->getQueryBuilder();
+            $lvals=['space_id'=>$id,'company_id'=>$cid,'revision'=>$legacyRev,'schema_version'=>3,'profile_hash'=>$legacyHash,
+                'issuer_cnpj'=>$cnpj,'municipality_code'=>'3304557','service_code'=>'01.01','simples_option'=>'3',
+                'simples_apuration'=>'2','special_regime'=>'0','issqn_taxation'=>'1','credential_ref'=>$fp['credentialRef'],
+                'environment'=>'restricted','dps_series'=>'00001','created_by'=>$a,'created_at'=>time()];
+            $lp=[];
+            foreach($lvals as $col=>$val){$lp[$col]=$lq->createNamedParameter($val,is_int($val)?\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT:\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_STR);}
+            $lq->insert('lfn_issuer_profiles')->values($lp)->executeStatement();
+            $fp1=array_replace($fp,['serviceCode'=>'01.01']);
+        }finally{
+            $userSession->setUser(null);
+        }
+        $t->checkModule('fiscal settings: a schema 3 revision reads with neutral settings',$a,$app,'GET',$ip,null,200,
+            static fn(array $v):bool=>($v['profile']['revision']??null)===$legacyRev&&($v['profile']['schemaVersion']??null)===3
+                &&($v['profile']['emissionPolicy']??null)==='manual'&&($v['profile']['ibsCbsEnabled']??null)===false
+                &&($v['profile']['providerEstablishmentConfirmed']??null)===false&&$v['profile']['uf']===null
+                &&$v['profile']['issRetentionType']===null);
+        $t->checkModule('fiscal settings: an unchanged re-save of the schema 3 revision replays it',$a,$app,'POST',$ip,$fp1,200,
+            static fn(array $v):bool=>($v['replayed']??null)===true&&($v['revision']??null)===$legacyRev);
+        $t->checkModule('fiscal settings: a setting on top of the schema 3 revision appends a schema 4 revision',$a,$app,'POST',$ip,
+            array_replace($fp1,['emissionPolicy'=>'emit_on_send']),201,
+            static fn(array $v):bool=>($v['revision']??null)===$legacyRev+1);
+    }else{
+        $fexpect('installed services available for the fiscal settings lookups',false);
+    }
+    $fexpect('all fiscal settings assertions executed',$fiscalChecks>=23);
 }finally{
     if(is_dir($rootDir)){
         $it=new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($rootDir,\FilesystemIterator::SKIP_DOTS),
@@ -1693,4 +2056,5 @@ PHP;
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
+if(($fiscalChecks??0)>=24){echo 'LF_NFSE_FISCAL_SETTINGS_PASS'.PHP_EOL;}
 $t->finish();

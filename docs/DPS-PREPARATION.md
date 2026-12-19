@@ -44,7 +44,7 @@ There is no UI for it.
 
 `facts`: `nationalTaxCode` (6 digits), optional `municipalTaxCode` (omitted from
 the DPS when absent), `nbs` (9 digits, checked against the library catalog),
-`issWithholding` (1-3), `issRate` (required unless the profile is not a Simples
+`issWithholding` (1-3; only when the profile has no retention type), `issRate` (required unless the profile is not a Simples
 optant, then ignored), optional `approximateTaxes{federal,state,municipal}`
 (all three or none; the library rejects omission where the regime requires
 them), `ibsCbs{indFinal,operationIndicator,recipientIndicator,cst,classification}`
@@ -52,6 +52,28 @@ and `recipient{document,name,address{municipalityCode,postalCode,street,number,c
 Issuer regime, special regime, ISSQN taxation, registration, municipality and
 service come only from the profile revision; amount, description and
 competence from the draft.
+
+Company settings of the profile (schema 4, see [ISSUER-PROFILES.md](ISSUER-PROFILES.md))
+take precedence, as in akaunting-nfse where they have no per-invoice decision:
+
+- `prest/fone` (phone digits) and `prest/email` from the profile; omitted when not set.
+- `tpRetISSQN` from the profile's `issRetentionType`. A request `issWithholding` that
+  differs is refused with `iss_withholding_profile_conflict`; it is only used when the
+  profile has no retention type (revisions before schema 4).
+- `cPaisResult` (tribISSQN 3), `tpImunidade` (tribISSQN 2) and `exigSusp{tpSusp,nProcesso}`
+  (tribISSQN 1) from the profile.
+- `piscofins/CST` alone, when the profile CST is a valid `TSTipoCST` code other than `00`
+  (akaunting-nfse `InvoiceFederalPayloadResolver` omits empty and `0`). `tpRetPisCofins` is
+  never sent: the profile accepts only `0` and `2`, which Akaunting omits too, and the
+  `piscofins` group is never emitted without a CST. PIS/COFINS base, rates and amounts are
+  not modelled and not sent.
+- IBS/CBS: when the profile enables it, `indFinal`, `cIndOp`, `indDest`, `CST` and
+  `cClassTrib` come from the profile (`finNFSe` 0); request `ibsCbs` keys may repeat them
+  but a differing one is refused with `ibscbs_profile_conflict`. When it is disabled, the
+  request `ibsCbs` facts are required as before.
+
+UF, municipality name, establishment confirmation and emission policy are stored only: the
+pinned nfse-php has no DPS field for them (the DPS carries `cLocEmi`, the IBGE code).
 
 ## Response
 
@@ -66,7 +88,8 @@ output is a review artifact, never an input to be signed as is.
 
 Failures return `{prepared:false,error,codes[],details[]}` with no XML:
 `409` stale (`stale_draft_revision`, `stale_profile_revision`), `422` missing or
-inconsistent facts (`*_missing_or_invalid`, `issuer_profile_missing`,
+inconsistent facts (`*_missing_or_invalid`, `iss_withholding_profile_conflict`,
+`ibscbs_profile_conflict`, `issuer_profile_missing`,
 `issuer_profile_incomplete`, `draft_profile_mismatch`,
 `environment_release_mismatch`, `environment_or_release_missing`,
 `environment_profile_mismatch`, `fiscal_date_*`, `dps_build_rejected`, `dps_schema_invalid`), `403/404` for

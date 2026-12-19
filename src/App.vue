@@ -353,7 +353,7 @@ watch(()=>pf.value.simplesOption,(option)=>{if(option!=='3')pf.value.simplesApur
 watch(()=>pf.value.uf,(uf,old)=>{if(String(uf).toUpperCase()!==String(old||'').toUpperCase())loadMunicipalities()})
 // The server keeps an establishment confirmation only for an unchanged CNPJ and municipality.
 watch(()=>pf.value.municipalityCode,(code)=>{if(code!==(pf.value.providerEstablishment?.municipalityCode??code))pf.value.providerEstablishmentConfirmed=false})
-// NFS-e from a sales invoice (by invoice id): emit, see status, submit, cancel, substitute.
+// NFS-e from a sales invoice (by invoice id): emit, see status, submit, discard, cancel, substitute.
 const invId=ref('')
 const invState=ref(null)
 const invFacts=ref('')
@@ -379,6 +379,9 @@ const invSubmit=()=>invRun(async c=>{
     facts:invFactsValue(),authorizeRestrictedSubmission:invAuth.value.restricted===true,
     authorizeProductionSubmission:invAuth.value.production===true})
   success.value='Envio registrado; confira o estado.'})
+const invDiscard=()=>invRun(async c=>{
+  await api(invPath()+'/discard','POST',{issuerCnpj:c.tax_id})
+  success.value='Rascunho descartado; a fatura pode ser emitida novamente.'})
 const invDoCancel=()=>invRun(async c=>{
   await api(invPath()+'/cancel','POST',{issuerCnpj:c.tax_id,...invCancel.value,
     authorizeRestrictedCancellation:invAuth.value.restricted===true,authorizeProductionCancellation:invAuth.value.production===true})
@@ -688,6 +691,7 @@ onMounted(load)
             <label><input type="checkbox" v-model="invAuth.production"> Autorizo em produção (validade fiscal)</label></p>
           <button v-if="invState.actions.emit" type="button" :disabled="invBusy" @click="invEmit">Emitir a partir da fatura</button>
           <button v-if="invState.actions.submit" type="button" :disabled="invBusy" @click="invSubmit">Enviar</button>
+          <button v-if="invState.actions.discard" type="button" :disabled="invBusy" @click="invDiscard">Descartar rascunho</button>
           <form v-if="invState.actions.cancel" class="lfn-form" @submit.prevent="invDoCancel">
             <label>Motivo do cancelamento<select v-model="invCancel.reasonCode"><option value="1">1 · Erro na emissão</option>
               <option value="2">2 · Serviço não prestado</option><option value="9">9 · Outros</option></select></label>

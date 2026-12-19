@@ -111,6 +111,18 @@ final class InvoiceNfseController extends Controller {
             $documentId, $issuerCnpj, $reasonCode, $reason, $this->facts()), 201));
     }
 
+    /**
+     * Discard the active draft (pending substitution, else current emission) while nothing reached SEFIN
+     * (no submission, or reserved / not_sent); a new emission may follow. Operator only.
+     */
+    #[NoAdminRequired]
+    #[FrontpageRoute(verb: 'POST', url: '/api/spaces/{spaceId}/companies/{companyId}/invoices/{documentId}/nfse/discard',
+        requirements: self::DOC)]
+    public function discard(int $spaceId, int $companyId, int $documentId, string $issuerCnpj = ''): JSONResponse {
+        return $this->respond(fn(): JSONResponse => new JSONResponse($this->nfse->discard($spaceId, $companyId,
+            $documentId, $issuerCnpj), 200));
+    }
+
     /** @return array<string,mixed> */
     private function facts(): array {
         $facts = $this->request->getParam('facts');
@@ -132,7 +144,8 @@ final class InvoiceNfseController extends Controller {
                     'submission_environment_mismatch', 'stale_profile_revision', 'stale_draft_revision',
                     'reservation_conflict', 'dps_identity_mismatch', 'idempotency_conflict', 'cancellation_conflict',
                     'access_key_mismatch', 'idempotency_key_conflict', 'submission_not_accepted', 'nfse_not_accepted',
-                    'substitution_pending', 'invoice_nfse_conflict', 'invoice_nfse_other_company' => 409,
+                    'substitution_pending', 'invoice_nfse_conflict', 'invoice_nfse_other_company',
+                    'nfse_not_discardable', 'substitution_environment_mismatch' => 409,
                 'library_unavailable', 'runtime_extension_missing', 'evidence_commit_failed' => 503,
                 default => 422,
             });

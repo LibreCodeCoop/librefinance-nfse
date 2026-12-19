@@ -31,10 +31,15 @@ use OCP\IUserSession;
  * a rejected or cancelled emission frees it, so a new emission (re-emission) may follow. A
  * substitution is a pending second row (slot "substitution") referencing the accepted primary's
  * access key; once SEFIN accepts it, the original becomes "substituted" and the replacement the
- * primary. A rejected substitution leaves the original untouched.
+ * primary. A rejected substitution leaves the original untouched. An operator may discard the active
+ * draft (primary or substitution) while nothing reached SEFIN (no submission, or reserved / not_sent):
+ * it becomes "discarded" and frees its slot.
+ *
+ * Reads (status(), statuses()) never write: they derive the state in memory from the same records;
+ * the write paths persist it (syncAll()) before acting.
  */
 final class InvoiceNfseService {
-    public const STATUSES = ['draft', 'submitted', 'accepted', 'rejected', 'cancelled', 'substituted'];
+    public const STATUSES = ['draft', 'submitted', 'accepted', 'rejected', 'cancelled', 'substituted', 'discarded'];
     public const ACTIVE = ['draft', 'submitted', 'accepted'];
     /** cMotivo of the DPS subst group (nfse-php SubstitutionData). */
     public const SUBSTITUTION_REASONS = ['01', '02', '03', '04', '05', '99'];
@@ -46,6 +51,10 @@ final class InvoiceNfseService {
     private const REQUEST_FACTS = ['nationalTaxCode', 'municipalTaxCode', 'nbs', 'issWithholding', 'issRate',
         'ibsCbs', 'approximateTaxes', 'recipient'];
     private const FACTS_MAX_BYTES = 16384;
+    /** Stored-facts key listing the facts derived from the invoice (never overridden, never sent to the DPS). */
+    private const DERIVED = '_derived';
+    /** Submission states in which nothing reached SEFIN: the draft may still be discarded. */
+    private const DISCARDABLE_SUBMISSIONS = ['reserved', 'not_sent'];
 
     /**
      * @param object $submissions FiscalSubmissionService (submit()); @param object $evidence
@@ -104,6 +113,12 @@ final class InvoiceNfseService {
         if (preg_match('/^\d{50}$/D', (string)$original['access_key']) !== 1) {
             throw new DomainException('access_key_invalid_for_substitution');
         }
+        // The replacement is submitted in the profile's current environment: it must be the original's.
+        $profile = $this->profiles->get($spaceId, $companyId, $cnpj)['profile']
+            ?? throw new DomainException('issuer_profile_missing');
+        if ((string)$original['environment'] !== (string)$profile['environment']) {
+            throw new DomainException('substitution_environment_mismatch');
+        }
         // The original's facts (operator classification) are kept unless the request corrects them.
         $base = json_decode((string)$original['facts'], true);
         $merged = self::overlay(is_array($base) ? $base : [], self::requestFacts($facts));
@@ -127,6 +142,12 @@ final class InvoiceNfseService {
         if ((string)$link['issuer_cnpj'] !== $cnpj) {
             throw new DomainException('issuer_company_mismatch');
         }
+        // The invoice may have been voided or reverted since the emission: re-read it before anything is sent.
+        $document = $this->finance->documents($spaceId, DraftService::MODULE, [$documentId], 'invoice')['documents'][0]
+            ?? throw new DomainException('document_not_found');
+        if (!in_array((string)$document['status'], self::ISSUABLE_DOCUMENT_STATUSES, true)) {
+            throw new DomainException('invoice_not_issued');
+        }
         $draft = $this->subs->draft($spaceId, $companyId, (int)$link['draft_id'])
             ?? throw new DomainException('draft_not_found');
         $stored = json_decode((string)$link['facts'], true);
@@ -135,8 +156,8 @@ final class InvoiceNfseService {
             $this->update($link, ['facts' => self::encodeFacts($merged)]);
         }
         $result = $this->submissions->submit($spaceId, $companyId, (int)$link['draft_id'], $cnpj, '', $authorized,
-            (string)$draft['request_hash'], $expectedProfileRevision, (string)$link['competence'], $merged,
-            $productionAuthorized, null);
+            (string)$draft['request_hash'], $expectedProfileRevision, (string)$link['competence'],
+            self::dpsFacts($merged), $productionAuthorized, null);
         $fresh = $this->sync($this->row((int)$link['id']) ?? $link);
         return $result + ['nfse' => $this->present($fresh)];
     }
@@ -171,15 +192,44 @@ final class InvoiceNfseService {
     }
 
     /**
-     * NFS-e state of one invoice: current emission, pending substitution and full history.
+     * Discard the active draft of the invoice (the pending substitution, else the current emission) while
+     * nothing reached SEFIN: no submission yet, or a reserved / not_sent one. The row becomes
+     * "discarded" with slot closed:<id> (fenced by its observed status and slot), so a new emission
+     * (or substitution) may follow. The ordinary draft itself is kept.
+     * @return array<string,mixed> the invoice status (as status())
+     */
+    public function discard(int $spaceId, int $companyId, int $documentId, string $issuerCnpj): array {
+        $cnpj = $this->authorizeOperator($spaceId, $companyId, $issuerCnpj);
+        $links = $this->syncAll($spaceId, $documentId);
+        $link = self::find($links, 'substitution') ?? self::find($links, 'primary');
+        if ($link === null || (int)$link['company_id'] !== $companyId) {
+            throw new DomainException('invoice_nfse_not_found');
+        }
+        if ((string)$link['issuer_cnpj'] !== $cnpj) {
+            throw new DomainException('issuer_company_mismatch');
+        }
+        $sub = $this->subs->find($spaceId, $companyId, (int)$link['draft_id']);
+        if ($link['status'] !== 'draft'
+            || ($sub !== null && !in_array((string)$sub['status'], self::DISCARDABLE_SUBMISSIONS, true))) {
+            throw new DomainException('nfse_not_discardable');
+        }
+        if (!$this->update($link, ['status' => 'discarded', 'slot' => 'closed:' . (int)$link['id']])) {
+            throw new DomainException('invoice_nfse_conflict');
+        }
+        return $this->status($spaceId, $companyId, $documentId);
+    }
+
+    /**
+     * NFS-e state of one invoice: current emission, pending substitution and full history. Read-only.
      * @return array<string,mixed>
      */
     public function status(int $spaceId, int $companyId, int $documentId): array {
         $this->finance->requireModule($spaceId, DraftService::MODULE);
-        $links = array_values(array_filter($this->syncAll($spaceId, $documentId),
+        $links = array_values(array_filter($this->project($this->rows($spaceId, $documentId)),
             static fn(array $l): bool => (int)$l['company_id'] === $companyId));
         $current = self::find($links, 'primary');
         $pending = self::find($links, 'substitution');
+        $active = $pending ?? $current;
         return ['documentId' => $documentId,
             'nfse' => $current === null ? null : $this->present($current),
             'pendingSubstitution' => $pending === null ? null : $this->present($pending),
@@ -189,6 +239,8 @@ final class InvoiceNfseService {
                 'submit' => $pending !== null || ($current !== null && in_array($current['status'], ['draft', 'submitted'], true)),
                 'cancel' => $pending === null && $current !== null && $current['status'] === 'accepted',
                 'substitute' => $pending === null && $current !== null && $current['status'] === 'accepted',
+                // Only while nothing reached SEFIN (draft covers no submission and reserved / not_sent).
+                'discard' => $active !== null && $active['status'] === 'draft',
             ]];
     }
 
@@ -210,7 +262,7 @@ final class InvoiceNfseService {
         }
         $out = [];
         foreach (array_keys($list) as $documentId) {
-            $links = array_values(array_filter($this->syncAll($spaceId, $documentId),
+            $links = array_values(array_filter($this->project($this->rows($spaceId, $documentId)),
                 static fn(array $l): bool => (int)$l['company_id'] === $companyId));
             $current = self::find($links, 'primary') ?? ($links === [] ? null : $links[array_key_last($links)]);
             $pending = self::find($links, 'substitution');
@@ -259,17 +311,6 @@ final class InvoiceNfseService {
         if ($parsed === false || $parsed->format('Y-m-d') !== $competence) {
             throw new DomainException('invalid_competence');
         }
-        // Service value: the lines' bases before taxes (akaunting-nfse serviceAmount: item totals).
-        $amount = 0;
-        foreach ($document['lines'] as $line) {
-            $amount += max(0, (int)$line['baseMinor']);
-        }
-        if ($amount < 1) {
-            $amount = (int)$document['subtotalMinor'];
-        }
-        if ($amount < 1) {
-            throw new DomainException('invoice_amount_invalid');
-        }
         $description = self::description($document);
 
         $derived = self::requestFacts($facts);
@@ -305,14 +346,25 @@ final class InvoiceNfseService {
                 $taxed = true;
             }
         }
-        unset($derived['federalWithheld']);
+        unset($derived['federalWithheld'], $derived[self::DERIVED]);
+        $inclusive = [];
         if ($taxed) {
             $amounts = $this->taxes->documentFiscalAmounts($spaceId, $companyId, $documentId, $competence);
+            $inclusive = is_array($amounts['inclusiveByRuleId'] ?? null) ? $amounts['inclusiveByRuleId']
+                : $this->taxes->ruleInclusiveMap($spaceId);
+            // Withheld PIS/COFINS have no place in this DPS yet: refuse instead of silently dropping them.
+            if ((int)($amounts['pisCofinsWithheldMinor']['pis'] ?? 0) + (int)($amounts['pisCofinsWithheldMinor']['cofins'] ?? 0) > 0) {
+                throw new DomainException('pis_cofins_withheld_unsupported');
+            }
             $withheld = [];
             foreach (['irrf' => 'vRetIRRF', 'csll' => 'vRetCSLL', 'cp' => 'vRetCP'] as $key => $field) {
                 if ((int)($amounts['dps'][$field] ?? 0) > 0) {
                     $withheld[$key] = self::decimal((int)$amounts['dps'][$field]);
                 }
+            }
+            // The DPS library cannot carry vRetCP together with vRetIRRF / vRetCSLL: refuse before any draft.
+            if (isset($withheld['cp']) && (isset($withheld['irrf']) || isset($withheld['csll']))) {
+                throw new DomainException('federal_withheld_cp_combination_unsupported');
             }
             if ($withheld !== []) {
                 $derived['federalWithheld'] = $withheld;
@@ -324,8 +376,27 @@ final class InvoiceNfseService {
                 throw new DomainException('iss_withholding_profile_conflict');
             }
             if ($profileRetention === null) {
+                // Derived from the invoice taxes: recorded so that a later request cannot override it.
                 $derived['issWithholding'] = $issWithheld ? 2 : 1;
+                $derived[self::DERIVED] = ['issWithholding'];
             }
+        }
+
+        // Service value (vServ): the lines' bases (akaunting-nfse serviceAmount: item totals). The core
+        // stores base = gross - tax for an inclusive rule, so such a line counts its tax back in.
+        $amount = 0;
+        foreach ($document['lines'] as $line) {
+            $lineAmount = (int)$line['baseMinor'];
+            if ($line['taxRuleId'] !== null && ($inclusive[(int)$line['taxRuleId']] ?? false) === true) {
+                $lineAmount += (int)$line['taxMinor'];
+            }
+            $amount += max(0, $lineAmount);
+        }
+        if ($amount < 1) {
+            $amount = (int)$document['subtotalMinor'];
+        }
+        if ($amount < 1) {
+            throw new DomainException('invoice_amount_invalid');
         }
 
         $encodedFacts = self::encodeFacts($derived);
@@ -406,7 +477,11 @@ final class InvoiceNfseService {
      */
     private static function overlay(array $stored, array $request): array {
         $merged = $stored;
+        $locked = is_array($stored[self::DERIVED] ?? null) ? $stored[self::DERIVED] : [];
         foreach ($request as $key => $value) {
+            if ($key === self::DERIVED || in_array($key, $locked, true)) {
+                continue; // derived from the invoice: never replaced by a request
+            }
             if ($key === 'recipient') {
                 $merged['recipient'] = (is_array($stored['recipient'] ?? null) ? $stored['recipient'] : [])
                     + ['document' => '', 'name' => ''];
@@ -416,6 +491,12 @@ final class InvoiceNfseService {
             }
         }
         return $merged;
+    }
+
+    /** Facts as the DPS receives them: without the derivation bookkeeping. @param array<string,mixed> $facts */
+    private static function dpsFacts(array $facts): array {
+        unset($facts[self::DERIVED]);
+        return $facts;
     }
 
     /** @param array<string,mixed> $facts */
@@ -429,7 +510,7 @@ final class InvoiceNfseService {
 
     // -------------------------------------------------------------------------- state sync
 
-    /** All links of an invoice, oldest first, each brought up to date. @return list<array<string,mixed>> */
+    /** All links of an invoice, oldest first, each brought up to date (persisted). @return list<array<string,mixed>> */
     private function syncAll(int $spaceId, int $documentId): array {
         foreach ($this->rows($spaceId, $documentId) as $row) {
             $this->sync($row);
@@ -437,14 +518,49 @@ final class InvoiceNfseService {
         return $this->rows($spaceId, $documentId);
     }
 
-    /**
-     * Mirrors the authoritative submission / cancellation records into the link (fenced by the
-     * observed status and slot) and frees or moves the slot. Idempotent.
-     * @param array<string,mixed> $link @return array<string,mixed>
-     */
+    /** Derive and persist one link; returns the stored row. @param array<string,mixed> $link @return array<string,mixed> */
     private function sync(array $link): array {
+        $derived = $this->derive($link);
+        if ($derived !== null) {
+            $this->persist($link, $derived);
+        }
+        return $this->row((int)$link['id']) ?? $link;
+    }
+
+    /**
+     * The links as sync() would leave them, computed in memory only (no write): the read paths use it.
+     * @param list<array<string,mixed>> $links @return list<array<string,mixed>>
+     */
+    private function project(array $links): array {
+        $closeOriginal = [];
+        foreach ($links as $i => $link) {
+            $d = $this->derive($link);
+            if ($d === null) {
+                continue;
+            }
+            $links[$i] = $d['fields'] + ['status' => $d['status'], 'slot' => $d['slot']] + $link;
+            if ($d['replacesOriginal']) {
+                $closeOriginal[(int)$link['replaces_id']] = true;
+            }
+        }
+        foreach ($links as $i => $link) {
+            if (isset($closeOriginal[(int)$link['id']]) && $link['slot'] === 'primary') {
+                $links[$i] = ['status' => 'substituted', 'slot' => 'closed:' . (int)$link['id']] + $link;
+            }
+        }
+        return $links;
+    }
+
+    /**
+     * Pure derivation of a link from the authoritative submission / cancellation records: its status,
+     * mirrored fields and slot, and whether an accepted substitution replaces its original. Null when
+     * nothing changes (a final row, or an active row already up to date).
+     * @param array<string,mixed> $link
+     * @return array{status:string,fields:array<string,mixed>,slot:string,replacesOriginal:bool}|null
+     */
+    private function derive(array $link): ?array {
         if (!in_array((string)$link['status'], self::ACTIVE, true)) {
-            return $link;
+            return null;
         }
         $spaceId = (int)$link['space_id'];
         $companyId = (int)$link['company_id'];
@@ -456,7 +572,7 @@ final class InvoiceNfseService {
             $status = match (true) {
                 $s === 'accepted' => 'accepted',
                 $s === 'rejected' => 'rejected',
-                in_array($s, ['reserved', 'not_sent'], true) => 'draft',
+                in_array($s, self::DISCARDABLE_SUBMISSIONS, true) => 'draft',
                 default => 'submitted',
             };
             $fields = ['submission_id' => (int)$sub['id'], 'environment' => (string)$sub['environment'],
@@ -468,31 +584,51 @@ final class InvoiceNfseService {
                 $status = 'cancelled';
             }
         }
-        $closed = 'closed:' . (int)$link['id'];
         if ($status === 'accepted' && $link['slot'] === 'substitution') {
             // SEFIN accepted the replacement: the original is substituted, the replacement is current.
-            $this->db->beginTransaction();
-            try {
-                $q = $this->db->getQueryBuilder();
-                $q->update(self::TABLE)
-                    ->set('status', $q->createNamedParameter('substituted'))
-                    ->set('slot', $q->createNamedParameter('closed:' . (int)$link['replaces_id']))
-                    ->set('updated_at', $q->createNamedParameter(time(), IQueryBuilder::PARAM_INT))
-                    ->where($q->expr()->eq('id', $q->createNamedParameter((int)$link['replaces_id'], IQueryBuilder::PARAM_INT)))
-                    ->andWhere($q->expr()->eq('slot', $q->createNamedParameter('primary')))
-                    ->executeStatement();
-                $this->update($link, $fields + ['status' => 'accepted', 'slot' => 'primary']);
-                $this->db->commit();
-            } catch (\Throwable $e) {
-                $this->db->rollBack();
-                throw $e;
-            }
-        } elseif (in_array($status, ['rejected', 'cancelled'], true)) {
-            $this->update($link, $fields + ['status' => $status, 'slot' => $closed]);
-        } elseif ($status !== $link['status'] || self::changed($link, $fields)) {
-            $this->update($link, $fields + ['status' => $status]);
+            return ['status' => 'accepted', 'fields' => $fields, 'slot' => 'primary', 'replacesOriginal' => true];
         }
-        return $this->row((int)$link['id']) ?? $link;
+        if (in_array($status, ['rejected', 'cancelled'], true)) {
+            return ['status' => $status, 'fields' => $fields, 'slot' => 'closed:' . (int)$link['id'],
+                'replacesOriginal' => false];
+        }
+        if ($status !== $link['status'] || self::changed($link, $fields)) {
+            return ['status' => $status, 'fields' => $fields, 'slot' => (string)$link['slot'],
+                'replacesOriginal' => false];
+        }
+        return null;
+    }
+
+    /**
+     * Writes a derivation (fenced by the observed status and slot) and frees or moves the slots.
+     * @param array<string,mixed> $link
+     * @param array{status:string,fields:array<string,mixed>,slot:string,replacesOriginal:bool} $d
+     */
+    private function persist(array $link, array $d): void {
+        $values = $d['fields'] + ['status' => $d['status']];
+        if ($d['slot'] !== (string)$link['slot']) {
+            $values['slot'] = $d['slot'];
+        }
+        if (!$d['replacesOriginal']) {
+            $this->update($link, $values);
+            return;
+        }
+        $this->db->beginTransaction();
+        try {
+            $q = $this->db->getQueryBuilder();
+            $q->update(self::TABLE)
+                ->set('status', $q->createNamedParameter('substituted'))
+                ->set('slot', $q->createNamedParameter('closed:' . (int)$link['replaces_id']))
+                ->set('updated_at', $q->createNamedParameter(time(), IQueryBuilder::PARAM_INT))
+                ->where($q->expr()->eq('id', $q->createNamedParameter((int)$link['replaces_id'], IQueryBuilder::PARAM_INT)))
+                ->andWhere($q->expr()->eq('slot', $q->createNamedParameter('primary')))
+                ->executeStatement();
+            $this->update($link, $values);
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
+        }
     }
 
     /** @param array<string,mixed> $link @param array<string,mixed> $fields */
@@ -577,7 +713,9 @@ final class InvoiceNfseService {
             'status' => (string)$l['status'], 'active' => !str_starts_with((string)$l['slot'], 'closed:'),
             'documentNumber' => $l['document_number'], 'categoryId' => $l['category_id'] === null ? null : (int)$l['category_id'],
             'competence' => (string)$l['competence'], 'amountMinor' => (int)$l['amount_minor'],
-            'facts' => is_array($facts) ? $facts : [],
+            'facts' => is_array($facts) ? self::dpsFacts($facts) : [],
+            'derivedFacts' => is_array($facts) && is_array($facts[self::DERIVED] ?? null)
+                ? array_values($facts[self::DERIVED]) : [],
             'replacesId' => $l['replaces_id'] === null ? null : (int)$l['replaces_id'],
             'replacesAccessKey' => $l['replaces_access_key'], 'substitutionReasonCode' => $l['subst_reason_code'],
             'submissionId' => $l['submission_id'] === null ? null : (int)$l['submission_id'],

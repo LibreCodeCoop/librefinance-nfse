@@ -226,7 +226,32 @@ final class TaxAssociationService {
         $codes = array_column($rules, 'code', 'id');
         $document = $this->finance->documents($spaceId, DraftService::MODULE, [$documentId], 'invoice')['documents'][0]
             ?? throw new DomainException('document_not_found');
-        return $this->fiscalAmounts($spaceId, $companyId, $date, self::documentTaxLines($document['lines'], $codes));
+        return $this->fiscalAmounts($spaceId, $companyId, $date, self::documentTaxLines($document['lines'], $codes))
+            + ['inclusiveByRuleId' => self::inclusiveMap($rules)];
+    }
+
+    /**
+     * Whether each core tax rule is included in the unit price (id => inclusive), from the same
+     * FinanceApi::taxRules() pages; fails closed with tax_rules_unavailable like documentFiscalAmounts().
+     * The core computes base = gross - tax for an inclusive rule (TaxCalculator), so the service value
+     * of such a line is its base plus its tax.
+     * @return array<int,bool>
+     */
+    public function ruleInclusiveMap(int $spaceId): array {
+        $rules = $this->taxRules($spaceId);
+        if ($rules === null) {
+            throw new DomainException('tax_rules_unavailable');
+        }
+        return self::inclusiveMap($rules);
+    }
+
+    /** @param list<array<string,mixed>> $rules @return array<int,bool> */
+    private static function inclusiveMap(array $rules): array {
+        $map = [];
+        foreach ($rules as $rule) {
+            $map[(int)$rule['id']] = ($rule['inclusive'] ?? false) === true;
+        }
+        return $map;
     }
 
     /**

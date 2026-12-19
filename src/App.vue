@@ -411,6 +411,77 @@ async function invDownload(f){
   }catch(e){error.value=e.response?.data?.error||e.message}
   finally{invBusy.value=false}
 }
+// E-mail of the accepted NFS-e to the taker (docs/TAKER-EMAIL.md): company settings (automatic sending off by
+// default), manual send / resend and log. A restricted-environment NFS-e only goes to an explicit test address.
+const mailSettings=ref(null)
+const mailForm=ref({autoSend:false,cc:'',bcc:'',replyTo:'',subject:'',body:''})
+const mailBusy=ref(false)
+const mailLog=ref([])
+const mailSend=ref({testAddress:'',recipientOverride:'',overrideReason:''})
+async function loadMailSettings(){
+  mailSettings.value=null
+  const c=selectedIssuer()
+  if(!c||!canEdit.value)return
+  try{
+    const r=await api(companyPath()+'/mail-settings?issuerCnpj='+encodeURIComponent(c.tax_id))
+    if(selectedIssuer()?.id!==c.id)return
+    mailSettings.value=r
+    const s=r.settings
+    mailForm.value={autoSend:s.autoSend,cc:s.cc.join(', '),bcc:s.bcc.join(', '),replyTo:s.replyTo||'',
+      subject:s.subject||'',body:s.body||''}
+  }catch(e){error.value=e.response?.data?.error||e.message}
+}
+async function saveMailSettings(){
+  const c=selectedIssuer()
+  if(!c||mailBusy.value)return
+  mailBusy.value=true;error.value='';success.value=''
+  try{
+    mailSettings.value=await api(companyPath()+'/mail-settings','POST',{issuerCnpj:c.tax_id,autoSend:mailForm.value.autoSend===true,
+      cc:mailForm.value.cc,bcc:mailForm.value.bcc,replyTo:mailForm.value.replyTo,subject:mailForm.value.subject,body:mailForm.value.body})
+    success.value='Configurações de e-mail salvas.'
+  }catch(e){error.value=e.response?.data?.error||e.message}
+  finally{mailBusy.value=false}
+}
+watch([selectedCompanyId,canEdit],()=>loadMailSettings())
+async function invLoadMailLog(){
+  mailLog.value=[]
+  if(!canEdit.value||!invState.value?.nfse)return
+  const c=selectedIssuer()
+  if(!c)return
+  try{mailLog.value=(await api(companyPath()+'/invoices/'+Number(invId.value)+'/nfse/email-log'+issuerQuery(c))).mails}catch(_){}
+}
+watch(invState,()=>invLoadMailLog())
+// The recipient the server will use: the test address (restricted), the override, else the taker's (the last
+// address the log shows for this NFS-e, if any; the server resolves contact e-mail, else the DPS toma/email).
+function invEmailRecipient(){
+  const v=mailSend.value
+  if(invState.value?.nfse?.environment!=='production')return v.testAddress.trim()
+  if(v.recipientOverride.trim()!=='')return v.recipientOverride.trim()
+  const last=mailLog.value.find(m=>m.recipientSource==='contact'||m.recipientSource==='dps')
+  return last?.recipient?last.recipient+' (e-mail do tomador)':'o e-mail do tomador (cadastro do contato, senão o da DPS)'
+}
+function invEmail(){
+  if(invBusy.value)return
+  const nfse=invState.value?.nfse
+  const label='NFS-e '+(nfse?.nfseNumber||'')+(nfse?.environment!=='production'?' [HOMOLOGAÇÃO]':'')
+  // Sending to a customer is an outward action: the operator confirms the recipient before confirmSend is sent.
+  if(!window.confirm('Enviar a '+label.trim()+' (DANFSe e XML) por e-mail para '+invEmailRecipient()+'?'))return
+  return invEmailConfirmed()
+}
+const invEmailConfirmed=()=>invRun(async c=>{
+  const restricted=invState.value?.nfse?.environment!=='production'
+  const v=mailSend.value
+  const body={issuerCnpj:c.tax_id,confirmSend:true}
+  if(restricted)body.testAddress=v.testAddress
+  else if(v.recipientOverride.trim()!==''){body.recipientOverride=v.recipientOverride;body.overrideReason=v.overrideReason}
+  try{
+    const r=await api(invPath()+'/email','POST',body)
+    success.value='E-mail enviado para '+r.mail.recipient+'.'
+  }catch(e){
+    const mail=e.response?.data?.mail
+    if(mail)throw new Error('Falha no envio ('+mail.errorCode+'); registrado no histórico.')
+    throw e
+  }})
 // The folder and file name of the saved XML/PDF come from the core's file layout (kind NFS-e), one template for both.
 const fileLayoutHref=generateUrl('/apps/librefinance/')+'?view=fileSettings&spaceId='+props.spaceId
 onMounted(load)
@@ -699,6 +770,20 @@ onMounted(load)
         Placeholders úteis: <code>{nfse_number}</code> <code>{chave_acesso}</code> <code>{rps_number}</code> <code>{cnpj}</code>
         <code>{customer_name}</code> <code>{customer_tax_id}</code> e as datas da emissão (<code>{year}</code> <code>{month}</code> <code>{month_name}</code> <code>{day}</code>…).</p>
     </section>
+    <section v-if="canEdit && mailSettings" class="lfn-panel" data-test="mail-settings">
+      <h2>E-mail da NFS-e ao tomador</h2>
+      <p>O DANFSe (PDF) e o XML da NFS-e aceita são enviados ao e-mail do tomador. O envio automático (após a obtenção dos arquivos) fica desligado até ser ativado aqui e só vale para notas de produção; o envio manual está no painel da fatura. Notas da produção restrita nunca vão ao tomador.</p>
+      <form class="lfn-form" @submit.prevent="saveMailSettings">
+        <label><input type="checkbox" v-model="mailForm.autoSend"> Enviar automaticamente ao tomador quando a NFS-e de produção for aceita</label>
+        <label>Cópia (Cc, até 5, separados por vírgula)<input v-model.trim="mailForm.cc" maxlength="1400"></label>
+        <label>Cópia oculta (Cco, até 5)<input v-model.trim="mailForm.bcc" maxlength="1400"></label>
+        <label>Responder para (opcional)<input v-model.trim="mailForm.replyTo" type="email" maxlength="254"></label>
+        <label>Assunto (vazio = padrão: {{mailSettings.defaults.subject}})<input v-model="mailForm.subject" maxlength="255"></label>
+        <label>Corpo (vazio = padrão; HTML simples)<textarea v-model="mailForm.body" rows="4" :placeholder="mailSettings.defaults.body"></textarea></label>
+        <p class="lfn-hint">Placeholders: <code v-for="p in mailSettings.placeholders" :key="p">{{p}} </code></p>
+        <button type="submit" :disabled="mailBusy">Salvar configurações de e-mail</button>
+      </form>
+    </section>
     <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="invoice-nfse">
       <h2>NFS-e de uma fatura de venda</h2>
       <form class="lfn-form" @submit.prevent="invLoad">
@@ -728,6 +813,22 @@ onMounted(load)
           <button v-if="invState.actions.submit" type="button" :disabled="invBusy" @click="invSubmit">Enviar</button>
           <button v-if="invState.actions.discard" type="button" :disabled="invBusy" @click="invDiscard">Descartar rascunho</button>
           <button v-if="invState.actions.storeFiles" type="button" :disabled="invBusy" @click="invStoreFiles" data-test="invoice-nfse-store-files">Salvar XML e PDF no Nextcloud</button>
+          <form v-if="invState.nfse && invState.nfse.status==='accepted'" class="lfn-form" @submit.prevent="invEmail" data-test="invoice-nfse-email">
+            <template v-if="invState.nfse.environment!=='production'">
+              <p class="lfn-hint">Produção restrita: a nota não é enviada ao tomador, só a um endereço de teste (assunto marcado [HOMOLOGAÇÃO]).</p>
+              <label>Endereço de teste<input v-model.trim="mailSend.testAddress" type="email" required maxlength="254"></label>
+            </template>
+            <template v-else>
+              <p class="lfn-hint">Envia o DANFSe (PDF) e o XML ao e-mail do tomador (cadastro do contato, senão o da DPS), com as cópias configuradas.</p>
+              <label>Outro destinatário (opcional)<input v-model.trim="mailSend.recipientOverride" type="email" maxlength="254"></label>
+              <label v-if="mailSend.recipientOverride">Justificativa (15 a 255 caracteres)<input v-model.trim="mailSend.overrideReason" required minlength="15" maxlength="255"></label>
+            </template>
+            <button type="submit" :disabled="invBusy">{{mailLog.length?'Reenviar NFS-e por e-mail':'Enviar NFS-e por e-mail'}}</button>
+          </form>
+          <details v-if="mailLog.length" data-test="invoice-nfse-email-log"><summary>E-mails ({{mailLog.length}})</summary><ul>
+            <li v-for="m in mailLog" :key="m.id">{{when(m.createdAt)}} · {{m.trigger==='auto'?'automático':'manual'}} ·
+              {{m.status==='sent'?'enviado':m.status}} para {{m.recipient||'—'}}<span v-if="m.cc.length"> (cc {{m.cc.join(', ')}})</span>
+              <span v-if="m.errorCode"> ({{m.errorCode}})</span><span v-if="m.overrideReason"> · {{m.overrideReason}}</span> · {{m.createdBy}}</li></ul></details>
           <form v-if="invState.actions.cancel" class="lfn-form" @submit.prevent="invDoCancel">
             <label>Motivo do cancelamento<select v-model="invCancel.reasonCode"><option value="1">1 · Erro na emissão</option>
               <option value="2">2 · Serviço não prestado</option><option value="9">9 · Outros</option></select></label>

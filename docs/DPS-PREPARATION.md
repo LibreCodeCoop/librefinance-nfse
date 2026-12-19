@@ -47,7 +47,8 @@ the DPS when absent), `nbs` (9 digits, checked against the library catalog),
 `issWithholding` (1-3; only when the profile has no retention type), `issRate` (required unless the profile is not a Simples
 optant, then ignored), optional `approximateTaxes{federal,state,municipal}`
 (all three or none; the library rejects omission where the regime requires
-them), `ibsCbs{indFinal,operationIndicator,recipientIndicator,cst,classification}`
+them; when omitted or `null`, the company's approximate tax source is used, see
+[APPROXIMATE-TAXES.md](APPROXIMATE-TAXES.md)), `ibsCbs{indFinal,operationIndicator,recipientIndicator,cst,classification}`
 and `recipient{document,name,address{municipalityCode,postalCode,street,number,complement,district}}`.
 Issuer regime, special regime, ISSQN taxation, registration, municipality and
 service come only from the profile revision; amount, description and

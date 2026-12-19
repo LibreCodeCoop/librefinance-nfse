@@ -265,12 +265,175 @@ $t->checkModule('preparation left profile revision unchanged',$a,$app,'GET',$rea
     static fn(array $v):bool=>($v['revision']??null)===4);
 $t->checkModule('outsider cannot read issuer profile',$b,$app,'GET',$ip,null,404);
 $t->checkModule('outsider cannot save issuer profile',$b,$app,'POST',$ip,$profile,404);
-// ---- Internal fiscal certificate resolver (synthetic files, no route, no fiscal call) ----
+// Shared counted-assertion helper (failures are reported together at the end)
 $failures=[];
 $expect=static function(string $label,bool $cond) use (&$failures):void{
     echo ($cond?'ok - ':'not ok - ').$label.PHP_EOL;
     if(!$cond){$failures[]=$label;}
 };
+// ---- Approximate tax sources (Lei 12.741/2012, akaunting-nfse settings; synthetic data) ----
+$approxChecks=0;
+$aexpect=static function(string $label,bool $cond) use ($expect,&$approxChecks):void{
+    $approxChecks++;$expect('approximate: '.$label,$cond);
+};
+$apPath=$base.'/companies/'.$cid.'/approximate-taxes';$apq='?issuerCnpj='.$cnpj;
+$anode=static function(string $xml,string $tag):?string{
+    $d=new DOMDocument();
+    if($xml===''||!@$d->loadXML($xml)){return null;}
+    $n=$d->getElementsByTagName($tag);
+    return $n->length===1?$n->item(0)->textContent:null;
+};
+$noApprox=$facts;unset($noApprox['approximateTaxes']);
+// No source and no request facts: unchanged behaviour (ME/EPP cannot use indTotTrib, so the library refuses)
+$t->checkModule('approximate: no source and no facts keeps the library refusal for ME/EPP',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>$noApprox]),422,
+    static fn(array $v):bool=>($v['error']??null)==='dps_build_rejected'&&str_contains(json_encode($v['details']??[]),'E0712')
+        &&!isset($v['xml']));
+$t->checkModule('approximate: list initially empty with default page size',$a,$app,'GET',$apPath.$apq,null,200,
+    static fn(array $v):bool=>($v['sources']??null)===[]&&($v['meta']??null)===['currentPage'=>1,'lastPage'=>1,'perPage'=>50,'total'=>0]
+        &&($v['kinds']??null)===['independent_estimate','taxpayer_declaration','documented_zero']);
+$asrc=static fn(array $over=[]):array=>array_replace(['issuerCnpj'=>$cnpj,'nationalServiceCode'=>'010101',
+    'simplesOption'=>'3','competenceFrom'=>'2026-01-01','competenceUntil'=>'','sourceKind'=>'independent_estimate',
+    'sourceName'=>'Synthetic estimate table','sourceVersion'=>'v1-'.$tag,'sourceReference'=>'Synthetic reference document 1',
+    'federalPercent'=>'11,5','statePercent'=>'0','municipalPercent'=>'3.00'],$over);
+foreach(['five-digit service code'=>[['nationalServiceCode'=>'01010'],'national_service_code_invalid'],
+    'service code as number'=>[['nationalServiceCode'=>10101],'national_service_code_invalid'],
+    'unknown Simples option'=>[['simplesOption'=>'4'],'simples_option_invalid'],
+    'impossible start date'=>[['competenceFrom'=>'2026-02-30'],'competence_from_invalid'],
+    'end before start'=>[['competenceUntil'=>'2025-12-31'],'competence_until_invalid'],
+    'unknown source kind'=>[['sourceKind'=>'guess'],'source_kind_invalid'],
+    'name under 3 characters'=>[['sourceName'=>' ab '],'source_name_invalid'],
+    'name over 160 characters'=>[['sourceName'=>str_repeat('n',161)],'source_name_invalid'],
+    'empty version'=>[['sourceVersion'=>'  '],'source_version_invalid'],
+    'version over 80 characters'=>[['sourceVersion'=>str_repeat('v',81)],'source_version_invalid'],
+    'reference under 5 characters'=>[['sourceReference'=>'abcd'],'source_reference_invalid'],
+    'reference over 255 characters'=>[['sourceReference'=>str_repeat('r',256)],'source_reference_invalid'],
+    'federal percent above 999.99'=>[['federalPercent'=>'1000'],'federal_percent_invalid'],
+    'state percent with three decimals'=>[['statePercent'=>'1.234'],'state_percent_invalid'],
+    'negative municipal percent'=>[['municipalPercent'=>'-1'],'municipal_percent_invalid'],
+    'missing municipal percent'=>[['municipalPercent'=>''],'municipal_percent_invalid'],
+    'municipal percent as JSON number'=>[['municipalPercent'=>2],'municipal_percent_invalid'],
+    'documented zero with a non-zero percent'=>[['sourceKind'=>'documented_zero','federalPercent'=>'0','statePercent'=>'0,01',
+        'municipalPercent'=>'0'],'documented_zero_requires_zero'],
+] as $label=>[$patch,$code]){
+    $t->checkModule('approximate: refused '.$label,$a,$app,'POST',$apPath,$asrc($patch),422,
+        static fn(array $v):bool=>($v['error']??null)===$code);
+}
+$t->checkModule('approximate: refusals stored nothing',$a,$app,'GET',$apPath.$apq,null,200,
+    static fn(array $v):bool=>($v['meta']['total']??null)===0);
+$srcA=$t->checkModule('approximate: base source A recorded with normalized percentages',$a,$app,'POST',$apPath,$asrc(),201,
+    static fn(array $v):bool=>is_int($v['id']??null)&&($v['federalPercent']??null)==='11.50'&&($v['statePercent']??null)==='0.00'
+        &&($v['municipalPercent']??null)==='3.00'&&array_key_exists('competenceUntil',$v)&&$v['competenceUntil']===null
+        &&($v['simplesOption']??null)==='3');
+$t->checkModule('approximate: duplicate service, regime, start and version refused',$a,$app,'POST',$apPath,
+    $asrc(['federalPercent'=>'12.00','sourceName'=>'Synthetic other name']),409,
+    static fn(array $v):bool=>($v['error']??null)==='approximate_source_duplicate');
+$srcB=$t->checkModule('approximate: source B (same version, later open-ended start) recorded',$a,$app,'POST',$apPath,
+    $asrc(['competenceFrom'=>'2026-12-01','sourceKind'=>'taxpayer_declaration','sourceName'=>'Synthetic taxpayer declaration',
+        'federalPercent'=>'12','statePercent'=>'1.0','municipalPercent'=>'2,5']),201,
+    static fn(array $v):bool=>($v['federalPercent']??null)==='12.00'&&($v['statePercent']??null)==='1.00'
+        &&($v['municipalPercent']??null)==='2.50');
+$srcC=$t->checkModule('approximate: source C for another Simples option recorded (integer option accepted)',$a,$app,'POST',$apPath,
+    $asrc(['simplesOption'=>1,'federalPercent'=>'20','municipalPercent'=>'5']),201,
+    static fn(array $v):bool=>($v['simplesOption']??null)==='1');
+$srcD=$t->checkModule('approximate: documented zero source D recorded',$a,$app,'POST',$apPath,
+    $asrc(['nationalServiceCode'=>'020202','sourceKind'=>'documented_zero','federalPercent'=>'0,00','statePercent'=>'0',
+        'municipalPercent'=>'0.0']),201,
+    static fn(array $v):bool=>($v['federalPercent']??null)==='0.00'&&($v['statePercent']??null)==='0.00'
+        &&($v['municipalPercent']??null)==='0.00'&&($v['sourceKind']??null)==='documented_zero');
+$srcE=$t->checkModule('approximate: source E (same start as B, new version, bounded) recorded',$a,$app,'POST',$apPath,
+    $asrc(['competenceFrom'=>'2026-12-01','competenceUntil'=>'2026-12-31','sourceVersion'=>'v2-'.$tag,
+        'federalPercent'=>'13','statePercent'=>'0','municipalPercent'=>'4']),201,
+    static fn(array $v):bool=>($v['competenceUntil']??null)==='2026-12-31');
+$ids=[(int)$srcA['id'],(int)$srcB['id'],(int)$srcC['id'],(int)$srcD['id'],(int)$srcE['id']];
+$t->checkModule('approximate: first page of two, newest first',$a,$app,'GET',$apPath.$apq.'&limit=2',null,200,
+    static fn(array $v):bool=>array_column($v['sources']??[],'id')===[$ids[4],$ids[3]]
+        &&($v['meta']??null)===['currentPage'=>1,'lastPage'=>3,'perPage'=>2,'total'=>5]);
+$t->checkModule('approximate: last page holds the oldest source with its provenance',$a,$app,'GET',$apPath.$apq.'&limit=2&page=3',null,200,
+    static fn(array $v):bool=>array_column($v['sources']??[],'id')===[$ids[0]]&&($v['meta']['currentPage']??null)===3
+        &&($v['sources'][0]['sourceReference']??null)==='Synthetic reference document 1'&&($v['sources'][0]['createdBy']??null)===$a
+        &&($v['sources'][0]['createdAt']??0)>0);
+$t->checkModule('approximate: a page past the end is empty',$a,$app,'GET',$apPath.$apq.'&limit=2&page=4',null,200,
+    static fn(array $v):bool=>($v['sources']??null)===[]&&($v['meta']['total']??null)===5);
+foreach(['zero limit'=>['&limit=0','limit_invalid'],'limit above 100'=>['&limit=101','limit_invalid'],
+    'non-numeric limit'=>['&limit=abc','limit_invalid'],'negative limit'=>['&limit=-1','limit_invalid'],
+    'zero page'=>['&page=0','page_invalid'],'non-numeric page'=>['&page=x','page_invalid']] as $label=>[$query,$code]){
+    $t->checkModule('approximate: list refused: '.$label,$a,$app,'GET',$apPath.$apq.$query,null,422,
+        static fn(array $v):bool=>($v['error']??null)===$code);
+}
+$t->checkModule('approximate: limit 100 accepted',$a,$app,'GET',$apPath.$apq.'&limit=100',null,200,
+    static fn(array $v):bool=>count($v['sources']??[])===5&&($v['meta']['perPage']??null)===100);
+$t->checkModule('approximate: foreign company cannot list sources',$a,$app,'GET',
+    $base.'/companies/99999999/approximate-taxes'.$apq,null,404);
+$t->checkModule('approximate: foreign company cannot record a source',$a,$app,'POST',
+    $base.'/companies/99999999/approximate-taxes',$asrc(['sourceVersion'=>'v9']),404);
+$t->checkModule('approximate: other CNPJ refused',$a,$app,'POST',$apPath,
+    $asrc(['issuerCnpj'=>'11222333000181','sourceVersion'=>'v9']),422,
+    static fn(array $v):bool=>($v['error']??null)==='issuer_company_mismatch');
+$t->checkModule('approximate: outsider cannot list sources',$b,$app,'GET',$apPath.$apq,null,404);
+$t->checkModule('approximate: outsider cannot record a source',$b,$app,'POST',$apPath,$asrc(['sourceVersion'=>'v9']),404);
+$t->check('grant viewer for approximate tax checks',$a,'POST',$base.'/members',['uid'=>$b,'role'=>'viewer'],200);
+$t->checkModule('approximate: viewer cannot list sources',$b,$app,'GET',$apPath.$apq,null,403);
+$t->checkModule('approximate: viewer cannot record a source',$b,$app,'POST',$apPath,$asrc(['sourceVersion'=>'v9']),403);
+$t->check('revoke viewer after approximate tax checks',$a,'DELETE',$base.'/members/'.$b,null,200);
+// DPS: request facts keep precedence; without them the governing source fills totTrib
+$t->checkModule('approximate: request facts keep precedence over a configured source',$a,$app,'POST',$prep,$req,200,
+    static fn(array $v):bool=>($v['prepared']??null)===true&&$anode((string)$v['xml'],'pTotTribFed')==='13.45'
+        &&$anode((string)$v['xml'],'pTotTribEst')==='0.00'&&$anode((string)$v['xml'],'pTotTribMun')==='2.00'
+        &&($v['approximateTaxes']['origin']??null)==='request_facts'&&$v['approximateTaxes']['source']===null);
+$t->checkModule('approximate: without facts the governing source (E: latest start, then latest id) fills totTrib',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>$noApprox]),200,
+    static fn(array $v):bool=>($v['prepared']??null)===true&&$anode((string)$v['xml'],'pTotTribFed')==='13.00'
+        &&$anode((string)$v['xml'],'pTotTribEst')==='0.00'&&$anode((string)$v['xml'],'pTotTribMun')==='4.00'
+        &&$anode((string)$v['xml'],'indTotTrib')===null
+        &&preg_match('#<pTotTrib>\s*<pTotTribFed>13\.00</pTotTribFed>\s*<pTotTribEst>0\.00</pTotTribEst>\s*<pTotTribMun>4\.00</pTotTribMun>\s*</pTotTrib>#',(string)$v['xml'])===1
+        &&($v['approximateTaxes']['origin']??null)==='configured_source'
+        &&($v['approximateTaxes']['status']??null)==='sourced_estimate'
+        &&($v['approximateTaxes']['source']['id']??null)===$ids[4]
+        &&($v['approximateTaxes']['source']['version']??null)==='v2-'.$tag
+        &&($v['approximateTaxes']['source']['competence']??null)==='2026-12-10'
+        &&($v['approximateTaxes']['federal']??null)==='13.00');
+$t->checkModule('approximate: explicit null facts also use the source',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>array_replace($facts,['approximateTaxes'=>null])]),200,
+    static fn(array $v):bool=>($v['approximateTaxes']['source']['id']??null)===$ids[4]
+        &&$anode((string)$v['xml'],'pTotTribMun')==='4.00');
+$t->checkModule('approximate: invalid request facts are still refused (no fallback to a source)',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>array_replace($facts,['approximateTaxes'=>['federal'=>'1.5','state'=>'0.00','municipal'=>'2.00']])]),422,
+    static fn(array $v):bool=>in_array('approximate_taxes_invalid',$v['codes']??[],true)&&!isset($v['xml']));
+// Service checks: resolution by date, service code, Simples option and company
+$approxSession=\OCP\Server::get(\OCP\IUserSession::class);
+$approxSession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+try{
+    $sources=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\ApproximateTaxSourceService::class);
+    $sid=static fn(string $code,int $option,string $date):?int=>$sources->sourceFor($id,$cid,$code,$option,$date)['id']??null;
+    $aexpect('before every start there is no source',$sid('010101',3,'2025-12-31')===null);
+    $aexpect('the open-ended base source governs until a later start',$sid('010101',3,'2026-11-30')===$ids[0]
+        &&$sid('010101',3,'2026-01-01')===$ids[0]);
+    $aexpect('same start: the latest recorded source wins',$sid('010101',3,'2026-12-01')===$ids[4]
+        &&$sid('010101',3,'2026-12-31')===$ids[4]);
+    $aexpect('after a bounded source ends the open-ended one with the same start governs',$sid('010101',3,'2027-01-15')===$ids[1]);
+    $aexpect('the Simples option scopes the source',$sid('010101',1,'2026-12-10')===$ids[2]&&$sid('010101',2,'2026-12-10')===null);
+    $aexpect('the service code scopes the source',$sid('030303',3,'2026-12-10')===null&&$sid('020202',3,'2026-12-10')===$ids[3]);
+    $aexpect('the source is company scoped',$sources->sourceFor($id,$cid+100000,'010101',3,'2026-12-10')===null);
+    $aexpect('malformed lookups resolve to nothing',$sources->sourceFor($id,$cid,'0101',3,'2026-12-10')===null
+        &&$sources->sourceFor($id,$cid,'010101',3,'2026-02-30')===null&&$sources->sourceFor($id,$cid,'010101',7,'2026-12-10')===null);
+    $zero=$sources->resolve($id,$cid,'020202',3,'2026-12-10');
+    $aexpect('a documented zero resolves to three confirmed zeros',($zero['status']??null)==='documented_zero'
+        &&[$zero['federal'],$zero['state'],$zero['municipal']]===['0.00','0.00','0.00']&&($zero['source']['id']??null)===$ids[3]);
+    $declared=$sources->resolve($id,$cid,'010101',3,'2027-01-15');
+    $aexpect('a taxpayer declaration keeps its kind and percentages',($declared['status']??null)==='taxpayer_declaration'
+        &&[$declared['federal'],$declared['state'],$declared['municipal']]===['12.00','1.00','2.50']);
+    $none=$sources->resolve($id,$cid,'030303',3,'2026-12-10');
+    $aexpect('no source is unknown, never a numeric zero',($none['status']??null)==='unknown'
+        &&($none['reason']??null)==='source_not_configured'&&$none['source']===null
+        &&[$none['federal'],$none['state'],$none['municipal']]===['','','']);
+    $aexpect('an unverifiable Simples option is unknown',
+        ($sources->resolve($id,$cid,'010101',null,'2026-12-10')['reason']??null)==='simples_option_unverifiable');
+}finally{
+    $approxSession->setUser(null);
+}
+$aexpect('all approximate tax assertions executed',$approxChecks>=12);
+// ---- Internal fiscal certificate resolver (synthetic files, no route, no fiscal call) ----
 $mkCert=static function(string $cn,string $password,int $days=30):array{
     $key=openssl_pkey_new(['private_key_bits'=>2048,'private_key_type'=>OPENSSL_KEYTYPE_RSA]);
     $csr=openssl_csr_new(['commonName'=>$cn],$key,['digest_alg'=>'sha256']);
@@ -2266,4 +2429,5 @@ if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
 if(($fiscalChecks??0)>=24){echo 'LF_NFSE_FISCAL_SETTINGS_PASS'.PHP_EOL;}
 if(($policyChecks??0)>=23){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
+if(($approxChecks??0)>=13){echo 'LF_NFSE_APPROXIMATE_PASS'.PHP_EOL;}
 $t->finish();

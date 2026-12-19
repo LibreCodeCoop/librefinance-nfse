@@ -235,6 +235,79 @@ async function saveLastIssued(){
   finally{syncBusy.value=false}
 }
 watch(selectedCompanyId,loadProfile)
+// Category issuance policy and tax fiscal associations (akaunting-nfse settings), operator only.
+const modeLabels={issue:'Emitir NFS-e',do_not_issue:'Não emitir NFS-e'}
+const identityLabels={issqn:'ISSQN',pis:'PIS',cofins:'COFINS',csll:'CSLL',irrf:'IRRF',cp:'CP (INSS)',ibs:'IBS',cbs:'CBS'}
+const roleLabels={provider_due:'Devido pelo prestador',withheld_by_payer:'Retido pelo tomador',estimated_disclosure:'Estimativa (transparência)'}
+const policyCategories=ref([])
+const policyForm=ref({categoryId:0,mode:'issue',justification:''})
+const policyHistoryId=ref(0)
+const taxAssociations=ref([])
+const taxCatalog=ref(null)
+const taxRules=ref(null)
+const taxForm=ref({associationId:0,taxCode:'',identity:'',role:'',effectiveFrom:today,justification:''})
+const policyBusy=ref(false)
+let policySeq=0
+function issuerQuery(company){return '?issuerCnpj='+encodeURIComponent(company.tax_id)}
+async function loadPolicies(){
+  const seq=++policySeq
+  policyCategories.value=[];taxAssociations.value=[];taxCatalog.value=null;taxRules.value=null
+  policyForm.value={categoryId:0,mode:'issue',justification:''};policyHistoryId.value=0;resetTaxForm()
+  const company=selectedIssuer()
+  if(!company||!canEdit.value)return
+  try{
+    const path=companyPath(),query=issuerQuery(company)
+    const [c,t,k]=await Promise.all([api(path+'/category-issuance'+query),api(path+'/tax-associations'+query),
+      api(path+'/tax-associations/catalog'+query)])
+    if(seq!==policySeq)return
+    policyCategories.value=c.categories;taxAssociations.value=t.associations;taxRules.value=t.taxes;taxCatalog.value=k
+  }catch(e){if(seq===policySeq)error.value=e.response?.data?.error||e.message}
+}
+function justificationOk(text){const n=String(text).trim().length;return n>=12&&n<=4000}
+async function savePolicy(){
+  if(policyBusy.value)return
+  const company=selectedIssuer()
+  if(!company)return
+  const v=policyForm.value
+  if(!justificationOk(v.justification)){error.value='Informe uma justificativa de 12 a 4000 caracteres.';return}
+  policyBusy.value=true;error.value='';success.value=''
+  const seq=policySeq
+  try{
+    await api(companyPath()+'/category-issuance','POST',{issuerCnpj:company.tax_id,categoryId:Number(v.categoryId),
+      mode:v.mode,justification:v.justification})
+    if(seq!==policySeq)return
+    success.value='Regra de emissão registrada para a categoria. O histórico anterior foi preservado.'
+    await loadPolicies()
+  }catch(e){if(seq===policySeq)error.value=e.response?.data?.error||e.message}
+  finally{policyBusy.value=false}
+}
+function resetTaxForm(){taxForm.value={associationId:0,taxCode:'',identity:'',role:'',effectiveFrom:today,justification:''}}
+// The server refuses a revision starting before today (Brazil) or on/before the current start once that has begun.
+const brazilToday=()=>new Date().toLocaleDateString('sv-SE',{timeZone:'America/Sao_Paulo'})
+function dayAfter(ymd){const d=new Date(ymd+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+1);return d.toISOString().slice(0,10)}
+function startRevision(a){const t=brazilToday(),next=dayAfter(a.current.effectiveFrom)
+  taxForm.value={associationId:a.current.id,taxCode:a.taxCode,identity:a.current.identity,
+  role:a.current.role,effectiveFrom:next>t?next:t,justification:''}}
+async function saveTaxAssociation(){
+  if(policyBusy.value)return
+  const company=selectedIssuer()
+  if(!company)return
+  const v=taxForm.value
+  if(!justificationOk(v.justification)){error.value='Informe uma justificativa de 12 a 4000 caracteres.';return}
+  policyBusy.value=true;error.value='';success.value=''
+  const seq=policySeq
+  const body={issuerCnpj:company.tax_id,identity:v.identity,role:v.role,effectiveFrom:v.effectiveFrom,justification:v.justification}
+  try{
+    if(v.associationId)await api(companyPath()+'/tax-associations/'+v.associationId,'PATCH',body)
+    else await api(companyPath()+'/tax-associations','POST',{...body,taxCode:v.taxCode})
+    if(seq!==policySeq)return
+    success.value=v.associationId?'Associação retificada. A revisão anterior foi preservada.':'Associação fiscal confirmada. Nenhum imposto ou documento foi alterado.'
+    await loadPolicies()
+  }catch(e){if(seq===policySeq)error.value=e.response?.data?.error||e.message}
+  finally{policyBusy.value=false}
+}
+function when(ts){return new Date(ts*1000).toLocaleString('pt-BR')}
+watch(selectedCompanyId,loadPolicies)
 // The apuration regime only applies to ME/EPP; the select is disabled otherwise, so clear it.
 watch(()=>pf.value.simplesOption,(option)=>{if(option!=='3')pf.value.simplesApuration=''})
 watch(()=>pf.value.uf,(uf,old)=>{if(String(uf).toUpperCase()!==String(old||'').toUpperCase())loadMunicipalities()})
@@ -414,6 +487,72 @@ onMounted(load)
         </form>
         <p v-if="syncMessage" role="status">{{syncMessage}}</p>
       </div>
+    </section>
+    <section v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="category-issuance">
+      <h2>Emissão por categoria</h2>
+      <p>Defina, para a empresa selecionada, se faturas de cada categoria de receita podem gerar NFS-e. Sem regra explícita "Emitir NFS-e", nenhuma nota nova é emitida. "Não emitir" não é isenção nem enquadramento tributário.</p>
+      <div class="lfn-table"><table>
+        <thead><tr><th>Categoria</th><th>Situação</th><th>Regra atual</th><th>Registrada por</th><th></th></tr></thead>
+        <tbody>
+          <template v-for="c in policyCategories" :key="c.id">
+            <tr><td>{{c.code}} · {{c.name}}</td>
+              <td>{{!c.active?'inativa':(!c.leaf?'agrupadora':'ativa')}}</td>
+              <td>{{c.policy?modeLabels[c.policy.mode]:'Sem regra (não emite)'}}</td>
+              <td>{{c.policy?c.policy.createdBy+' em '+when(c.policy.createdAt):'—'}}</td>
+              <td><button type="button" @click="policyForm={categoryId:c.id,mode:c.policy?.mode==='issue'?'do_not_issue':(c.canIssue?'issue':'do_not_issue'),justification:''}">Alterar</button>
+                <button v-if="c.history.length" type="button" @click="policyHistoryId=policyHistoryId===c.id?0:c.id">Histórico</button></td></tr>
+            <tr v-if="policyHistoryId===c.id"><td colspan="5"><ul>
+              <li v-for="h in c.history" :key="h.revision">#{{h.revision}} · {{modeLabels[h.mode]}} (antes: {{h.previousMode?modeLabels[h.previousMode]:'sem regra'}}) · {{h.createdBy}} em {{when(h.createdAt)}} · {{h.justification}}</li>
+            </ul></td></tr>
+          </template>
+          <tr v-if="!policyCategories.length"><td colspan="5">Nenhuma categoria de receita no espaço.</td></tr>
+        </tbody>
+      </table></div>
+      <form v-if="policyForm.categoryId" class="lfn-form" @submit.prevent="savePolicy" data-test="category-issuance-form">
+        <p>Categoria: {{policyCategories.find(c=>c.id===policyForm.categoryId)?.name}}</p>
+        <label>Regra<select v-model="policyForm.mode" required>
+          <option value="issue" :disabled="!policyCategories.find(c=>c.id===policyForm.categoryId)?.canIssue">Emitir NFS-e</option>
+          <option value="do_not_issue">Não emitir NFS-e</option></select></label>
+        <label>Justificativa (12 a 4000 caracteres)<textarea v-model="policyForm.justification" required minlength="12" maxlength="4000"></textarea></label>
+        <button type="submit" :disabled="policyBusy">Registrar regra</button>
+        <button type="button" @click="policyForm={categoryId:0,mode:'issue',justification:''}">Cancelar</button>
+      </form>
+    </section>
+    <section v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="tax-associations">
+      <h2>Associação de impostos</h2>
+      <p>Confirme o significado fiscal de cada imposto já cadastrado no LibreFinance (pelo código do imposto). A associação não comprova incidência, alíquota, base ou retenção legal e não altera impostos, faturas nem valores. Para mudar uma associação, retifique: a revisão anterior é preservada e continua valendo antes da nova vigência.</p>
+      <div class="lfn-table"><table>
+        <thead><tr><th>Imposto</th><th>Identidade</th><th>Papel</th><th>Vigência desde</th><th>Revisão</th><th></th></tr></thead>
+        <tbody>
+          <template v-for="a in taxAssociations" :key="a.taxCode">
+            <tr><td>{{a.taxCode}}</td><td>{{identityLabels[a.current.identity]}}</td><td>{{roleLabels[a.current.role]}}</td>
+              <td>{{a.current.effectiveFrom}}</td><td>#{{a.current.revision}} · {{a.current.createdBy}}</td>
+              <td><button type="button" @click="startRevision(a)">Retificar</button></td></tr>
+            <tr v-for="h in a.history.slice(1)" :key="h.id" class="lfn-hint"><td></td><td>{{identityLabels[h.identity]}}</td><td>{{roleLabels[h.role]}}</td>
+              <td>{{h.effectiveFrom}}</td><td>#{{h.revision}} · {{h.createdBy}} (substituída)</td><td></td></tr>
+          </template>
+          <tr v-if="!taxAssociations.length"><td colspan="6">Nenhuma associação confirmada.</td></tr>
+        </tbody>
+      </table></div>
+      <form v-if="taxCatalog" class="lfn-form" @submit.prevent="saveTaxAssociation" data-test="tax-association-form">
+        <h3>{{taxForm.associationId?'Retificar '+taxForm.taxCode:'Nova associação'}}</h3>
+        <template v-if="!taxForm.associationId">
+          <label v-if="taxRules">Imposto<select v-model="taxForm.taxCode" required>
+            <option value="" disabled>Selecione</option>
+            <option v-for="code in [...new Set(taxRules.map(r=>r.code))]" :key="code" :value="code">{{code}}</option></select></label>
+          <label v-else>Código do imposto no LibreFinance<input v-model.trim="taxForm.taxCode" required maxlength="40" pattern="[A-Za-z0-9_.\-]{2,40}"></label>
+        </template>
+        <label>Identidade fiscal<select v-model="taxForm.identity" required>
+          <option value="" disabled>Selecione</option>
+          <option v-for="i in taxCatalog.identities" :key="i" :value="i">{{identityLabels[i]||i}}</option></select></label>
+        <label>Papel<select v-model="taxForm.role" required>
+          <option value="" disabled>Selecione</option>
+          <option v-for="r in taxCatalog.roles" :key="r" :value="r">{{roleLabels[r]||r}}</option></select></label>
+        <label>Vigência a partir de<input v-model="taxForm.effectiveFrom" type="date" required></label>
+        <label>Justificativa (12 a 4000 caracteres)<textarea v-model="taxForm.justification" required minlength="12" maxlength="4000"></textarea></label>
+        <button type="submit" :disabled="policyBusy">{{taxForm.associationId?'Confirmar retificação':'Confirmar associação'}}</button>
+        <button v-if="taxForm.associationId" type="button" @click="resetTaxForm">Cancelar</button>
+      </form>
     </section>
     <section class="lfn-panel">
       <h2>Rascunhos pendentes</h2>

@@ -12,4 +12,6 @@ export default defineConfig({
   },
   build:{outDir:'js',emptyOutDir:true,cssCodeSplit:false,
     lib:{entry:resolve('src/main.js'),name:'LibreFinanceNfse',formats:['iife'],fileName:()=> 'main.js',cssFileName:'style'}},
+  // Screen tests (tests/frontend): the components run in jsdom against a fake HTTP layer.
+  test:{environment:'jsdom',include:['tests/frontend/**/*.test.js']},
 })

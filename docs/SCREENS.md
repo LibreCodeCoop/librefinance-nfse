@@ -26,3 +26,7 @@ changes there.
 
 All style rules are prefixed with `lfn-`, so loading the style on the
 LibreFinance page affects only this screen.
+
+## Tests
+
+`npm test` runs the screen tests in `tests/frontend` (Vitest in jsdom, fake HTTP layer, synthetic data only).

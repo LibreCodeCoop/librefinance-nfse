@@ -23,6 +23,8 @@ Per-category issuance policies (issue / do not issue, with justification and his
 
 With LibreFinance core 0.18.68 or later, issued production NFS-e (status, taker, invoice link and ISS, PIS, COFINS, withheld federal taxes, CBS and IBS from the authorized XML) are published to other apps through the core fiscal document contract: see `docs/FISCAL-DOCUMENTS.md`.
 
+With LibreFinance core 0.18.80 or later, the NFS-e screen is shown inside the LibreFinance page (Manage > Finance and tax), taking the place of core's NFS-e entry: see `docs/SCREENS.md`.
+
 The next emission implementation must adapt the separately maintained AGPL PHP package `librecodeoop/nfse-php`, without copying code from Akaunting. Only actual SEFIN and ADN responses can transition fiscal statuses into authorized or cancelled; the signed XML must be authoritative and retained with audited versions in Nextcloud Files. Credentials must be provisioned through a dedicated vault with explicit operator authorization, scoped to taxpayer identity and environment. The module's domain must validate against the effective current official XSD, municipality-specific rules and legislated competence dates. No success can be claimed before production-restricted normative tests and a fiscal review.
 
 Official NFS-e documentation: https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/documentacao-atual/documentacao-atual and homologation: https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/producao-restrita

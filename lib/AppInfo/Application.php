@@ -14,6 +14,10 @@ final class Application extends App implements IBootstrap {
     public function __construct(array $urlParams=[]) {parent::__construct(self::APP_ID,$urlParams);}
     public function register(IRegistrationContext $context):void {
         $context->registerEventListener(RegisterModulesEvent::class,ModuleRegistrationListener::class);
+        // Issued NFS-e for other apps (core fiscal document contract). By name: the event class exists only
+        // in core 0.18.68 or later, and it is never dispatched by older cores.
+        $context->registerEventListener('OCA\LibreFinance\PublicAPI\RegisterFiscalDocumentSourcesEvent',
+            \OCA\LibreFinanceNfse\Listener\FiscalDocumentSourceListener::class);
         // Administrator-owned system config only; empty (default) means unavailable.
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalCredentialProvider::class,
             static fn($c)=>new \OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider(

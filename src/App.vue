@@ -577,7 +577,7 @@ onMounted(load)
 <template>
   <main class="lfn-main">
     <header v-if="!embedded"><h1>NFS-e Nacional</h1><a :href="generateUrl('/apps/librefinance/')">Voltar ao LibreFinance</a></header>
-    <p class="lfn-notice">Módulo em desenvolvimento: permite preparar dados de serviços, mas NÃO envia DPS, NÃO assina XML e NÃO emite notas fiscais.</p>
+    <p class="lfn-notice">Emissão de NFS-e pela SEFIN Nacional. A nota de uma fatura é emitida na própria fatura; aqui ficam os rascunhos avulsos, o perfil fiscal, as políticas e os relatórios. O ambiente (produção restrita ou produção) vem do perfil fiscal da empresa.</p>
     <p v-if="error" role="alert" class="lfn-error">{{error}}</p>
     <p v-if="success" role="status">{{success}}</p>
     <section class="lfn-panel">
@@ -593,13 +593,13 @@ onMounted(load)
         <label>Código de serviço<input v-model.trim="serviceCode" required maxlength="15"></label>
         <label>Descrição<input v-model.trim="description" required maxlength="255"></label>
         <label>Valor (BRL)<input v-model.trim="amount" required inputmode="decimal" placeholder="0,00"></label>
-        <button :disabled="busy" type="submit">Salvar rascunho (não emitir)</button>
+        <button :disabled="busy" type="submit">Salvar rascunho</button>
       </form>
       <p v-else-if="!canEdit">Seu perfil permite consulta, mas não preparação de documentos.</p>
       <p v-else>Cadastre primeiro uma empresa com CNPJ no LibreFinance para preparar um rascunho fiscal vinculado.</p>
     </section>
     <section class="lfn-panel" data-test="issuer-profile">
-      <h2>Perfil fiscal do prestador (sem emissão)</h2>
+      <h2>Perfil fiscal do prestador</h2>
       <p>Informe explicitamente os dados fiscais da empresa selecionada acima. Nada é inferido ou preenchido automaticamente. Chaves, senhas e certificados nunca são digitados aqui: informe apenas uma referência de credencial no formato nc-secret:espaço:empresa:identificador.</p>
       <form v-if="canEdit && Number(selectedCompanyId)" @submit.prevent="saveProfile" class="lfn-form"><fieldset :disabled="profileLoading||profileBusy" :aria-busy="profileLoading||profileBusy" style="border:0;padding:0;margin:0">
         <fieldset class="lfn-group" data-test="profile-provider"><legend>Prestador</legend>
@@ -728,9 +728,9 @@ onMounted(load)
       <p v-else>Selecione uma empresa prestadora acima.</p>
       <div v-if="readiness" role="status" data-test="issuer-readiness">
         <p>Revisão: {{readiness.revision ?? 'nenhuma'}} · Dados locais completos: {{readiness.profileComplete?'sim':'não'}}.
-          Compatibilidade com o esquema oficial NÃO verificada; sem status de autorização; emissão indisponível.</p>
+          Verificação local: o esquema oficial e a autorização são conferidos pela SEFIN no envio.</p>
         <ul v-if="readiness.codes.length"><li v-for="code in readiness.codes" :key="code">{{code}}</li></ul>
-        <p>Bloqueios de emissão (sempre ativos nesta versão):</p>
+        <p>Pontos que a verificação local não confirma:</p>
         <ul><li v-for="code in readiness.emissionBlockers" :key="code">{{code}}</li></ul>
       </div>
       <div v-if="numbering" data-test="municipal-parameters">

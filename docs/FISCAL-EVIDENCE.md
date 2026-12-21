@@ -88,16 +88,42 @@ a submission issued in that same environment (`submission_environment_mismatch`,
 `expectedAccessKey` of an `accepted` submission.
 
 * One cancellation per document (`lfn_fiscal_cancellations`, unique submission and unique
-  workspace/company/idempotency key). Another key or reason is `cancellation_conflict`.
+  workspace/company/idempotency key). Another key or reason is `cancellation_conflict`, except
+  after a definitive rejection (below).
 * Reserve → fenced `signing` → signed event persisted → fenced `submitting` → outcome. Credentials
   come from the immutable binding stored with the submission, never the latest profile.
 * Outcomes: `registered`, `rejected` (definitive 4xx other than 408/409/425/429), `not_sent`,
-  `uncertain` (timeouts, 5xx, 3xx, incomplete or `sucesso != true` answers).
+  `uncertain` (timeouts, 5xx, 3xx, incomplete or unproven 2xx answers).
+* Access keys: 50 characters, alphanumeric since SEFIN 1.8.0 (XSD 1.02 `TSChaveNFSe`
+  `[0-9]{9}[0-9A-Z]{14}[0-9]{22}[0-9A-Z]{4}[0-9]`; the 1.01-20261020 layout and the numeric 1.01 one are
+  also accepted). `expectedAccessKey` is upper-cased and stripped of separators before the comparison
+  (`AccessKey`).
 * `uncertain`/`submitting`/`signing` require consultation: replay returns `consultation_required`
   and a POST is never repeated automatically. A consultation that finds the event absent
   (`absent_after_consult`) permits an explicit, fenced retry with the same key; a `submitting` row
   is never reopened by absence alone.
-* A 2xx answer is `registered` only with an explicit `sucesso: true`; any other 2xx body is `uncertain`.
+* `rejected` (SEFIN refused the event, nothing registered) is **retryable** (0.15.2,
+  `CANCEL_RETRYABLE` = `reserved`, `not_sent`, `absent_after_consult`, `rejected`; `retryAllowed: true`):
+  the same request sends a new POST under a new, fenced attempt (never a replay), and a request with
+  a corrected reason and/or a new idempotency key **re-keys** the same row (idempotency hash, request
+  hash, reason code and text updated, fenced on status `rejected` and the observed attempt count;
+  `idempotency_key_conflict` when the new key belongs to another document) and is then sent. The earlier
+  attempts stay in `lfn_submission_events`. All production gates apply to every retry.
+* A 2xx answer is `registered` when it proves the registration. The real SEFIN answer is HTTP 201
+  `{"eventoXmlGZipB64": "..."}` without `sucesso`: it is `registered` only if the value is strict
+  base64 of gzip (inflated at most 1 MiB) of a well-formed event XML without DOCTYPE, of type 101101,
+  sequence 1 and for exactly this access key; that XML is then preserved at once as the
+  `cancellation_event_xml` artifact (source `cancel`), so no consultation is needed afterwards. An
+  explicit `sucesso: true` also registers. A non-JSON body, a non-empty `erro`/`erros`, or any other
+  2xx body is `uncertain`.
+* SEFIN error codes: `sefinErrors` (cancellation and submission projections, invoice status) lists
+  `{code, description}` parsed from the stored answer's JSON `erro`/`erros` (codes `E` + 3–4 digits,
+  descriptions without markup or control characters, at most 300 characters, at most 20 entries;
+  complements, XML and identifiers never leave). Empty while a row is between attempts
+  (`reserved`/`signing`/`submitting`) or `not_sent`. `errorCode` keeps the stable code
+  (`gateway_rejected_400`). Retrying a rejected row clears its stored answer (status, hash, body) when the new
+  attempt is claimed; the earlier answer's hash and code stay in the evidence events and its SEFIN codes are
+  logged (`rejected cancellation retried`).
 * The signed event must carry the authorized reason code and text (`cMotivo`/`xMotivo`) and the
   environment's `tpAmb` (2 restricted, 1 production) or it is refused (`event_identity_mismatch`)
   before the wire. An event read back is accepted only for type

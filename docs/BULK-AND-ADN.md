@@ -103,8 +103,12 @@ and events registered outside (a cancellation `101101` made on the portal).
   inflated with a bound of 4 × 2 MB) and refuses the whole response otherwise, as it does a body over 10 MB:
   `adn_response_too_large` (502), cursor kept, `lastError` recorded.
 - Reconciliation is computed when read, against the local records: `knownLocally` (an accepted submission with
-  the same access key), `emittedNotKnownLocally` (issued elsewhere), `cancelledElsewhere` (a `101101` event for a
-  key still accepted here). **Nothing local is changed**: unlike Akaunting, which marks a local receipt cancelled
+  the same access key), `emittedNotKnownLocally` (issued elsewhere), `cancelledElsewhere` (a cancellation event
+  for a key still accepted here). The ADN reports `tipoEvento` as words: `CANCELAMENTO` (or the code `101101`) is a
+  cancellation (`cancellationEvents`); `CANCELAMENTO_POR_SUB` (the stored value is cut at 20 characters; also
+  `105102`) is a cancellation by substitution, counted only in `substitutionCancellationEvents`, never as a plain
+  cancellation. Access keys are kept whole (upper-cased, separators stripped): they are alphanumeric since
+  SEFIN 1.8.0 (`AccessKey`), also when read from the `infNFSe/@Id` (`NFS` + 50 `[0-9A-Z]`). **Nothing local is changed**: unlike Akaunting, which marks a local receipt cancelled
   from the event, here an operator decides (the cancellation stays the existing, audited flow).
 - Upstream failures return `adn_query_failed` (502) with the HTTP status only (`adn_response_too_large`, 502,
   for a refused batch).
@@ -123,8 +127,13 @@ that path).
   invoice (`InvoiceNfseState::project()`), not from the stored link, so an original whose substitute SEFIN
   accepted reads as `substituted` even before the invoice is synchronized. As in Akaunting, cancelled and substituted NFS-e are listed but **never added to the totals**.
 - Amounts from the preserved authorized NFS-e XML (`source: authorized_xml`): `serviceMinor` (vServ),
-  `issMinor` (vISSQN) and `issWithheld` (tpRetISSQN 2/3), `irrfMinor`, `csllMinor`, `cpMinor` (vRet*),
-  `federalWithheldMinor` (their sum), `liquidMinor` (vLiq). When `tpRetISSQN` is missing, `issWithheld` is null
+  `issMinor` (vISSQN) and `issWithheld` (tpRetISSQN 2/3), `irrfMinor` (vRetIRRF), `vRetCSLLMinor` (vRetCSLL as
+  written: since NT 007/2026 the **PIS + COFINS + CSLL** withheld total, kept for reconciliation), `cpMinor`
+  (vRetCP), `federalWithheldMinor` (IRRF + vRetCSLL + CP), `liquidMinor` (vLiq). `pisMinor`, `cofinsMinor` and
+  `csllMinor` split vRetCSLL from the emission's stored facts (`lfn_invoice_nfse.facts` `federalWithheld`) when
+  they add up to exactly vRetCSLL (all zero when there is neither vRetCSLL nor a social withholding); otherwise
+  they are null and the summary counts the row in `withheldSplitUnknown` (NFS-e not emitted from an invoice, or
+  facts that do not reconcile). Until 0.14.0 `csllMinor` carried the whole vRetCSLL. When `tpRetISSQN` is missing, `issWithheld` is null
   and the ISS counts as **due** (`issDueMinor`), not withheld. An XML over 2 MB or with a DOCTYPE is not parsed
   (the row falls back to `source: draft`). Without a preserved XML (`source: draft`) the service
   value is the draft's and the taxes are unknown; the summary counts these in `withoutAuthorizedXml` (consult

@@ -142,8 +142,11 @@ final class TaxAssociationService {
      * ISSQN due are not federal line taxes and are only reported, never promoted. A line whose code
      * has no association on the date fails the whole aggregation with tax_unclassified, and a sum
      * beyond PHP_INT_MAX with amount_out_of_range (akaunting-nfse FederalTaxFactAggregator).
+     * Optional per line: baseMinor (the line's tax base) and rateBps (its rule's rate); for provider_due
+     * PIS/COFINS they give pisCofinsDue (amount, summed base or null when a line lacks it, and the single
+     * observed rate or null when none or several: akaunting-nfse commonObservedBase/selectedRates).
      *
-     * @param list<array{taxCode:string,taxMinor:int,withheldMinor:int}> $lines
+     * @param list<array{taxCode:string,taxMinor:int,withheldMinor:int,baseMinor?:int,rateBps?:int}> $lines
      * @return array<string,mixed>
      */
     public function fiscalAmounts(int $spaceId, int $companyId, string $date, array $lines): array {
@@ -157,6 +160,9 @@ final class TaxAssociationService {
         $issWithheld = 0;
         $issDue = 0;
         $associations = [];
+        $ownBase = ['pis' => 0, 'cofins' => 0];
+        $ownBaseKnown = ['pis' => true, 'cofins' => true];
+        $ownRates = ['pis' => [], 'cofins' => []];
         foreach ($lines as $line) {
             $code = is_array($line) && is_string($line['taxCode'] ?? null) ? strtoupper(trim($line['taxCode'])) : '';
             $tax = $line['taxMinor'] ?? null;
@@ -185,6 +191,20 @@ final class TaxAssociationService {
                 $withheld[$identity] = self::add($withheld[$identity], $held);
             } elseif (isset($due[$identity])) {
                 $due[$identity] = self::add($due[$identity], $tax);
+                if (isset($ownBase[$identity])) {
+                    $base = $line['baseMinor'] ?? null;
+                    $rate = $line['rateBps'] ?? null;
+                    if (is_int($base) && $base >= 0) {
+                        $ownBase[$identity] = self::add($ownBase[$identity], $base);
+                    } else {
+                        $ownBaseKnown[$identity] = false;
+                    }
+                    if (is_int($rate) && $rate >= 0) {
+                        $ownRates[$identity][$rate] = true;
+                    } else {
+                        $ownRates[$identity]['unknown'] = true;
+                    }
+                }
             }
             // IBS and CBS are never promoted from invoice-line taxes (independent legal assessment).
         }
@@ -192,7 +212,14 @@ final class TaxAssociationService {
         foreach (self::DPS_WITHHELD_FIELDS as $identity => $field) {
             $dps[$field] = $withheld[$identity];
         }
-        return ['date' => $date, 'dueMinor' => $due, 'withheldMinor' => $withheld,
+        $own = [];
+        foreach ($ownBase as $identity => $base) {
+            $rates = array_keys($ownRates[$identity]);
+            $own[$identity] = ['minor' => $due[$identity],
+                'baseMinor' => $due[$identity] > 0 && $ownBaseKnown[$identity] ? $base : null,
+                'rateBps' => $due[$identity] > 0 && count($rates) === 1 && is_int($rates[0]) ? $rates[0] : null];
+        }
+        return ['date' => $date, 'dueMinor' => $due, 'withheldMinor' => $withheld, 'pisCofinsDue' => $own,
             'iss' => ['withheld' => $issWithheld > 0, 'withheldMinor' => $issWithheld, 'dueMinor' => $issDue],
             'pisCofinsWithheldMinor' => ['pis' => $withheld['pis'], 'cofins' => $withheld['cofins']],
             'dps' => $dps];
@@ -209,9 +236,10 @@ final class TaxAssociationService {
     /**
      * fiscalAmounts() of a core sales invoice. Needs FinanceApi::taxRules() to resolve each line's
      * taxRuleId to its code; until the core offers it this fails closed with tax_rules_unavailable.
-     * A line without a tax rule carries no tax and is skipped; one with tax or withheld amounts but
-     * no single rule (the core stores a null taxRuleId for multi-component tax lines) cannot be
-     * classified and fails with tax_line_unresolvable.
+     * A line without a tax rule carries no tax and is skipped; a multi-component line (null taxRuleId)
+     * is classified per component when the core exposes taxComponents (componentTaxLines()); one with
+     * tax or withheld amounts but neither a single rule nor resolvable components (an older core, or
+     * recorded historical withholdings) fails with tax_line_unresolvable.
      * @return array<string,mixed>
      */
     public function documentFiscalAmounts(int $spaceId, int $companyId, int $documentId, string $date): array {
@@ -220,9 +248,10 @@ final class TaxAssociationService {
             throw new DomainException('tax_rules_unavailable');
         }
         $codes = array_column($rules, 'code', 'id');
+        $rates = array_column($rules, 'rateBps', 'id');
         $document = $this->finance->documents($spaceId, DraftService::MODULE, [$documentId], 'invoice')['documents'][0]
             ?? throw new DomainException('document_not_found');
-        return $this->fiscalAmounts($spaceId, $companyId, $date, self::documentTaxLines($document['lines'], $codes))
+        return $this->fiscalAmounts($spaceId, $companyId, $date, self::documentTaxLines($document['lines'], $codes, $rates))
             + ['inclusiveByRuleId' => self::inclusiveMap($rules)];
     }
 
@@ -253,13 +282,19 @@ final class TaxAssociationService {
     /**
      * Core document lines to fiscalAmounts() lines, each taxRuleId resolved through $codes (id => code).
      * @param list<array<string,mixed>> $documentLines
-     * @param array<int,string> $codes
-     * @return list<array{taxCode:string,taxMinor:int,withheldMinor:int}>
+     * @param array<int,string> $codes @param array<int,int> $rates id => rateBps
+     * @return list<array{taxCode:string,taxMinor:int,withheldMinor:int,baseMinor:int,rateBps?:int}>
      */
-    private static function documentTaxLines(array $documentLines, array $codes): array {
+    private static function documentTaxLines(array $documentLines, array $codes, array $rates = []): array {
         $lines = [];
         foreach ($documentLines as $line) {
             if ($line['taxRuleId'] === null) {
+                $components = array_key_exists('taxComponents', $line) && is_array($line['taxComponents'])
+                    ? $line['taxComponents'] : [];
+                if ($components !== []) {
+                    array_push($lines, ...self::componentTaxLines($line, $components, $codes));
+                    continue;
+                }
                 if ((int)$line['taxMinor'] !== 0 || (int)$line['withheldMinor'] !== 0) {
                     throw new DomainException('tax_line_unresolvable');
                 }
@@ -267,9 +302,65 @@ final class TaxAssociationService {
             }
             $code = $codes[$line['taxRuleId']] ?? throw new DomainException('tax_not_found');
             $lines[] = ['taxCode' => (string)$code, 'taxMinor' => (int)$line['taxMinor'],
-                'withheldMinor' => (int)$line['withheldMinor']];
+                'withheldMinor' => (int)$line['withheldMinor'], 'baseMinor' => (int)$line['baseMinor']]
+                + (isset($rates[$line['taxRuleId']]) ? ['rateBps' => (int)$rates[$line['taxRuleId']]] : []);
         }
         return $lines;
+    }
+
+    /**
+     * fiscalAmounts() lines of ONE multi-component core line (FinanceApi::documents() taxComponents, core
+     * multi-component contract v1): one line per component, its core rule id resolved through $codes and
+     * its own tax/withheld amount, taxable base and snapshot rate. Fails closed with tax_line_unresolvable
+     * when a component names no core rule (recorded historical withholdings are source evidence, never a
+     * core rule) or is malformed, or when the components do not add up to the line's stored amounts.
+     * @param array<string,mixed> $line @param list<mixed> $components @param array<int,string> $codes
+     * @return list<array{taxCode:string,taxMinor:int,withheldMinor:int,baseMinor:int,rateBps:int}>
+     */
+    private static function componentTaxLines(array $line, array $components, array $codes): array {
+        $lines = [];
+        $tax = 0;
+        $held = 0;
+        foreach ($components as $component) {
+            if (!is_array($component) || !is_int($component['taxRuleId'] ?? null)
+                || (array_key_exists('recorded', $component) && $component['recorded'] !== false)
+                || !is_int($component['taxMinor'] ?? null) || !is_int($component['withheldMinor'] ?? null)
+                || !is_int($component['baseMinor'] ?? null) || !is_int($component['rateBps'] ?? null)
+                || $component['taxMinor'] < 0 || $component['withheldMinor'] < 0) {
+                throw new DomainException('tax_line_unresolvable');
+            }
+            $code = $codes[$component['taxRuleId']] ?? throw new DomainException('tax_not_found');
+            $tax = self::add($tax, $component['taxMinor']);
+            $held = self::add($held, $component['withheldMinor']);
+            $lines[] = ['taxCode' => (string)$code, 'taxMinor' => $component['taxMinor'],
+                'withheldMinor' => $component['withheldMinor'], 'baseMinor' => $component['baseMinor'],
+                'rateBps' => $component['rateBps']];
+        }
+        if ($tax !== (int)$line['taxMinor'] || $held !== (int)$line['withheldMinor']) {
+            throw new DomainException('tax_line_unresolvable');
+        }
+        return $lines;
+    }
+
+    /**
+     * Inclusive tax of a core line counted back into the service value: the line tax of a single
+     * inclusive rule, or the inclusive non-withholding components of a multi-component line.
+     * @param array<string,mixed> $line @param array<int,bool> $inclusive rule id => inclusive
+     */
+    public static function lineInclusiveTaxMinor(array $line, array $inclusive): int {
+        if ($line['taxRuleId'] !== null) {
+            return ($inclusive[(int)$line['taxRuleId']] ?? false) === true ? (int)$line['taxMinor'] : 0;
+        }
+        $sum = 0;
+        $components = array_key_exists('taxComponents', $line) && is_array($line['taxComponents'])
+            ? $line['taxComponents'] : [];
+        foreach ($components as $component) {
+            if (is_array($component) && ($component['inclusive'] ?? false) === true
+                && ($component['kind'] ?? null) !== 'withholding' && is_int($component['taxMinor'] ?? null)) {
+                $sum = self::add($sum, $component['taxMinor']);
+            }
+        }
+        return $sum;
     }
 
     /**

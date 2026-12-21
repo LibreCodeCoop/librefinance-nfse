@@ -43,17 +43,24 @@ There is no UI for it.
 | `facts` | Explicit preview facts below. Nothing is inferred. |
 
 `facts`: `nationalTaxCode` (6 digits), optional `municipalTaxCode` (omitted from
-the DPS when absent), `nbs` (9 digits, checked against the library catalog),
+the DPS when absent and the profile has no default; `""` means none), `nbs` (9 digits, checked against the library catalog),
 `issWithholding` (1-3; only when the profile has no retention type), `issRate` (required unless the profile is not a Simples
-optant, then ignored), optional `approximateTaxes{federal,state,municipal}`
+optant, then ignored). `nationalTaxCode`, `municipalTaxCode`, `nbs` and `issRate` that are
+absent (or `null`) take the issuer profile defaults (`defaultNationalTaxCode`,
+`defaultMunicipalTaxCode`, `defaultNbs`, `defaultIssRate`, schema 5) and are validated the same
+way (`national_tax_code_missing_or_invalid`, `municipal_tax_code_invalid`, `nbs_missing_or_invalid`,
+`iss_rate_missing_or_invalid`); a value in the facts always wins. Further facts: optional `approximateTaxes{federal,state,municipal}`
 (all three or none; the library rejects omission where the regime requires
 them; when omitted or `null`, the company's approximate tax source is used, see
 [APPROXIMATE-TAXES.md](APPROXIMATE-TAXES.md)), `ibsCbs{indFinal,operationIndicator,recipientIndicator,cst,classification}`
+(`recipientIndicator` = `indDest`: `0` or `1` per `TSRTCIndDest`; `1` needs the `dest` group,
+which is not built, and is refused with `ibscbs_ind_dest_unsupported`)
 and `recipient{document,name,address{municipalityCode,postalCode,street,number,complement,district}}`,
-optional `federalWithheld{irrf,csll,cp}` (decimal strings such as `"1.50"`; fill
-`vRetIRRF`, `vRetCSLL`, `vRetCP`; `federal_withheld_invalid` otherwise; CP together with
-IRRF or CSLL is refused with `federal_withheld_cp_combination_unsupported` because the pinned
-library writes `vRetCP` out of the XSD order). The `subst` group
+optional `federalWithheld{irrf,csll,cp,pis,cofins}` (decimal strings such as `"1.50"`,
+`federal_withheld_invalid` otherwise) and optional
+`pisCofinsOwn{base,pisRate,pis,cofinsRate,cofins}` (own-assessment PIS/COFINS; rates as
+`TSDec2V2`, e.g. `"0.65"`; an amount needs the base and its rate: `piscofins_own_invalid`).
+The `subst` group
 of a substitution DPS is never a request fact: it is built only for a draft registered as a
 substitution of an invoice's NFS-e ([EMIT-FROM-INVOICE.md](EMIT-FROM-INVOICE.md)).
 Issuer regime, special regime, ISSQN taxation, registration, municipality and
@@ -69,15 +76,38 @@ take precedence, as in akaunting-nfse where they have no per-invoice decision:
   profile has no retention type (revisions before schema 4).
 - `cPaisResult` (tribISSQN 3), `tpImunidade` (tribISSQN 2) and `exigSusp{tpSusp,nProcesso}`
   (tribISSQN 1) from the profile.
-- `piscofins/CST` alone, when the profile CST is a valid `TSTipoCST` code other than `00`
-  (akaunting-nfse `InvoiceFederalPayloadResolver` omits empty and `0`). `tpRetPisCofins` is
-  never sent: the profile accepts only `0` and `2`, which Akaunting omits too, and the
-  `piscofins` group is never emitted without a CST. PIS/COFINS base, rates and amounts are
-  not modelled and not sent.
+- `tribFed` (akaunting-nfse `InvoiceFederalPayloadResolver` / `FederalTaxPayloadFacts`, NT 007/2026):
+  - `piscofins/CST` when the profile CST is a valid `TSTipoCST` code other than `00`
+    (Akaunting omits empty and `0`).
+  - `vBCPisCofins`, `pAliqPis`, `vPis`, `pAliqCofins`, `vCofins` from `pisCofinsOwn` (own
+    assessment only, as the XSD documents them: "apuração própria").
+  - `tpRetPisCofins`: the `TSTipoRetPISCofins` code matching the PIS, COFINS and CSLL actually
+    withheld (`federalWithheld`). The enumeration and its meaning are identical in the pinned
+    1.01 (`tiposSimples_v1.01.xsd` lines 1231–1260) and 1.02 (`tiposSimples_v1.02.xsd` lines
+    1264–1293) bundles: 0 none withheld, 1 PIS/COFINS withheld, 2 PIS/COFINS not withheld,
+    3 PIS/COFINS/CSLL withheld, 4 PIS/COFINS withheld and CSLL not, 5 PIS only, 6 COFINS only,
+    7 COFINS/CSLL, 8 CSLL only, 9 PIS/CSLL. Withheld set → code: PIS+COFINS+CSLL `3`;
+    PIS+COFINS `4` (`1` when the profile's `pisCofinsRetentionType` is `1`); PIS `5`; COFINS `6`;
+    COFINS+CSLL `7`; CSLL `8`; PIS+CSLL `9`; nothing withheld: not sent (Akaunting omits `0`/`2`).
+    The profile value is the company default; unlike Akaunting (which refuses an invoice whose
+    withholding differs from its company setting), the code always follows the invoice, so an
+    invoice that also withholds CSLL goes out with `3` on a company set to `4`.
+  - `vRetCSLL` = withheld PIS + COFINS + CSLL (NT 007/2026: the total selected by
+    `tpRetPisCofins`, as akaunting-nfse `FederalSocialRetentionCalculator`), `vRetIRRF` = IRRF,
+    `vRetCP` = CP.
+  - A withholding or own assessment without a profile CST is refused with
+    `piscofins_cst_required` (the `piscofins` group requires `CST`). CP together with any other
+    federal withholding is refused with `federal_withheld_cp_combination_unsupported`: the pinned
+    nfse-php (ac71d83) writes `vRetCP` after `vRetIRRF`/`vRetCSLL`, against the XSD sequence
+    (`vRetCP`, `vRetIRRF`, `vRetCSLL`).
 - IBS/CBS: when the profile enables it, `indFinal`, `cIndOp`, `indDest`, `CST` and
   `cClassTrib` come from the profile (`finNFSe` 0); request `ibsCbs` keys may repeat them
   but a differing one is refused with `ibscbs_profile_conflict`. When it is disabled, the
   request `ibsCbs` facts are required as before.
+- Taker address guard (akaunting-nfse `TakerAddressReadiness`): when the effective `cIndOp`
+  (profile or facts) is `100301`, the taker address must carry the IBGE municipality, CEP,
+  street, number and district; otherwise `recipient_address_required_for_ibscbs` (SEFIN would
+  refuse it with E0234).
 
 UF, municipality name, establishment confirmation and emission policy are stored only: the
 pinned nfse-php has no DPS field for them (the DPS carries `cLocEmi`, the IBGE code).

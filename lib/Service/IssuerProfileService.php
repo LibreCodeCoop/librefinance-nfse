@@ -28,8 +28,10 @@ final class IssuerProfileService {
      * 3: adds the fiscal environment and the DPS series to the revisioned facts.
      * 4: adds the per-company fiscal settings of the akaunting-nfse company profile (provider
      *    contact and establishment, ISSQN details, emission policy, PIS/COFINS, IBS/CBS).
+     * 5: adds the default service classification of the company (cTribNac, cTribMun, NBS, ISS rate),
+     *    used when a draft's facts omit them (akaunting-nfse item fiscal profile defaults).
      */
-    public const SCHEMA_VERSION = 4;
+    public const SCHEMA_VERSION = 5;
     /** SEFIN environments: produção restrita (tpAmb 2) and produção (tpAmb 1). */
     public const ENVIRONMENTS = ['restricted', 'production'];
     public const DEFAULT_ENVIRONMENT = 'restricted';
@@ -56,10 +58,19 @@ final class IssuerProfileService {
         '49', '50', '51', '52', '53', '54', '55', '56', '60', '61', '62', '63', '64', '65', '66', '67',
         '70', '71', '72', '73', '74', '75', '98', '99'];
     /**
-     * tpRetPisCofins values accepted until the PIS/COFINS base, rates and withheld amounts are
-     * modelled: only the ones akaunting-nfse never sends (0 and 2 = not withheld). None is sent.
+     * TSTipoRetPISCofins of the pinned DPS XSDs; the enumeration and its meaning are identical in
+     * 1.01 (tiposSimples_v1.01.xsd, TSTipoRetPISCofins) and 1.02 (tiposSimples_v1.02.xsd):
+     * 0 PIS/COFINS/CSLL not withheld; 1 PIS/COFINS withheld; 2 PIS/COFINS not withheld;
+     * 3 PIS/COFINS/CSLL withheld; 4 PIS/COFINS withheld, CSLL not; 5 PIS withheld, COFINS/CSLL not;
+     * 6 COFINS withheld, PIS/CSLL not; 7 PIS not withheld, COFINS/CSLL withheld;
+     * 8 PIS/COFINS not withheld, CSLL withheld; 9 COFINS not withheld, PIS/CSLL withheld.
+     * The company value is the default: the DPS carries the code matching the draft's actual
+     * withholding (DpsPreparationService::pisCofinsRetentionCode()).
      */
-    public const PISCOFINS_RETENTION_TYPES = ['0', '2'];
+    public const PISCOFINS_RETENTION_TYPES = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    /** Schema 5 settings (default service classification); a schema 4 revision reads them as null. */
+    public const FISCAL_FIELDS_V5 = ['defaultNationalTaxCode', 'defaultMunicipalTaxCode', 'defaultNbs',
+        'defaultIssRate'];
     /** Akaunting's provider phone rule (SettingsController::updateFiscal). */
     private const PHONE = '/^[+()0-9 .-]{1,25}$/D';
     /**
@@ -76,6 +87,8 @@ final class IssuerProfileService {
         'ibsCbsIndFinal' => 'ibscbs_ind_final', 'ibsCbsOperationIndicator' => 'ibscbs_op_indicator',
         'ibsCbsIndDest' => 'ibscbs_ind_dest', 'ibsCbsCst' => 'ibscbs_cst',
         'ibsCbsClassification' => 'ibscbs_class_trib',
+        'defaultNationalTaxCode' => 'default_ctrib_nac', 'defaultMunicipalTaxCode' => 'default_ctrib_mun',
+        'defaultNbs' => 'default_nbs', 'defaultIssRate' => 'default_iss_rate',
     ];
     /** Schema 4 boolean settings (JSON true/false only): request key => column. */
     public const FISCAL_FLAGS = ['ibsCbsEnabled' => 'ibscbs_enabled',
@@ -91,6 +104,8 @@ final class IssuerProfileService {
         'ibsCbsOperationIndicator' => 'ibscbs_operation_indicator', 'ibsCbsIndDest' => 'ibscbs_ind_dest',
         'ibsCbsCst' => 'ibscbs_cst', 'ibsCbsClassification' => 'ibscbs_classification',
         'ibsCbsEnabled' => 'ibscbs_enabled', 'providerEstablishmentConfirmed' => 'establishment_confirmation',
+        'defaultNationalTaxCode' => 'default_national_tax_code', 'defaultMunicipalTaxCode' => 'default_municipal_tax_code',
+        'defaultNbs' => 'default_nbs', 'defaultIssRate' => 'default_iss_rate',
     ];
     /** IBGE code of each UF: the first two digits of the codes of its municipalities. */
     public const UF_IBGE_PREFIXES = ['RO' => '11', 'AC' => '12', 'AM' => '13', 'RR' => '14', 'PA' => '15',
@@ -302,10 +317,17 @@ final class IssuerProfileService {
         }
         if ($schemaVersion >= 4) {
             foreach (array_keys(self::FISCAL_FIELDS) as $key) {
-                $values[] = $f['fiscal'][$key];
+                if (!in_array($key, self::FISCAL_FIELDS_V5, true)) {
+                    $values[] = $f['fiscal'][$key];
+                }
             }
             foreach (array_keys(self::FISCAL_FLAGS) as $key) {
                 $values[] = (bool)$f['fiscal'][$key];
+            }
+        }
+        if ($schemaVersion >= 5) {
+            foreach (self::FISCAL_FIELDS_V5 as $key) {
+                $values[] = $f['fiscal'][$key];
             }
         }
         return hash('sha256', json_encode($values, JSON_THROW_ON_ERROR));
@@ -320,6 +342,13 @@ final class IssuerProfileService {
         if ($schemaVersion < 3 && ($f['environment'] !== self::DEFAULT_ENVIRONMENT
             || $f['series'] !== self::DEFAULT_DPS_SERIES)) {
             return false;
+        }
+        if ($schemaVersion < 5) {
+            foreach (self::FISCAL_FIELDS_V5 as $key) {
+                if ($f['fiscal'][$key] !== null) {
+                    return false;
+                }
+            }
         }
         return $schemaVersion >= 4 || $f['fiscal'] === self::rowFiscal([]);
     }
@@ -407,16 +436,23 @@ final class IssuerProfileService {
             'issqnSuspensionType' => static fn(string $v): bool => in_array($v, self::ISSQN_SUSPENSION_TYPES, true),
             'issqnSuspensionProcess' => static fn(string $v): bool => preg_match('/^[0-9]{30}$/D', $v) === 1,
             'emissionPolicy' => static fn(string $v): bool => in_array($v, self::EMISSION_POLICIES, true),
-            // Akaunting accepts any digits; here the CST must be a TSTipoCST code of the pinned XSDs
-            // and the retention type one that is never sent (base, rates and amounts are not modelled).
+            // Akaunting accepts any digits; here the CST must be a TSTipoCST code and the retention
+            // type a TSTipoRetPISCofins code of the pinned XSDs.
             'pisCofinsCst' => static fn(string $v): bool => in_array($v, self::PISCOFINS_CSTS, true),
             'pisCofinsRetentionType' => static fn(string $v): bool
                 => in_array($v, self::PISCOFINS_RETENTION_TYPES, true),
             'ibsCbsIndFinal' => static fn(string $v): bool => in_array($v, ['0', '1'], true),
             'ibsCbsOperationIndicator' => static fn(string $v): bool => preg_match('/^[0-9]{6}$/D', $v) === 1,
+            // TSRTCIndDest of both XSDs: 0 or 1 (1 is refused below: the dest group is not built).
             'ibsCbsIndDest' => static fn(string $v): bool => in_array($v, ['0', '1'], true),
             'ibsCbsCst' => static fn(string $v): bool => preg_match('/^[0-9]{3}$/D', $v) === 1,
             'ibsCbsClassification' => static fn(string $v): bool => preg_match('/^[0-9]{6}$/D', $v) === 1,
+            // Default service classification, validated like the draft facts (DpsPreparationService).
+            'defaultNationalTaxCode' => static fn(string $v): bool => preg_match('/^[0-9]{6}$/D', $v) === 1,
+            'defaultMunicipalTaxCode' => static fn(string $v): bool => preg_match('/^[0-9A-Za-z.]{1,3}$/D', $v) === 1,
+            'defaultNbs' => static fn(string $v): bool => preg_match('/^[0-9]{9}$/D', $v) === 1,
+            'defaultIssRate' => static fn(string $v): bool
+                => preg_match('/^(?:0|[1-9][0-9]?)(?:\.[0-9]{2})?$/D', $v) === 1,
         ];
         foreach ($checks as $key => $valid) {
             if ($f[$key] !== null && !$valid($f[$key])) {
@@ -489,6 +525,10 @@ final class IssuerProfileService {
                 if ($f[$key] === null) {
                     $codes[] = $stem . '_missing';
                 }
+            }
+            if ($f['ibsCbsIndDest'] === '1') {
+                // indDest 1 needs the dest group (another recipient), which is not built.
+                $codes[] = 'ibscbs_ind_dest_unsupported';
             }
         }
         return $codes;

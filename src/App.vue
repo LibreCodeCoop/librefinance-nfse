@@ -81,7 +81,14 @@ async function create(){
 // Schema 4 company settings (ported from the akaunting-nfse company profile); '' = not configured.
 const fiscalStrings=['uf','municipalityName','providerPhone','providerEmail','issRetentionType','issqnImmunityType',
   'issqnResultCountry','issqnSuspensionType','issqnSuspensionProcess','emissionPolicy','pisCofinsCst',
-  'pisCofinsRetentionType','ibsCbsIndFinal','ibsCbsOperationIndicator','ibsCbsIndDest','ibsCbsCst','ibsCbsClassification']
+  'pisCofinsRetentionType','ibsCbsIndFinal','ibsCbsOperationIndicator','ibsCbsIndDest','ibsCbsCst','ibsCbsClassification',
+  // Schema 5: default service classification used when a draft's facts omit it.
+  'defaultNationalTaxCode','defaultMunicipalTaxCode','defaultNbs','defaultIssRate']
+// TSTipoRetPISCofins (identical in the DPS XSDs 1.01 and 1.02).
+const pisCofinsRetentionLabels={0:'0 · PIS/COFINS/CSLL não retidos',1:'1 · PIS/COFINS retidos',2:'2 · PIS/COFINS não retidos',
+  3:'3 · PIS/COFINS/CSLL retidos',4:'4 · PIS/COFINS retidos, CSLL não retido',5:'5 · PIS retido, COFINS/CSLL não retidos',
+  6:'6 · COFINS retido, PIS/CSLL não retidos',7:'7 · PIS não retido, COFINS/CSLL retidos',
+  8:'8 · PIS/COFINS não retidos, CSLL retido',9:'9 · COFINS não retido, PIS/CSLL retidos'}
 const emptyProfile=()=>({simplesOption:'',simplesApuration:'',specialRegime:'',issqnTaxation:'',
   serviceCode:'',municipalityCode:'',municipalRegistration:'',credentialRef:'',environment:'restricted',dpsSeries:'00001',
   ...Object.fromEntries(fiscalStrings.map(k=>[k,''])),emissionPolicy:'manual',
@@ -647,9 +654,17 @@ onMounted(load)
           <button type="button" @click="searchServices">Buscar</button>
           <ul v-if="serviceResults.length"><li v-for="it in serviceResults" :key="it.code">
             <button type="button" @click="pf.serviceCode=it.profileCode">Usar {{it.profileCode}}</button> {{it.description}}</li></ul>
-          <p v-if="nationalResults.length">Códigos de tributação nacional (cTribNac, informados por rascunho):</p>
-          <ul v-if="nationalResults.length"><li v-for="it in nationalResults" :key="it.code">{{it.code}} · {{it.description}}</li></ul>
+          <p v-if="nationalResults.length">Códigos de tributação nacional (cTribNac):</p>
+          <ul v-if="nationalResults.length"><li v-for="it in nationalResults" :key="it.code">
+            <button type="button" @click="pf.defaultNationalTaxCode=it.code">Usar como padrão</button> {{it.code}} · {{it.description}}</li></ul>
         </div>
+        </fieldset>
+        <fieldset class="lfn-group" data-test="profile-service-defaults"><legend>Classificação padrão do serviço</legend>
+        <label>Código de tributação nacional padrão (cTribNac, 6 dígitos, opcional)<input v-model.trim="pf.defaultNationalTaxCode" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="ex.: 010101" data-test="profile-default-ctribnac"></label>
+        <label>Código de tributação municipal padrão (cTribMun, até 3 caracteres, opcional)<input v-model.trim="pf.defaultMunicipalTaxCode" maxlength="3" pattern="[0-9A-Za-z.]{1,3}" placeholder="ex.: 001" data-test="profile-default-ctribmun"></label>
+        <label>NBS padrão (9 dígitos, opcional)<input v-model.trim="pf.defaultNbs" inputmode="numeric" maxlength="9" pattern="[0-9]{9}" placeholder="ex.: 115022000" data-test="profile-default-nbs"></label>
+        <label>Alíquota do ISS padrão (%, opcional; só para Simples Nacional)<input v-model.trim="pf.defaultIssRate" inputmode="decimal" maxlength="5" pattern="(0|[1-9][0-9]?)(\.[0-9]{2})?" placeholder="ex.: 2.00" data-test="profile-default-iss-rate"></label>
+        <p class="lfn-hint">Usados quando os fatos do rascunho ou da fatura não informam o código; um valor informado no rascunho prevalece.</p>
         </fieldset>
         <fieldset class="lfn-group"><legend>Política de emissão</legend>
         <label>Política de emissão fiscal da fatura<select v-model="pf.emissionPolicy" data-test="profile-emission-policy">
@@ -659,10 +674,10 @@ onMounted(load)
         </fieldset>
         <fieldset class="lfn-group"><legend>Federal (PIS/COFINS)</legend>
         <label>Situação tributária PIS/COFINS (CST, opcional)<input v-model.trim="pf.pisCofinsCst" inputmode="numeric" maxlength="2" pattern="[0-9]{1,2}" placeholder="ex.: 01"></label>
-        <label>Tipo de retenção PIS/COFINS (opcional)<select v-model="pf.pisCofinsRetentionType">
+        <label>Tipo de retenção PIS/COFINS (padrão, opcional)<select v-model="pf.pisCofinsRetentionType" data-test="profile-piscofins-retention">
           <option value="">Não informado</option>
-          <option value="0">0 · PIS/COFINS/CSLL não retidos</option><option value="2">2 · PIS/COFINS não retidos</option></select></label>
-        <p class="lfn-hint">PIS/COFINS retido ainda não é suportado: a retenção não é enviada na DPS.</p>
+          <option v-for="(label,code) in pisCofinsRetentionLabels" :key="code" :value="code">{{label}}</option></select></label>
+        <p class="lfn-hint">A DPS leva o tipo de retenção (tpRetPisCofins) que corresponde ao PIS, COFINS e CSLL efetivamente retidos na fatura; o valor retido vai em vRetCSLL (NT 007/2026). Retenção de PIS/COFINS exige o CST.</p>
         </fieldset>
         <fieldset class="lfn-group" data-test="profile-ibscbs"><legend>IBS/CBS</legend>
         <label class="lfn-check"><input type="checkbox" v-model="pf.ibsCbsEnabled" data-test="profile-ibscbs-enabled"> Informar IBS/CBS a partir do perfil</label>
@@ -671,7 +686,8 @@ onMounted(load)
             <option value="">Não informado</option><option value="0">0 · Não</option><option value="1">1 · Sim</option></select></label>
           <label>Indicador da operação (cIndOp, 6 dígitos)<input v-model.trim="pf.ibsCbsOperationIndicator" required inputmode="numeric" maxlength="6" pattern="[0-9]{6}"></label>
           <label>Destinatário (indDest)<select v-model="pf.ibsCbsIndDest" required>
-            <option value="" disabled>Selecione</option><option value="0">0 · O próprio tomador</option><option value="1">1 · Outro destinatário</option></select></label>
+            <option value="" disabled>Selecione</option><option value="0">0 · O próprio tomador</option></select></label>
+          <p class="lfn-hint">Destinatário diferente do tomador (indDest 1) ainda não é suportado. Com cIndOp 100301 o endereço completo do tomador é obrigatório.</p>
           <label>CST IBS/CBS (3 dígitos)<input v-model.trim="pf.ibsCbsCst" required inputmode="numeric" maxlength="3" pattern="[0-9]{3}"></label>
           <label>Classificação tributária (cClassTrib, 6 dígitos)<input v-model.trim="pf.ibsCbsClassification" required inputmode="numeric" maxlength="6" pattern="[0-9]{6}"></label>
         </template>
@@ -704,6 +720,7 @@ onMounted(load)
         <dt>Retenção do ISSQN</dt><dd>{{pf.issRetentionType||'—'}}</dd>
         <dt>Imunidade / país do resultado / suspensão</dt><dd>{{pf.issqnImmunityType||'—'}} · {{pf.issqnResultCountry||'—'}} · {{pf.issqnSuspensionType||'—'}}</dd>
         <dt>Política de emissão</dt><dd>{{pf.emissionPolicy==='emit_on_send'?'emitir ao enviar':'manual'}}</dd>
+        <dt>Classificação padrão (cTribNac / cTribMun / NBS / ISS)</dt><dd>{{pf.defaultNationalTaxCode||'—'}} · {{pf.defaultMunicipalTaxCode||'—'}} · {{pf.defaultNbs||'—'}} · {{pf.defaultIssRate||'—'}}</dd>
         <dt>PIS/COFINS (CST / retenção)</dt><dd>{{pf.pisCofinsCst||'—'}} · {{pf.pisCofinsRetentionType||'—'}}</dd>
         <dt>IBS/CBS</dt><dd>{{pf.ibsCbsEnabled?[pf.ibsCbsOperationIndicator,pf.ibsCbsIndDest,pf.ibsCbsCst,pf.ibsCbsClassification].join(' · '):'desativado'}}</dd>
       </dl>

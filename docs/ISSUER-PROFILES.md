@@ -62,12 +62,12 @@ refused with `<stem>_invalid` (422); non-string values (or non-boolean flags) ar
 | `issqnSuspensionType` | `issqn_suspension_type` | `1`,`2`; only for tribISSQN 1 | `exigSusp/tpSusp` |
 | `issqnSuspensionProcess` | `issqn_suspension_process` | 30 digits; required with a suspension type (and a type is required with it); only for tribISSQN 1 | `exigSusp/nProcesso` |
 | `emissionPolicy` | `emission_policy` | `manual` (default) or `emit_on_send` | stored only (emit-on-send behaviour is a later slice) |
-| `pisCofinsCst` | `piscofins_cst` | a code of the XSD `TSTipoCST` list after left-padding to 2 digits (00-09, 49-56, 60-67, 70-75, 98, 99), stored padded (Akaunting: any digits) | `piscofins/CST` (alone) unless empty or `00` |
-| `pisCofinsRetentionType` | `piscofins_retention` | `0` or `2` only until the PIS/COFINS base, rates and withheld amounts are modelled (Akaunting: any digits) | never sent (Akaunting omits `0` and `2` too) |
+| `pisCofinsCst` | `piscofins_cst` | a code of the XSD `TSTipoCST` list after left-padding to 2 digits (00-09, 49-56, 60-67, 70-75, 98, 99), stored padded (Akaunting: any digits) | `piscofins/CST` unless empty or `00`; required for any PIS/COFINS/CSLL withholding or own assessment (`piscofins_cst_required` at preparation) |
+| `pisCofinsRetentionType` | `piscofins_retention` | a `TSTipoRetPISCofins` code `0`-`9` (identical in the DPS XSDs 1.01 and 1.02) | company default: the DPS carries the code matching the withheld PIS/COFINS/CSLL; `1` vs `4` is taken from it for PIS+COFINS without CSLL ([DPS-PREPARATION.md](DPS-PREPARATION.md)) |
 | `ibsCbsEnabled` | `ibscbs_enabled` | boolean | selects the source of IBS/CBS |
 | `ibsCbsIndFinal` | `ibscbs_ind_final` | `0`,`1`, optional (as in Akaunting) | `IBSCBS/indFinal` |
 | `ibsCbsOperationIndicator` | `ibscbs_op_indicator` | 6 digits, required when enabled | `IBSCBS/cIndOp` |
-| `ibsCbsIndDest` | `ibscbs_ind_dest` | `0`,`1`, required when enabled | `indDest` |
+| `ibsCbsIndDest` | `ibscbs_ind_dest` | `0`,`1` (`TSRTCIndDest`), required when enabled; `1` (another recipient: `dest` group, not built) is refused with `ibscbs_ind_dest_unsupported` (save and readiness) | `indDest` |
 | `ibsCbsCst` | `ibscbs_cst` | 3 digits, required when enabled | IBS/CBS `CST` |
 | `ibsCbsClassification` | `ibscbs_class_trib` | 6 digits, required when enabled | `cClassTrib` |
 
@@ -92,6 +92,24 @@ confirmation keeps its original author (`confirmedBy`, the Nextcloud uid) and ti
 
 The special-regime combination rule (`special_regime_requires_none`) is still reported by
 readiness instead of being refused at save (Akaunting refuses it at save).
+
+## Default service classification (schema 5, since 0.14.0)
+
+Like the akaunting-nfse item fiscal profile defaults, the company may store the service
+classification used when a draft's (or an invoice emission's) facts omit it. Same save rules
+as the schema 4 settings (absent/`null` inherits, `""` clears, `<stem>_invalid`), nullable
+columns added by `Version001400Date20261224120000`; schema 4 revisions read them as not set
+and keep their hash (an unchanged re-save replays them).
+
+| Request key | Column | Rule (same as the facts) | DPS |
+| --- | --- | --- | --- |
+| `defaultNationalTaxCode` | `default_ctrib_nac` | 6 digits | `cTribNac` when `facts.nationalTaxCode` is absent |
+| `defaultMunicipalTaxCode` | `default_ctrib_mun` | 1-3 of `[0-9A-Za-z.]` | `cTribMun` when `facts.municipalTaxCode` is absent |
+| `defaultNbs` | `default_nbs` | 9 digits | `cNBS` when `facts.nbs` is absent |
+| `defaultIssRate` | `default_iss_rate` | `0`-`99.99` (two decimals) | `pAliq` when `facts.issRate` is absent (only used for Simples optants) |
+
+Stem of each error: `default_national_tax_code`, `default_municipal_tax_code`, `default_nbs`,
+`default_iss_rate`.
 
 ## Lookups for the profile form (operator)
 - `GET /api/spaces/{spaceId}/lookups/ufs` → `{ufs:[{uf,name}],source}`: IBGE localities

@@ -27,8 +27,15 @@ use OCP\IDBConnection;
  * Approximate taxes (totTrib): explicit request facts are used as given; when the request omits
  * them, the company's approximate tax source governing the national service code, Simples option
  * and competence is used (ApproximateTaxSourceService); with neither, nothing is filled in.
- * Optional fact federalWithheld {irrf, csll, cp} fills vRetIRRF/vRetCSLL/vRetCP. A substitute DPS
- * (subst group) is only built for a draft registered as a substitution in lfn_invoice_nfse.
+ * Service classification: nationalTaxCode, municipalTaxCode, nbs and issRate come from the request
+ * facts; a fact that is absent (or null) takes the issuer profile default (schema 5), validated alike.
+ * Optional fact federalWithheld {irrf, csll, cp, pis, cofins} fills vRetIRRF, vRetCP and vRetCSLL, which
+ * carries the withheld PIS + COFINS + CSLL total (NT 007/2026, akaunting-nfse FederalSocialRetentionCalculator);
+ * any PIS/COFINS/CSLL withholding sends the piscofins group with the profile CST and the tpRetPisCofins
+ * code matching the withheld set. Optional fact pisCofinsOwn {base, pisRate, pis, cofinsRate, cofins}
+ * fills the own-assessment values (vBCPisCofins, pAliqPis, vPis, pAliqCofins, vCofins).
+ * With cIndOp 100301 the taker address must be complete (SEFIN E0234, akaunting-nfse TakerAddressReadiness).
+ * A substitute DPS (subst group) is only built for a draft registered as a substitution in lfn_invoice_nfse.
  */
 final class DpsPreparationService {
     /** environment => [tpAmb, schema release, earliest fiscal date for that release] */
@@ -295,6 +302,35 @@ final class DpsPreparationService {
         return is_string($v) ? trim($v) : '';
     }
 
+    /** TSDec15V2 amount written with two decimals (as the facts carry it). */
+    private const MONEY = '/^(?:0|[1-9][0-9]{0,12})\.[0-9]{2}$/D';
+    /** TSDec2V2 percentage (pAliqPis / pAliqCofins). */
+    private const RATE = '/^(?:0|0\.[0-9]{2}|[1-9][0-9]?(?:\.[0-9]{2})?)$/D';
+
+    private static function decimal(int $minor): string {
+        return intdiv($minor, 100) . '.' . str_pad((string)($minor % 100), 2, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * tpRetPisCofins for the taxes actually withheld (TSTipoRetPISCofins, identical in the DPS XSDs 1.01 and
+     * 1.02): 3 PIS/COFINS/CSLL; 4 PIS/COFINS without CSLL (1 when the company default is 1); 5 PIS only;
+     * 6 COFINS only; 7 COFINS/CSLL; 8 CSLL only; 9 PIS/CSLL. Nothing withheld: null (not sent, as
+     * akaunting-nfse omits 0 and 2). The company setting is a default, never a contradiction of the
+     * withheld amounts (akaunting-nfse refuses such a mismatch: NFSE-TAX-RETENTION-TYPE-CONFLICT).
+     */
+    public static function pisCofinsRetentionCode(bool $pis, bool $cofins, bool $csll, ?string $default): ?string {
+        return match ([$pis, $cofins, $csll]) {
+            [true, true, true] => '3',
+            [true, true, false] => $default === '1' ? '1' : '4',
+            [true, false, false] => '5',
+            [false, true, false] => '6',
+            [false, true, true] => '7',
+            [false, false, true] => '8',
+            [true, false, true] => '9',
+            default => null,
+        };
+    }
+
     /**
      * @param array<string,mixed> $draft @param array<string,mixed> $profile
      * @param array<string,mixed> $facts @param array{0:int,1:string,2:string}|null $env
@@ -303,15 +339,19 @@ final class DpsPreparationService {
     private function buildData(int $spaceId, int $companyId, array $draft, array $profile, array $facts, ?array $env,
         string $dpsNumber = ''): array {
         $codes = [];
-        $nationalCode = self::str($facts['nationalTaxCode'] ?? null);
+        // A fact that is absent or null takes the profile's default (akaunting-nfse item fiscal profile).
+        $classification = static fn(string $fact, string $default): string
+            => array_key_exists($fact, $facts) && $facts[$fact] !== null
+                ? self::str($facts[$fact]) : self::str($profile[$default] ?? null);
+        $nationalCode = $classification('nationalTaxCode', 'defaultNationalTaxCode');
         if (!preg_match('/^[0-9]{6}$/D', $nationalCode)) {
             $codes[] = 'national_tax_code_missing_or_invalid';
         }
-        $municipalCode = self::str($facts['municipalTaxCode'] ?? null);
+        $municipalCode = $classification('municipalTaxCode', 'defaultMunicipalTaxCode');
         if ($municipalCode !== '' && !preg_match('/^[0-9A-Za-z.]{1,3}$/D', $municipalCode)) {
             $codes[] = 'municipal_tax_code_invalid';
         }
-        $nbs = self::str($facts['nbs'] ?? null);
+        $nbs = $classification('nbs', 'defaultNbs');
         if (!preg_match('/^[0-9]{9}$/D', $nbs)) {
             $codes[] = 'nbs_missing_or_invalid';
         }
@@ -329,7 +369,7 @@ final class DpsPreparationService {
         if (!in_array($withholding, [1, 2, 3], true)) {
             $codes[] = 'iss_withholding_missing_or_invalid';
         }
-        $rate = self::str($facts['issRate'] ?? null);
+        $rate = $classification('issRate', 'defaultIssRate');
         if ($profile['simplesOption'] !== '1') {
             if (!preg_match('/^(?:0|[1-9][0-9]?)(?:\.[0-9]{2})?$/D', $rate)) {
                 $codes[] = 'iss_rate_missing_or_invalid';
@@ -342,7 +382,8 @@ final class DpsPreparationService {
         $indFinal = $ibs['indFinal'] ?? null;
         $indFinal = is_int($indFinal) && in_array($indFinal, [0, 1], true) ? $indFinal : null;
         $indDest = $ibs['recipientIndicator'] ?? null;
-        $indDest = is_int($indDest) && in_array($indDest, [0, 1, 2], true) ? $indDest : null;
+        // TSRTCIndDest of both XSDs: 0 or 1 (1 is refused below).
+        $indDest = is_int($indDest) && in_array($indDest, [0, 1], true) ? $indDest : null;
         $opCode = self::str($ibs['operationIndicator'] ?? null);
         $cst = self::str($ibs['cst'] ?? null);
         $class = self::str($ibs['classification'] ?? null);
@@ -369,6 +410,10 @@ final class DpsPreparationService {
             || !preg_match('/^[0-9]{3}$/D', $cst) || !preg_match('/^[0-9]{6}$/D', $class)) {
             // IBS/CBS not enabled in the profile: per-draft facts, as before schema 4.
             $codes[] = 'ibscbs_classification_missing_or_invalid';
+        }
+        if ($indDest === 1) {
+            // indDest 1 requires the dest group (a recipient other than the taker), which is not built.
+            $codes[] = 'ibscbs_ind_dest_unsupported';
         }
 
         $rec = is_array($facts['recipient'] ?? null) ? $facts['recipient'] : [];
@@ -417,6 +462,16 @@ final class DpsPreparationService {
                 $codes[] = 'recipient_address_incomplete_or_invalid';
             }
         }
+        if ($opCode === '100301') {
+            // akaunting-nfse TakerAddressReadiness: SEFIN refuses this operation (E0234) without the
+            // domestic taker address: IBGE municipality, CEP, street, number and district.
+            foreach (['municipalityCode', 'postalCode', 'street', 'number', 'district'] as $key) {
+                if ($addrInvalid || $addrParts[$key] === '') {
+                    $codes[] = 'recipient_address_required_for_ibscbs';
+                    break;
+                }
+            }
+        }
 
         $totals = [];
         if (($facts['approximateTaxes'] ?? null) !== null) {
@@ -443,9 +498,10 @@ final class DpsPreparationService {
         }
         $approximate += $totals;
 
-        // Withheld federal amounts (vRetIRRF, vRetCSLL, vRetCP), as the invoice emission derives them from
-        // the company's tax associations (akaunting-nfse FederalTaxFactAggregator); decimal strings, optional.
-        $withheldFed = ['irrf' => '', 'csll' => '', 'cp' => ''];
+        // Withheld federal amounts, as the invoice emission derives them from the company's tax associations
+        // (akaunting-nfse FederalTaxFactAggregator); decimal strings, optional. vRetCSLL carries the withheld
+        // PIS + COFINS + CSLL total (NT 007/2026; akaunting-nfse FederalSocialRetentionCalculator).
+        $withheldFed = ['irrf' => '', 'csll' => '', 'cp' => '', 'pis' => '', 'cofins' => ''];
         if (($facts['federalWithheld'] ?? null) !== null) {
             $given = $facts['federalWithheld'];
             if (!is_array($given) || array_diff(array_keys($given), array_keys($withheldFed)) !== []) {
@@ -453,17 +509,57 @@ final class DpsPreparationService {
             } else {
                 foreach ($withheldFed as $key => $_) {
                     $withheldFed[$key] = self::str($given[$key] ?? null);
-                    if ($withheldFed[$key] !== '' && !preg_match('/^(?:0|[1-9][0-9]{0,12})\.[0-9]{2}$/D', $withheldFed[$key])) {
+                    if ($withheldFed[$key] !== '' && !preg_match(self::MONEY, $withheldFed[$key])) {
                         $codes[] = 'federal_withheld_invalid';
                     }
                 }
-                $nonZero = static fn(string $v): bool => $v !== '' && preg_match('/^0\.00$/D', $v) !== 1;
-                if ($nonZero($withheldFed['cp']) && ($nonZero($withheldFed['irrf']) || $nonZero($withheldFed['csll']))) {
-                    // The pinned XmlBuilder writes vRetCP after vRetIRRF/vRetCSLL, against the XSD order
-                    // (vRetCP, vRetIRRF, vRetCSLL): refuse clearly instead of failing schema validation.
-                    $codes[] = 'federal_withheld_cp_combination_unsupported';
+            }
+        }
+        $cents = static fn(string $v): int => preg_match(self::MONEY, $v) === 1
+            ? (int)str_replace('.', '', $v) : 0;
+        $social = $cents($withheldFed['pis']) + $cents($withheldFed['cofins']) + $cents($withheldFed['csll']);
+        $socialTotal = $social > 0 ? self::decimal($social) : '';
+        $retentionCode = self::pisCofinsRetentionCode($cents($withheldFed['pis']) > 0,
+            $cents($withheldFed['cofins']) > 0, $cents($withheldFed['csll']) > 0,
+            isset($profile['pisCofinsRetentionType']) ? (string)$profile['pisCofinsRetentionType'] : null);
+        if ($cents($withheldFed['cp']) > 0 && ($cents($withheldFed['irrf']) > 0 || $social > 0)) {
+            // The pinned XmlBuilder writes vRetCP after vRetIRRF/vRetCSLL, against the XSD order
+            // (vRetCP, vRetIRRF, vRetCSLL): refuse clearly instead of failing schema validation.
+            $codes[] = 'federal_withheld_cp_combination_unsupported';
+        }
+
+        // PIS/COFINS of the provider's own assessment (akaunting-nfse FederalTaxPayloadFacts: due amounts with
+        // a proven common base and one observed rate each); decimal strings, optional.
+        $own = ['base' => '', 'pisRate' => '', 'pis' => '', 'cofinsRate' => '', 'cofins' => ''];
+        if (($facts['pisCofinsOwn'] ?? null) !== null) {
+            $given = $facts['pisCofinsOwn'];
+            if (!is_array($given) || array_diff(array_keys($given), array_keys($own)) !== []) {
+                $codes[] = 'piscofins_own_invalid';
+            } else {
+                foreach ($own as $key => $_) {
+                    $own[$key] = self::str($given[$key] ?? null);
+                    $pattern = str_ends_with($key, 'Rate') ? self::RATE : self::MONEY;
+                    if ($own[$key] !== '' && !preg_match($pattern, $own[$key])) {
+                        $codes[] = 'piscofins_own_invalid';
+                    }
+                }
+                if ((($own['pis'] !== '' || $own['cofins'] !== '') && $own['base'] === '')
+                    || ($own['pis'] !== '') !== ($own['pisRate'] !== '')
+                    || ($own['cofins'] !== '') !== ($own['cofinsRate'] !== '')) {
+                    // akaunting-nfse NFSE-TAX-BASE-UNVERIFIABLE / NFSE-TAX-RATE-UNVERIFIABLE
+                    $codes[] = 'piscofins_own_invalid';
                 }
             }
+        }
+        $hasOwn = $own['pis'] !== '' || $own['cofins'] !== '';
+        // PIS/COFINS CST of the profile: only a valid TSTipoCST other than 00 is sent. The piscofins group
+        // requires it, so a withholding or an own assessment without it is refused (never sent partially).
+        $cstPisCofins = str_pad((string)($profile['pisCofinsCst'] ?? ''), 2, '0', STR_PAD_LEFT);
+        if ($cstPisCofins === '00' || !in_array($cstPisCofins, IssuerProfileService::PISCOFINS_CSTS, true)) {
+            $cstPisCofins = '';
+        }
+        if ($cstPisCofins === '' && ($retentionCode !== null || $hasOwn)) {
+            $codes[] = 'piscofins_cst_required';
         }
 
         // Substitution (subst: chSubstda, cMotivo, xMotivo) is never a request fact: only a replacement
@@ -485,13 +581,6 @@ final class DpsPreparationService {
         $amount = (int)$draft['amount_minor'];
         $value = intdiv($amount, 100) . '.' . str_pad((string)($amount % 100), 2, '0', STR_PAD_LEFT);
         $apuration = $profile['simplesApuration'];
-        // PIS/COFINS: only a valid TSTipoCST other than 00 is sent (alone: base, rates and amounts
-        // are not modelled). tpRetPisCofins is never sent; the profile accepts only 0 and 2, which
-        // InvoiceFederalPayloadResolver omits too, and the group never goes out without a CST.
-        $cstPisCofins = str_pad((string)($profile['pisCofinsCst'] ?? ''), 2, '0', STR_PAD_LEFT);
-        if ($cstPisCofins === '00' || !in_array($cstPisCofins, IssuerProfileService::PISCOFINS_CSTS, true)) {
-            $cstPisCofins = '';
-        }
         $dps = new DpsData(
             cnpjPrestador: (string)$profile['issuerCnpj'],
             municipioIbge: (string)$profile['municipalityCode'],
@@ -538,9 +627,14 @@ final class DpsPreparationService {
             totalTributosPercentualEstadual: $totals['state'],
             totalTributosPercentualMunicipal: $totals['municipal'],
             federalPiscofinsSituacaoTributaria: $cstPisCofins,
-            federalPiscofinsTipoRetencao: '',
+            federalPiscofinsTipoRetencao: $retentionCode ?? '',
+            federalPiscofinsBaseCalculo: $hasOwn ? $own['base'] : '',
+            federalPiscofinsAliquotaPis: $own['pis'] !== '' ? $own['pisRate'] : '',
+            federalPiscofinsValorPis: $own['pis'],
+            federalPiscofinsAliquotaCofins: $own['cofins'] !== '' ? $own['cofinsRate'] : '',
+            federalPiscofinsValorCofins: $own['cofins'],
             federalValorIrrf: $withheldFed['irrf'],
-            federalValorCsll: $withheldFed['csll'],
+            federalValorCsll: $socialTotal,
             federalValorCp: $withheldFed['cp'],
             ibsCbsFinalidade: 0,
             ibsCbsIndFinal: $indFinal,

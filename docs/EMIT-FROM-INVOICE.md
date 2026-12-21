@@ -47,15 +47,15 @@ the existing draft routes with the `draftId` of the NFS-e (`consult-submission`,
 | DPS data | Source |
 |---|---|
 | Taker document (`CNPJ`/`CPF`) and name | Invoice contact, `contactIdentitySnapshot()` (`taxId` digits must be 11 or 14: `taker_document_missing_or_invalid`). A request cannot change them. |
-| Taker address | Not derived (the contact has no IBGE municipality code); optional `facts.recipient.address` as in DPS preparation. |
+| Taker address | `facts.recipient.address` when supplied (operator correction, also at submission). Otherwise the contact's billing address (`contactIdentitySnapshot().profile.billingAddress`: `line1`, `line2`, `city`, `region`, `postalCode`, `country`; the core has no IBGE code, number or district fields) when every part is unambiguous (`TakerAddressResolver`, ported from akaunting-nfse `InvoiceTakerResolver`/`NationalTakerAddressParser`/`MunicipalityNameResolver`): country `BR` or empty, an 8-digit CEP, the IBGE municipality from `city` (7-digit code, or an exact accent-insensitive single match of city + UF in the official ANEXO_A table bundled with nfse-php, read offline), and `line1` written as `street, number[, complement…], district` (`line2` is the complement when `line1` has none). Anything else is not guessed: no address is derived. With `cIndOp` 100301 the preparation then refuses with `recipient_address_required_for_ibscbs`. |
 | Competence (`dCompet`) | Invoice date (`issueOn`), a calendar date already in the Brazilian fiscal day. |
 | Service value (`vServ`) | Sum of the line bases (akaunting-nfse item totals); a line whose tax rule is **inclusive** adds its tax back (the core stores base = gross − tax), so `vServ` is the gross amount the taker pays for the service. Falls back to the subtotal. |
 | Description (`xDescServ`) | Distinct line descriptions joined by `; ` (255 characters), else `Servicos conforme fatura <number>`. |
 | Issuer, municipality, LC 116 item, environment, series | Issuer profile of the company. |
-| Withheld IRRF / CSLL / CP (`vRetIRRF`, `vRetCSLL`, `vRetCP`) | Tax associations (`TaxAssociationService::documentFiscalAmounts`), new fact `federalWithheld`. CP together with IRRF or CSLL is refused at emission, before any draft (`federal_withheld_cp_combination_unsupported`). |
-| Withheld PIS / COFINS | Not carried yet: an invoice with withheld PIS or COFINS is refused at emission (`pis_cofins_withheld_unsupported`) instead of being emitted without them. |
+| Withheld PIS / COFINS / CSLL / IRRF / CP | Tax associations (`TaxAssociationService::documentFiscalAmounts`, `withheld_by_payer`), fact `federalWithheld{pis,cofins,csll,irrf,cp}`. The DPS gets `vRetIRRF`, `vRetCP`, `vRetCSLL` = PIS + COFINS + CSLL withheld (NT 007/2026) and the `piscofins` group with the profile CST and the `tpRetPisCofins` matching the withheld set (see [DPS-PREPARATION.md](DPS-PREPARATION.md)). CP together with any other withholding is refused at emission, before any draft (`federal_withheld_cp_combination_unsupported`: pinned library order). |
+| Own PIS / COFINS (`vBCPisCofins`, `pAliqPis`, `vPis`, `pAliqCofins`, `vCofins`) | `provider_due` PIS/COFINS lines: the amount, the summed line bases (one common base for PIS and COFINS, else `pis_cofins_base_unverifiable`) and the single core rule rate (`rateBps`, else `pis_cofins_rate_unverifiable`), fact `pisCofinsOwn`. A confirmed amount is never dropped silently. |
 | ISS withholding (`tpRetISSQN`) | Profile setting; without one, ISS withheld lines give 2, else 1. Withheld ISS on a profile set to "not withheld" is refused (`iss_withholding_profile_conflict`). A value derived from the invoice taxes is recorded as derived (`derivedFacts` in the status) and a request `facts.issWithholding` never overrides it (emission, submission or substitution). |
-| cTribNac, NBS, ISS rate, IBS/CBS, totTrib | Operator `facts` at emission (stored with the link) as in DPS preparation; company settings and approximate tax sources keep their precedence. |
+| cTribNac, cTribMun, NBS, ISS rate, IBS/CBS, totTrib | Operator `facts` at emission (stored with the link) as in DPS preparation; when the facts omit cTribNac, cTribMun, NBS or the ISS rate, the issuer profile defaults are used at preparation (schema 5). Company settings and approximate tax sources keep their precedence. |
 | `subst` (`chSubstda`, `cMotivo`, `xMotivo`) | Only for a substitution draft registered here; never a request fact. |
 
 Before anything is created the invoice must be a sales invoice in `issued`,
@@ -69,7 +69,13 @@ Invoice lines carrying taxes need the core's `FinanceApi::taxRules()` to resolve
 line's tax rule to its code; until the core offers it, such invoices fail closed with
 `tax_rules_unavailable` (lines without tax are unaffected). Expected signature:
 `taxRules(int $spaceId, string $moduleId, int $afterId = 0): array{rules: list<array{id:int,
-code:string, ...}>, nextAfterId: ?int}`.
+code:string, ...}>, nextAfterId: ?int}`. An invoice withholding PIS, COFINS, IRRF and CSLL
+may use one line per withheld tax (`taxRuleId`) or ONE service line with several components
+(`taxRuleIds`, the core multi-component contract). The latter is classified per component
+when the core's `FinanceApi::documents()` exposes `taxComponents`; on an older core such a
+line has no `taxRuleId` and fails with `tax_line_unresolvable`. The service value (`vServ`)
+is the line base plus any inclusive tax (single rule or inclusive component); withholding
+never changes it.
 
 ## Status machine
 

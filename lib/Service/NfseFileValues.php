@@ -22,7 +22,6 @@ final class NfseFileValues {
     /** Preserved artifact kind => file extension in Nextcloud. */
     public const KINDS = ['nfse_xml' => 'xml', 'danfse_pdf' => 'pdf'];
     /** The dates are the Brazilian calendar date of the NFS-e issue. */
-    public const TIME_ZONE = 'America/Sao_Paulo';
     /** Core FileStoreService::storeGenerated() limit per value. */
     public const MAX_VALUE = 255;
 
@@ -36,7 +35,7 @@ final class NfseFileValues {
      * @throws DomainException invalid_file_date when the issue date is unusable
      */
     public static function of(array $submission, string $issuedAt, string $number, string $accessKey,
-        string $xml = ''): array {
+        string $xml, \DateTimeZone $zone): array {
         $toma = "//*[local-name()='infDPS']/*[local-name()='toma']";
         if ($number === '' && $xml !== '') {
             $number = self::fromXml($xml, "(//*[local-name()='infNFSe']/*[local-name()='nNFSe'])[1]");
@@ -45,7 +44,7 @@ final class NfseFileValues {
             "($toma/*[local-name()='CNPJ' or local-name()='CPF' or local-name()='NIF'])[1]");
         $dps = $submission['dps_number'] ?? null;
         return [
-            'date' => self::brazilDate($issuedAt),
+            'date' => self::issueDate($issuedAt, $zone),
             // Digits: a formatted CNPJ carries "/", which the core turns into a space inside a segment.
             'cnpj' => self::text((string)preg_replace('/\D+/', '', (string)($submission['issuer_cnpj'] ?? ''))),
             'nfse_number' => self::text($number),
@@ -57,7 +56,11 @@ final class NfseFileValues {
     }
 
     /** Calendar date of the issue in Brazil (an offset-less time is taken as Brazilian local time). */
-    public static function brazilDate(string $issuedAt): string {
+    /**
+     * Calendar date (Y-m-d) of the NFS-e issue time in the workspace calendar ($zone, BusinessClock);
+     * a time without offset is read in that calendar, a bare date is kept.
+     */
+    public static function issueDate(string $issuedAt, \DateTimeZone $zone): string {
         $issuedAt = trim($issuedAt);
         if ($issuedAt === '' || strlen($issuedAt) > 64) {
             throw new DomainException('invalid_file_date');
@@ -71,7 +74,6 @@ final class NfseFileValues {
         if (preg_match('/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/', $issuedAt) !== 1) {
             throw new DomainException('invalid_file_date');
         }
-        $zone = new \DateTimeZone(self::TIME_ZONE);
         try {
             $date = (new \DateTimeImmutable($issuedAt, $zone))->setTimezone($zone);
         } catch (\Exception) {

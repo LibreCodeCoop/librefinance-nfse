@@ -8,6 +8,7 @@ namespace OCA\LibreFinanceNfse\Service;
 
 use DomainException;
 use OCA\LibreFinance\PublicAPI\FinanceApi;
+use OCA\LibreFinance\Service\BusinessClock;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\IDBConnection;
 use OCP\IUserSession;
@@ -33,7 +34,7 @@ final class TaxAssociationService {
     private const TAX_CODE = '/^[A-Z0-9_.-]{2,40}$/D';
 
     public function __construct(private FinanceApi $finance, private IDBConnection $db,
-        private IUserSession $session) {}
+        private IUserSession $session, private BusinessClock $clock) {}
 
     /** @return array<string,mixed> */
     public function catalog(int $spaceId, int $companyId, string $issuerCnpj): array {
@@ -105,7 +106,7 @@ final class TaxAssociationService {
             throw new DomainException('revision_conflict');
         }
         $previousFrom = (string)$previous['effective_from'];
-        $today = self::today();
+        $today = $this->clock->today($spaceId);
         if ($effectiveFrom < $today || $effectiveFrom < $previousFrom
             || ($effectiveFrom === $previousFrom && $previousFrom <= $today)) {
             throw new DomainException('effective_from_invalid');
@@ -203,11 +204,6 @@ final class TaxAssociationService {
             throw new DomainException('amount_out_of_range');
         }
         return $sum + $amount;
-    }
-
-    /** Today's date in Brazil (the fiscal calendar), whatever the server time zone. */
-    private static function today(): string {
-        return (new \DateTimeImmutable('now', new \DateTimeZone('America/Sao_Paulo')))->format('Y-m-d');
     }
 
     /**

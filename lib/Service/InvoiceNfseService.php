@@ -328,9 +328,9 @@ final class InvoiceNfseService {
         $profile = $this->profiles->get($spaceId, $companyId, $cnpj)['profile']
             ?? throw new DomainException('issuer_profile_missing');
 
-        // Competence: the invoice date (a calendar date, already the Brazilian fiscal day).
+        // Competence: the invoice date, a business date already in the workspace calendar.
         $competence = (string)$document['issueOn'];
-        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $competence, new \DateTimeZone('America/Sao_Paulo'));
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $competence, new \DateTimeZone('UTC'));
         if ($parsed === false || $parsed->format('Y-m-d') !== $competence) {
             throw new DomainException('invalid_competence');
         }

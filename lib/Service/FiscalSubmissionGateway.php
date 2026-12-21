@@ -286,7 +286,8 @@ final class FiscalSubmissionGateway {
             };
             $env = self::environmentConfig($b->environment);
             $cert = new CertConfig($b->issuerCnpj, $pfxPath, 'unused', $certPath, $keyPath);
-            $client = new NfseClient($env, $cert, $store, $signer, null, $session->asHttpTransport());
+            $client = new NfseClient($env, $cert, $store, $signer, null, $session->asHttpTransport(),
+                DpsPreparationService::APPLICATION_VERSION);
             return $operation($client, $signer);
         } finally {
             foreach ($files as $file) {

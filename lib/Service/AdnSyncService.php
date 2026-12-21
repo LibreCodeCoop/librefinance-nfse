@@ -42,6 +42,17 @@ final class AdnSyncService {
     public const XML_MAX = 2000000;
     public const ROLES = ['emitted', 'received', 'intermediated', 'event', 'unknown'];
     public const EVENT_CANCELLATION = '101101';
+    /**
+     * tipoEvento values of a plain cancellation: the event code, and the word the ADN distribution actually
+     * reports (`CANCELAMENTO`).
+     */
+    public const CANCELLATION_EVENT_TYPES = [self::EVENT_CANCELLATION, 'CANCELAMENTO'];
+    /**
+     * tipoEvento of a cancellation by substitution (the original replaced by a new NFS-e, e105102): never
+     * counted as a plain cancellation.
+     */
+    public const SUBSTITUTION_CANCELLATION_EVENT_TYPES = ['105102', 'CANCELAMENTO_POR_SUB',
+        'CANCELAMENTO_POR_SUBSTITUICAO'];
     public const CURSORS = 'lfn_adn_cursors';
     public const DOCUMENTS = 'lfn_adn_documents';
     /** StatusProcessamento of an exhausted distribution (sometimes answered with HTTP 404). */
@@ -165,14 +176,19 @@ final class AdnSyncService {
         foreach ($rows as $r) {
             $env = (string)$r['environment'];
             $out[$env] ??= ['documents' => 0, 'byRole' => array_fill_keys(self::ROLES, 0), 'emittedKnownLocally' => 0,
-                'emittedNotKnownLocally' => 0, 'cancellationEvents' => 0, 'cancelledElsewhere' => 0];
+                'emittedNotKnownLocally' => 0, 'cancellationEvents' => 0, 'cancelledElsewhere' => 0,
+                'substitutionCancellationEvents' => 0];
             $out[$env]['documents']++;
             $out[$env]['byRole'][(string)$r['fiscal_role']] = ($out[$env]['byRole'][(string)$r['fiscal_role']] ?? 0) + 1;
             $l = $local[(string)$r['access_key']] ?? null;
             if ($r['fiscal_role'] === 'emitted') {
                 $out[$env][$l === null ? 'emittedNotKnownLocally' : 'emittedKnownLocally']++;
             }
-            if ($r['fiscal_role'] === 'event' && $r['event_type'] === self::EVENT_CANCELLATION) {
+            $eventType = strtoupper(trim((string)($r['event_type'] ?? '')));
+            if ($r['fiscal_role'] === 'event' && in_array($eventType, self::SUBSTITUTION_CANCELLATION_EVENT_TYPES, true)) {
+                // Replaced by a substitute NFS-e: not a cancellation to reconcile.
+                $out[$env]['substitutionCancellationEvents']++;
+            } elseif ($r['fiscal_role'] === 'event' && in_array($eventType, self::CANCELLATION_EVENT_TYPES, true)) {
                 $out[$env]['cancellationEvents']++;
                 if ($l !== null && !$l['cancelled']) {
                     // Cancelled in the national environment, still accepted here: needs an operator.
@@ -282,7 +298,7 @@ final class AdnSyncService {
                 $docType = mb_substr(trim($document->tipoDocumento), 0, 40);
                 $meta = self::metadata($xml);
                 $role = self::classify($meta, $cnpj, $docType, $eventType);
-                $key = (string)preg_replace('/[^0-9]/', '', (string)$document->chaveAcesso);
+                $key = AccessKey::clean((string)$document->chaveAcesso);
                 if ($key === '' && $meta['key'] !== null) {
                     $key = $meta['key'];
                 }
@@ -482,7 +498,7 @@ final class AdnSyncService {
         $doc = static fn(?string $v): ?string => $v === null ? null
             : (($d = strtoupper((string)preg_replace('/[^A-Za-z0-9]/', '', $v))) === '' ? null : mb_substr($d, 0, 14));
         $id = $first(['//' . $n('infNFSe') . '/@Id']);
-        if ($id !== null && preg_match('/^NFS([0-9]{50})$/D', $id, $m) === 1) {
+        if ($id !== null && preg_match('/^NFS(' . AccessKey::SHAPE . ')$/D', strtoupper($id), $m) === 1) {
             $out['key'] = $m[1];
         }
         $number = $first(['//' . $n('infNFSe') . '/' . $n('nNFSe')]);

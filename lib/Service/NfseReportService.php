@@ -18,7 +18,11 @@ use OCP\IDBConnection;
  *
  * Amounts come from the authorized NFS-e XML preserved as evidence (nfse_xml artifact) when there is one:
  * service value (vServ), ISS (vISSQN) and its withholding (tpRetISSQN 2/3), withheld federal taxes (vRetIRRF,
- * vRetCSLL, vRetCP) and net value (vLiq). Without it the service value is the draft's and the taxes are
+ * vRetCSLL, vRetCP) and net value (vLiq). Since NT 007/2026 vRetCSLL carries the withheld PIS + COFINS + CSLL
+ * total: the row keeps it as `vRetCSLLMinor` (reconciliation) and splits it into `pisMinor`, `cofinsMinor` and
+ * `csllMinor` from the emission's stored facts (lfn_invoice_nfse.facts federalWithheld) when they add up to
+ * exactly that total; otherwise the three are null (unknown split) and the summary counts the row in
+ * `withheldSplitUnknown`. Without it the service value is the draft's and the taxes are
  * unknown (the row says `source: draft`, and the summary counts it in `withoutAuthorizedXml`). As in
  * akaunting-nfse, cancelled and substituted NFS-e stay listed but never add to the totals. The `adn` section
  * counts NFS-e of the same competence found in the ADN distribution (AdnSyncService) as emitted by the
@@ -26,10 +30,10 @@ use OCP\IDBConnection;
  */
 final class NfseReportService {
     public const COLUMNS = ['competence', 'status', 'environment', 'source', 'draftId', 'documentId', 'documentNumber',
-        'nfseNumber', 'accessKey', 'issuedAt', 'serviceMinor', 'issMinor', 'issWithheld', 'irrfMinor', 'csllMinor',
-        'cpMinor', 'federalWithheldMinor', 'liquidMinor'];
-    private const MONEY = ['serviceMinor', 'issMinor', 'irrfMinor', 'csllMinor', 'cpMinor', 'federalWithheldMinor',
-        'liquidMinor'];
+        'nfseNumber', 'accessKey', 'issuedAt', 'serviceMinor', 'issMinor', 'issWithheld', 'irrfMinor', 'pisMinor',
+        'cofinsMinor', 'csllMinor', 'vRetCSLLMinor', 'cpMinor', 'federalWithheldMinor', 'liquidMinor'];
+    private const MONEY = ['serviceMinor', 'issMinor', 'irrfMinor', 'pisMinor', 'cofinsMinor', 'csllMinor',
+        'vRetCSLLMinor', 'cpMinor', 'federalWithheldMinor', 'liquidMinor'];
 
     public function __construct(private FinanceApi $finance, private IDBConnection $db,
         private FiscalEvidenceRepository $evidence, private FiscalSubmissionRepository $subs) {}
@@ -69,7 +73,8 @@ final class NfseReportService {
         $rows = [];
         $summary = ['issued' => 0, 'cancelled' => 0, 'substituted' => 0, 'withoutAuthorizedXml' => 0,
             'serviceMinor' => 0, 'issMinor' => 0, 'issWithheldMinor' => 0, 'issDueMinor' => 0, 'irrfMinor' => 0,
-            'csllMinor' => 0, 'cpMinor' => 0, 'federalWithheldMinor' => 0, 'liquidMinor' => 0];
+            'pisMinor' => 0, 'cofinsMinor' => 0, 'csllMinor' => 0, 'vRetCSLLMinor' => 0, 'withheldSplitUnknown' => 0,
+            'cpMinor' => 0, 'federalWithheldMinor' => 0, 'liquidMinor' => 0];
         foreach ($submissions as $s) {
             $draftId = (int)$s['draft_id'];
             $link = $links[$draftId] ?? null;
@@ -78,6 +83,8 @@ final class NfseReportService {
             $artifact = $this->evidence->latestArtifact((int)$s['id'], 'nfse_xml');
             $xml = $artifact === null ? null : base64_decode((string)$artifact['content_b64'], true);
             $values = is_string($xml) ? self::values($xml) : null;
+            $split = $values === null ? null
+                : self::socialSplit($link['facts'] ?? null, $values['vRetCSLLMinor'] ?? null);
             $row = ['competence' => (string)$s['competence'], 'status' => $status,
                 'environment' => (string)$s['environment'], 'source' => $values === null ? 'draft' : 'authorized_xml',
                 'draftId' => $draftId, 'documentId' => $link === null ? null : (int)$link['document_id'],
@@ -85,7 +92,9 @@ final class NfseReportService {
                 'accessKey' => $s['access_key'], 'issuedAt' => $s['issued_at'],
                 'serviceMinor' => $values['serviceMinor'] ?? (int)$s['amount_minor'],
                 'issMinor' => $values['issMinor'] ?? null, 'issWithheld' => $values['issWithheld'] ?? null,
-                'irrfMinor' => $values['irrfMinor'] ?? null, 'csllMinor' => $values['csllMinor'] ?? null,
+                'irrfMinor' => $values['irrfMinor'] ?? null, 'pisMinor' => $split['pis'] ?? null,
+                'cofinsMinor' => $split['cofins'] ?? null, 'csllMinor' => $split['csll'] ?? null,
+                'vRetCSLLMinor' => $values['vRetCSLLMinor'] ?? null,
                 'cpMinor' => $values['cpMinor'] ?? null, 'federalWithheldMinor' => $values['federalWithheldMinor'] ?? null,
                 'liquidMinor' => $values['liquidMinor'] ?? null];
             $rows[] = $row;
@@ -98,8 +107,12 @@ final class NfseReportService {
                 $summary['withoutAuthorizedXml']++;
                 continue;
             }
-            foreach (['issMinor', 'irrfMinor', 'csllMinor', 'cpMinor', 'federalWithheldMinor', 'liquidMinor'] as $k) {
+            foreach (['issMinor', 'irrfMinor', 'pisMinor', 'cofinsMinor', 'csllMinor', 'vRetCSLLMinor', 'cpMinor',
+                'federalWithheldMinor', 'liquidMinor'] as $k) {
                 $summary[$k] += (int)($row[$k] ?? 0);
+            }
+            if ($split === null) {
+                $summary['withheldSplitUnknown']++;
             }
             $summary[$row['issWithheld'] === true ? 'issWithheldMinor' : 'issDueMinor'] += (int)($row['issMinor'] ?? 0);
         }
@@ -135,7 +148,8 @@ final class NfseReportService {
 
     /**
      * Amounts of an authorized NFS-e XML (local-name XPath, no network, no entities); null when unreadable.
-     * @return array{serviceMinor:?int,issMinor:?int,issWithheld:?bool,irrfMinor:?int,csllMinor:?int,cpMinor:?int,federalWithheldMinor:int,liquidMinor:?int}|null
+     * vRetCSLLMinor is vRetCSLL as written: the PIS + COFINS + CSLL withheld total (NT 007/2026).
+     * @return array{serviceMinor:?int,issMinor:?int,issWithheld:?bool,irrfMinor:?int,vRetCSLLMinor:?int,cpMinor:?int,federalWithheldMinor:int,liquidMinor:?int}|null
      */
     public static function values(string $xml): ?array {
         if (strlen($xml) > AdnSyncService::XML_MAX || trim($xml) === '' || stripos($xml, '<!DOCTYPE') !== false) {
@@ -175,15 +189,48 @@ final class NfseReportService {
                 $vals . $n('trib') . '/' . $n('tribMun') . '/' . $n('vISSQN')])),
             'issWithheld' => $retention === null ? null : in_array($retention, ['2', '3'], true),
             'irrfMinor' => AdnSyncService::minor($first([$fed . $n('vRetIRRF')])),
-            'csllMinor' => AdnSyncService::minor($first([$fed . $n('vRetCSLL')])),
+            'vRetCSLLMinor' => AdnSyncService::minor($first([$fed . $n('vRetCSLL')])),
             'cpMinor' => AdnSyncService::minor($first([$fed . $n('vRetCP')])),
             'liquidMinor' => AdnSyncService::minor($first(['//' . $n('infNFSe') . '/' . $n('valores') . '/' . $n('vLiq')])),
         ];
         if ($out['serviceMinor'] === null) {
             return null;
         }
-        $out['federalWithheldMinor'] = (int)$out['irrfMinor'] + (int)$out['csllMinor'] + (int)$out['cpMinor'];
+        $out['federalWithheldMinor'] = (int)$out['irrfMinor'] + (int)$out['vRetCSLLMinor'] + (int)$out['cpMinor'];
         return $out;
+    }
+
+    /**
+     * PIS / COFINS / CSLL withheld, from the emission's stored facts (federalWithheld decimal strings), when
+     * they add up to exactly the vRetCSLL of the authorized XML. No vRetCSLL (or zero) with no social
+     * withholding in the facts: all zero. Anything else (no facts, a different total): null, unknown.
+     * @return array{pis:int,cofins:int,csll:int}|null
+     */
+    public static function socialSplit(mixed $factsJson, ?int $vRetCsll): ?array {
+        $facts = is_string($factsJson) ? json_decode($factsJson, true) : null;
+        $given = is_array($facts) && is_array($facts['federalWithheld'] ?? null) ? $facts['federalWithheld'] : null;
+        $cents = static function (mixed $v): ?int {
+            if ($v === null || $v === '') {
+                return 0;
+            }
+            return is_string($v) && preg_match('/^(0|[1-9][0-9]{0,12})\.([0-9]{2})$/D', $v, $m) === 1
+                ? (int)$m[1] * 100 + (int)$m[2] : null;
+        };
+        $split = ['pis' => 0, 'cofins' => 0, 'csll' => 0];
+        if ($given !== null) {
+            foreach ($split as $k => $_) {
+                $c = $cents($given[$k] ?? null);
+                if ($c === null) {
+                    return null;
+                }
+                $split[$k] = $c;
+            }
+        }
+        $total = $split['pis'] + $split['cofins'] + $split['csll'];
+        if ($given === null) {
+            return (int)$vRetCsll === 0 ? $split : null;
+        }
+        return $total === (int)$vRetCsll ? $split : null;
     }
 
     private static function decimal(int $minor): string {

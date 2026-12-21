@@ -567,6 +567,8 @@ final class FiscalSubmissionService {
             'httpStatus' => $r['http_status'] === null ? null : (int)$r['http_status'],
             'responseSha256' => $r['response_sha256'], 'accessKey' => $r['access_key'],
             'nfseNumber' => $r['nfse_number'], 'issuedAt' => $r['issued_at'], 'errorCode' => $r['error_code'],
+            // SEFIN's own error codes (E0234...) of the stored answer, safe subset (SefinErrors).
+            'sefinErrors' => SefinErrors::forStatus($status, $r['response_body'] ?? null),
             'consultationRequired' => in_array($status, self::AMBIGUOUS, true),
             'retryAllowed' => in_array($status, self::SUBMITTABLE, true),
             // Derived from the environment: only an accepted production document has fiscal validity.

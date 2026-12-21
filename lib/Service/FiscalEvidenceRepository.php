@@ -270,6 +270,35 @@ final class FiscalEvidenceRepository {
     }
 
     /**
+     * Re-keys a definitively rejected cancellation (new idempotency key and/or corrected reason), fenced on
+     * status 'rejected' and the observed attempt count. The status stays 'rejected' (retryable); the caller
+     * then claims it like any other attempt. False when the fence no longer matches.
+     * @throws \DomainException idempotency_key_conflict when the new key belongs to another cancellation
+     */
+    public function rekeyCancellation(int $id, int $attempts, string $idempotencySha, string $requestSha,
+        string $reasonCode, string $reason): bool {
+        $i = IQueryBuilder::PARAM_INT;
+        $q = $this->db->getQueryBuilder();
+        $q->update(self::CANCELLATIONS)
+            ->set('idempotency_sha256', $q->createNamedParameter($idempotencySha))
+            ->set('request_sha256', $q->createNamedParameter($requestSha))
+            ->set('reason_code', $q->createNamedParameter($reasonCode))
+            ->set('reason_text', $q->createNamedParameter($reason))
+            ->set('updated_at', $q->createNamedParameter(time(), $i))
+            ->where($q->expr()->eq('id', $q->createNamedParameter($id, $i)))
+            ->andWhere($q->expr()->eq('attempts', $q->createNamedParameter($attempts, $i)))
+            ->andWhere($q->expr()->eq('status', $q->createNamedParameter('rejected')));
+        try {
+            return $q->executeStatement() === 1;
+        } catch (\OCP\DB\Exception $e) {
+            if ($e->getReason() === \OCP\DB\Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION) {
+                throw new \DomainException('idempotency_key_conflict');
+            }
+            throw $e;
+        }
+    }
+
+    /**
      * Fenced compare-and-set on the cancellation row.
      * @param list<string> $from
      * @param array<string,int|string|null> $fields

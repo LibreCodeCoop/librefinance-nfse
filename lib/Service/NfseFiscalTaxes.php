@@ -15,7 +15,9 @@ use OCA\LibreFinance\PublicAPI\FiscalDocumentTax;
  * - ISS: base vBC (else the service value), rate pAliqAplic, withheld by tpRetISSQN 2/3, situation tribISSQN.
  * - PIS and COFINS (tribFed/piscofins): base vBCPisCofins, rates pAliqPis/pAliqCofins, situation CST, withheld
  *   by tpRetPisCofins (PIS in 1,3,4,5,9; COFINS in 1,3,4,6,7, as the layout's table).
- * - IRRF, CSLL and INSS (vRetCP): withheld federal taxes on the service value.
+ * - IRRF and INSS (vRetCP): withheld federal taxes on the service value. CSLL: with tpRetPisCofins (NT 007)
+ *   vRetCSLL totals the withheld PIS + COFINS + CSLL, so CSLL is the remainder when the code withholds CSLL
+ *   (3, 7, 8, 9); without tpRetPisCofins it is vRetCSLL.
  * - CBS, IBS_UF and IBS_MUN (infNFSe/IBSCBS): base vBC, effective rates, amounts from totCIBS; situation CST
  *   and classification cClassTrib from the DPS.
  *
@@ -24,6 +26,7 @@ use OCA\LibreFinance\PublicAPI\FiscalDocumentTax;
 final class NfseFiscalTaxes {
     private const PIS_WITHHELD = ['1', '3', '4', '5', '9'];
     private const COFINS_WITHHELD = ['1', '3', '4', '6', '7'];
+    private const CSLL_WITHHELD = ['3', '7', '8', '9'];
 
     /** @return array{serviceMinor:int,takerTaxId:?string,taxes:list<FiscalDocumentTax>}|null null when unreadable */
     public static function read(string $xml): ?array {
@@ -70,12 +73,23 @@ final class NfseFiscalTaxes {
         $pcBase = $money($pc . $p('vBCPisCofins')) ?? $service;
         $pcRet = $text($pc . $p('tpRetPisCofins'));
         $cst = $text($pc . $p('CST'));
-        $add('PIS', $pcBase, $money($pc . $p('vPis')), $text($pc . $p('pAliqPis')),
-            in_array($pcRet, self::PIS_WITHHELD, true), $cst);
-        $add('COFINS', $pcBase, $money($pc . $p('vCofins')), $text($pc . $p('pAliqCofins')),
-            in_array($pcRet, self::COFINS_WITHHELD, true), $cst);
+        $pis = $money($pc . $p('vPis'));
+        $cofins = $money($pc . $p('vCofins'));
+        $pisWithheld = in_array($pcRet, self::PIS_WITHHELD, true);
+        $cofinsWithheld = in_array($pcRet, self::COFINS_WITHHELD, true);
+        $add('PIS', $pcBase, $pis, $text($pc . $p('pAliqPis')), $pisWithheld, $cst);
+        $add('COFINS', $pcBase, $cofins, $text($pc . $p('pAliqCofins')), $cofinsWithheld, $cst);
         $add('IRRF', $service, $values['irrfMinor'], null, true);
-        $add('CSLL', $service, $values['csllMinor'], null, true);
+        // NT 007: with tpRetPisCofins, vRetCSLL is the total withheld of PIS + COFINS + CSLL, so CSLL is what
+        // remains after the withheld PIS and COFINS, and only when the code says CSLL is withheld. Without
+        // tpRetPisCofins (earlier notes) vRetCSLL is the CSLL alone.
+        $retained = $money($trib . $p('tribFed', 'vRetCSLL'));
+        $csll = $retained;
+        if ($pcRet !== null) {
+            $csll = in_array($pcRet, self::CSLL_WITHHELD, true) && $retained !== null
+                ? $retained - ($pisWithheld ? (int)$pis : 0) - ($cofinsWithheld ? (int)$cofins : 0) : null;
+        }
+        $add('CSLL', $service, $csll !== null && $csll >= 0 ? $csll : null, null, true);
         $add('INSS', $service, $values['cpMinor'], null, true);
         $ib = $nfse . $p('IBSCBS') . '/';
         $ibBase = $money($ib . $p('valores', 'vBC'));

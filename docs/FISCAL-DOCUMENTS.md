@@ -40,7 +40,8 @@ report. A line appears only when its amount is in the XML; an NFS-e without stor
 | --- | --- | --- | --- | --- | --- |
 | `ISS` | `vISSQN` | `vBC` (else service value) | `pAliqAplic` | `tpRetISSQN` 2 or 3 | `tribISSQN` |
 | `PIS` / `COFINS` | `vPis` / `vCofins` | `vBCPisCofins` | `pAliqPis` / `pAliqCofins` | by `tpRetPisCofins` (PIS: 1, 3, 4, 5, 9; COFINS: 1, 3, 4, 6, 7) | `CST` |
-| `IRRF`, `CSLL`, `INSS` | `vRetIRRF`, `vRetCSLL`, `vRetCP` | service value | — | yes | — |
+| `IRRF`, `INSS` | `vRetIRRF`, `vRetCP` | service value | — | yes | — |
+| `CSLL` | with `tpRetPisCofins` (NT 007) `vRetCSLL` is PIS + COFINS + CSLL withheld, so CSLL = `vRetCSLL` minus the withheld PIS and COFINS, listed only when the code withholds CSLL (3, 7, 8, 9); without it, `vRetCSLL` | service value | — | yes | — |
 | `CBS`, `IBS_UF`, `IBS_MUN` | `totCIBS` `vCBS`, `vIBSUF`, `vIBSMun` | `IBSCBS/valores/vBC` | effective rate (`pAliqEfet…`, else `pCBS`/`pIBSUF`/`pIBSMun`) | no | DPS `CST` / `cClassTrib` |
 
 Rates are percentages as written in the XML. Tests: `tests/fiscal-documents.php` (synthetic data only).

@@ -41,8 +41,8 @@ $xml = static fn(string $key, string $serv, bool $ibs = true): string => '<?xml 
     . '<valores><vServPrest><vServ>' . $serv . '</vServ></vServPrest><trib>'
     . '<tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>2</tpRetISSQN></tribMun>'
     . '<tribFed><piscofins><CST>01</CST><vBCPisCofins>' . $serv . '</vBCPisCofins><pAliqPis>0.65</pAliqPis>'
-    . '<pAliqCofins>3.00</pAliqCofins><vPis>6.50</vPis><vCofins>30.00</vCofins><tpRetPisCofins>4</tpRetPisCofins></piscofins>'
-    . '<vRetIRRF>15.00</vRetIRRF><vRetCSLL>10.00</vRetCSLL></tribFed></trib></valores>'
+    . '<pAliqCofins>3.00</pAliqCofins><vPis>6.50</vPis><vCofins>30.00</vCofins><tpRetPisCofins>3</tpRetPisCofins></piscofins>'
+    . '<vRetIRRF>15.00</vRetIRRF><vRetCSLL>46.50</vRetCSLL></tribFed></trib></valores>'
     . ($ibs ? '<IBSCBS><cIndOp>100301</cIndOp><valores><trib><gIBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib></gIBSCBS></trib></valores></IBSCBS>' : '')
     . '</infDPS></DPS></infNFSe></NFSe>';
 
@@ -58,6 +58,7 @@ $t->record('XML taxes are read with base, rate and withholding',
         && $byTax['ISS']->amountMinor === 2000 && $byTax['ISS']->withheld && $byTax['ISS']->rate === '2.00'
         && $byTax['PIS']->withheld && $byTax['COFINS']->withheld && $byTax['PIS']->situation === '01'
         && $byTax['IRRF']->amountMinor === 1500 && $byTax['IRRF']->withheld
+        && $byTax['CSLL']->amountMinor === 1000 && $byTax['CSLL']->withheld
         && $byTax['CBS']->amountMinor === 900 && $byTax['CBS']->rate === '0.90' && !$byTax['CBS']->withheld
         && $byTax['CBS']->situation === '000' && $byTax['CBS']->classification === '000001'
         && $byTax['IBS_UF']->amountMinor === 100 && $byTax['IBS_MUN']->amountMinor === 0,

@@ -80,7 +80,13 @@ final class FiscalEvidenceService {
     public function __construct(private object $finance, private FiscalSubmissionRepository $subs,
         private FiscalEvidenceRepository $repo, private FiscalEvidenceGateway $gateway,
         private object $session, private LoggerInterface $logger, private bool $layoutFiles = false,
-        private ?object $mail = null) {}
+        private ?object $mail = null, private ?object $clock = null) {}
+
+    /** Workspace calendar (docs/DATES.md in the core): BusinessClock, autowired when not given. */
+    private function zone(int $spaceId): \DateTimeZone {
+        $this->clock ??= \OCP\Server::get(\OCA\LibreFinance\Service\BusinessClock::class);
+        return $this->clock->timeZone($spaceId);
+    }
 
     /** @return array<string,mixed> */
     public function show(int $spaceId, int $companyId, int $draftId): array {
@@ -733,7 +739,8 @@ final class FiscalEvidenceService {
         $attempt = (int)$claim['attempts'];
         $raw = null;
         try {
-            $values = NfseFileValues::of($row, $facts['issued'], $facts['number'], $facts['key'], $facts['xml']);
+            $values = NfseFileValues::of($row, $facts['issued'], $facts['number'], $facts['key'], $facts['xml'],
+                $this->zone((int)$row['space_id']));
             $stored = $this->finance->{self::CORE_STORE_METHOD}((int)$row['space_id'], DraftService::MODULE,
                 self::FILE_KIND, 'draft:' . (int)$row['draft_id'], $values, $ext, $content);
         } catch (DomainException $e) {

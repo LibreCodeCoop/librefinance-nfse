@@ -62,7 +62,14 @@ final class NfseMailService {
      */
     public function __construct(private object $finance, private IDBConnection $db,
         private FiscalSubmissionRepository $subs, private FiscalEvidenceRepository $evidence,
-        private object $mailer, private object $session, private LoggerInterface $logger) {}
+        private object $mailer, private object $session, private LoggerInterface $logger,
+        private ?object $clock = null) {}
+
+    /** Workspace calendar (docs/DATES.md in the core): BusinessClock, autowired when not given. */
+    private function zone(int $spaceId): \DateTimeZone {
+        $this->clock ??= \OCP\Server::get(\OCA\LibreFinance\Service\BusinessClock::class);
+        return $this->clock->timeZone($spaceId);
+    }
 
     // ------------------------------------------------------------------------------- settings
 
@@ -538,7 +545,7 @@ final class NfseMailService {
         $toma = "//*[local-name()='infDPS']/*[local-name()='toma']";
         $issued = '';
         try {
-            $issued = NfseFileValues::brazilDate((string)($row['issued_at'] ?? ''));
+            $issued = NfseFileValues::issueDate((string)($row['issued_at'] ?? ''), $this->zone((int)$row['space_id']));
         } catch (DomainException) {
             // Unknown issue date: the date placeholders stay empty.
         }

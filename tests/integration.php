@@ -1749,30 +1749,33 @@ PHP;
             $artifactChecks++;$expect('artifacts: '.$label,$cond);
         };
         $fvcls='OCA\\LibreFinanceNfse\\Service\\NfseFileValues';
+        $fvbr=new \DateTimeZone('America/Sao_Paulo');
         $artexpect('the XML and the PDF go to the core kind nfse with their own extension only',
             $escls::CORE_STORE_METHOD==='storeModuleFile'&&$escls::FILE_KIND==='nfse'
             &&$fvcls::KINDS===['nfse_xml'=>'xml','danfse_pdf'=>'pdf']);
         $tomaXml='<NFSe><infNFSe><nNFSe>987</nNFSe><DPS><infDPS Id="x"><toma><CPF>12345678909</CPF>'
             .'<xNome>Cliente / Árvore: Ltda.</xNome></toma></infDPS></DPS></infNFSe></NFSe>';
-        $fv=$fvcls::of(['issuer_cnpj'=>'11.222.333/0001-81','dps_number'=>'42'],'2026-10-05T23:30:00-03:00','','ABC123XYZ',$tomaXml);
+        $fv=$fvcls::of(['issuer_cnpj'=>'11.222.333/0001-81','dps_number'=>'42'],'2026-10-05T23:30:00-03:00','','ABC123XYZ',$tomaXml,$fvbr);
         $artexpect('values: CNPJ digits, number and taker from the XML, DPS number as rps_number, nothing pre-sanitized',
             $fv===['date'=>'2026-10-05','cnpj'=>'11222333000181','nfse_number'=>'987','chave_acesso'=>'ABC123XYZ',
                 'rps_number'=>'42','customer_name'=>'Cliente / Árvore: Ltda.','customer_tax_id'=>'12345678909']);
-        $fvBare=$fvcls::of(['issuer_cnpj'=>$cnpj,'dps_number'=>0],'2026-10-05','77',$nfseKey);
+        $fvBare=$fvcls::of(['issuer_cnpj'=>$cnpj,'dps_number'=>0],'2026-10-05','77',$nfseKey,'',$fvbr);
         $artexpect('unknown values are null (the core leaves them empty or uses {x?fallback})',
             $fvBare===['date'=>'2026-10-05','cnpj'=>$cnpj,'nfse_number'=>'77','chave_acesso'=>$nfseKey,'rps_number'=>null,
                 'customer_name'=>null,'customer_tax_id'=>null]);
         $oddXml='<NFSe><infNFSe><DPS><infDPS><toma><CNPJ>11222333000181</CNPJ><xNome>  Nome'."\t\n".'com&#8238;quebra '
             .str_repeat('x',300).'</xNome></toma></infDPS></DPS></infNFSe></NFSe>';
-        $fvOdd=$fvcls::of(['issuer_cnpj'=>$cnpj],'2026-10-05','77',$nfseKey,$oddXml);
+        $fvOdd=$fvcls::of(['issuer_cnpj'=>$cnpj],'2026-10-05','77',$nfseKey,$oddXml,$fvbr);
         $artexpect('only what the core would refuse is normalized: control and format characters, more than 255 characters',
             str_starts_with((string)$fvOdd['customer_name'],'Nome comquebra x')&&mb_strlen((string)$fvOdd['customer_name'])===255
             &&preg_match('/[\p{Cc}\p{Cf}]/u',(string)$fvOdd['customer_name'])===0&&$fvOdd['customer_tax_id']==='11222333000181');
         $artexpect('dates are the Brazilian calendar day of the issue, as YYYY-MM-DD',
-            $fvcls::brazilDate('2026-10-06T01:30:00Z')==='2026-10-05'&&$fvcls::brazilDate('2026-10-05T23:30:00')==='2026-10-05'
-            &&$fvcls::brazilDate('2026-10-05')==='2026-10-05'
-            &&$scode(static fn()=>$fvcls::brazilDate('05/10/2026'))==='invalid_file_date'
-            &&$scode(static fn()=>$fvcls::brazilDate('2026-02-30'))==='invalid_file_date');
+            $fvcls::issueDate('2026-10-06T01:30:00Z',$fvbr)==='2026-10-05'&&$fvcls::issueDate('2026-10-05T23:30:00',$fvbr)==='2026-10-05'
+            &&$fvcls::issueDate('2026-10-05',$fvbr)==='2026-10-05'
+            // Another workspace calendar: the same instant is the next day in Lisbon.
+            &&$fvcls::issueDate('2026-10-06T01:30:00Z',new \DateTimeZone('Europe/Lisbon'))==='2026-10-06'
+            &&$scode(static fn()=>$fvcls::issueDate('05/10/2026',$fvbr))==='invalid_file_date'
+            &&$scode(static fn()=>$fvcls::issueDate('2026-02-30',$fvbr))==='invalid_file_date');
         $sidRow=$subRepo->find($id,$cid,$did)??[];
         $xmlCall=array_values(array_filter($fin->stored,static fn(array $f):bool=>$f['ext']==='xml'))[0]??[];
         $artexpect('the consultation passed every known value to storeModuleFile',

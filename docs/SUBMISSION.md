@@ -105,6 +105,12 @@ draft revision was already submitted in the other environment; create a new draf
 * Timeouts, transport failures, unreadable or incomplete 2xx bodies, 5xx and
   408/409/425/429 are `uncertain`. Other 4xx are `rejected` (terminal for that
   draft revision).
+* `sefinErrors` (0.15.2) in the submission projection lists SEFIN's own error codes of the
+  stored answer as `{code, description}` (JSON `erro`/`erros`, codes `E` + 3–4 digits such as
+  `E0234`/`E1235`, descriptions trimmed to 300 characters without markup; nothing else of the body).
+  `errorCode` stays the stable app code. The UI shows them next to the status.
+* The access key of the receipt is kept as returned (50 characters, alphanumeric since SEFIN 1.8.0;
+  see `lib/Service/AccessKey.php`).
 * A POST is **never** repeated automatically. From `signing`, `submitting` or
   `uncertain` another submit returns `consultation_required` (409).
 * `consult-submission` uses only `HEAD /dps/{id}` then `GET /dps/{id}` and

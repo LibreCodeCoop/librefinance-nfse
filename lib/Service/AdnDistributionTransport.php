@@ -83,7 +83,7 @@ final class AdnDistributionTransport {
         $rest = str_starts_with($r->url, $prefix) ? substr($r->url, strlen($prefix)) : null;
         if (strtoupper($r->method) !== 'GET' || $rest === null
             || preg_match('#^(?:DFe/[0-9]{1,19}\?lote=(?:true|false)(?:&cnpjConsulta=[A-Z0-9]{12}[0-9]{2})?'
-                . '|NFSe/[0-9]{50}/Eventos)$#D', $rest) !== 1) {
+                . '|NFSe/' . AccessKey::SHAPE . '/Eventos)$#D', $rest) !== 1) {
             throw new NetworkException('request not allowed');
         }
         $this->deadline ??= microtime(true) + self::TOTAL_SECONDS;

@@ -43,6 +43,8 @@ final class DpsPreparationService {
         'production' => [1, '20260209', '2026-02-09'],
         'restricted' => [2, '20261208', '2026-12-01'],
     ];
+    /** verAplic of the DPS and of events (TSVerAplic, 1-20 characters). */
+    public const APPLICATION_VERSION = 'LibreFinance';
     public const REQUIRED_EXTENSIONS = ['dom', 'libxml', 'mbstring', 'openssl'];
     public const EMISSION_BLOCKERS = ['signing_not_implemented', 'dps_number_not_reserved',
         'credential_binding_unresolved', 'official_schema_unverified',
@@ -567,8 +569,10 @@ final class DpsPreparationService {
         $substitution = null;
         $subst = $this->substitutionFor($spaceId, $companyId, (int)$draft['id']);
         if ($subst !== null) {
+            // nfse-php validates chSubstda against every supported layout (numeric and alphanumeric keys).
+            $replaced = (string)$subst['replaces_access_key'];
             try {
-                $substitution = new SubstitutionData((string)$subst['replaces_access_key'],
+                $substitution = new SubstitutionData($replaced,
                     (string)$subst['subst_reason_code'], (string)($subst['subst_reason'] ?? ''));
             } catch (\InvalidArgumentException $e) {
                 $codes[] = 'substitution_invalid';
@@ -593,7 +597,7 @@ final class DpsPreparationService {
             prestadorEmail: (string)($profile['providerEmail'] ?? ''),
             prestadorInscricaoMunicipal: (string)($profile['municipalRegistration'] ?? ''),
             tipoAmbiente: $env[0],
-            versaoAplicativo: 'librefinance-nfse',
+            versaoAplicativo: self::APPLICATION_VERSION,
             // Series of the issuer profile (five digits, 00001..49999); part of the DPS identity.
             serie: (string)($profile['dpsSeries'] ?? FiscalSubmissionRepository::DEFAULT_SERIE),
             // Only a number reserved by the submission service replaces the library default.

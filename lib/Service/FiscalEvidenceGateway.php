@@ -161,10 +161,14 @@ final class FiscalEvidenceGateway {
                     } catch (\Throwable $e) {
                         return $this->classifyCancelFailure($e, $session);
                     }
-                    if (!self::isFinalSuccess($session) || self::bodyDeclaresFailure($session)) {
+                    if (!self::isFinalSuccess($session)) {
                         return ['outcome' => 'uncertain', 'code' => 'response_status_unexpected'];
                     }
-                    return ['outcome' => 'registered', 'code' => null];
+                    $eventXml = null;
+                    if (self::bodyDeclaresFailure($session, $accessKey, $eventXml)) {
+                        return ['outcome' => 'uncertain', 'code' => 'response_status_unexpected'];
+                    }
+                    return ['outcome' => 'registered', 'code' => null, 'eventXml' => $eventXml];
                 }, static function (string $signed) use ($beforeNetwork, &$signedXml): void {
                     $signedXml = $signed;
                     $beforeNetwork($signed);
@@ -181,10 +185,57 @@ final class FiscalEvidenceGateway {
         return $status !== null && $status >= 200 && $status < 300;
     }
 
-    private static function bodyDeclaresFailure(FiscalEvidenceTransport $session): bool {
+    /** Upper bound of the decompressed event XML of a cancellation answer. */
+    private const EVENT_XML_MAX = 1048576;
+
+    /**
+     * Whether a 2xx answer to the cancellation POST does NOT prove the registration. SEFIN answers
+     * HTTP 201 with {"eventoXmlGZipB64": "..."} (the registered event, gzip + base64) and no `sucesso`:
+     * - not JSON, or a non-empty `erro`/`erros` => failure (ambiguous);
+     * - `sucesso` === true => registered (legacy / fake shape);
+     * - otherwise registered only when eventoXmlGZipB64 decodes (strict base64, bounded gzip) to an XML
+     *   event, without DOCTYPE, for exactly this access key (eventBelongsTo()); $eventXml then receives it.
+     */
+    private static function bodyDeclaresFailure(FiscalEvidenceTransport $session, string $accessKey,
+        ?string &$eventXml = null): bool {
+        $eventXml = null;
         $decoded = json_decode((string)$session->lastResponse()['body'], true);
-        // Only an explicit success marker is a registration; any other 2xx body is ambiguous.
-        return !is_array($decoded) || ($decoded['sucesso'] ?? null) !== true;
+        if (!is_array($decoded)) {
+            return true;
+        }
+        foreach (['erro', 'erros', 'Erro', 'Erros'] as $k) {
+            if (!empty($decoded[$k])) {
+                return true;
+            }
+        }
+        $xml = self::decodeEventXml($decoded['eventoXmlGZipB64'] ?? null);
+        if (($decoded['sucesso'] ?? null) === true) {
+            if ($xml !== null && self::eventBelongsTo($xml, $accessKey)) {
+                $eventXml = $xml;
+            }
+            return false;
+        }
+        if ($xml === null || !self::eventBelongsTo($xml, $accessKey)) {
+            return true;
+        }
+        $eventXml = $xml;
+        return false;
+    }
+
+    /** Strict base64, then gzip decoded with a size bound; null when anything does not fit. */
+    private static function decodeEventXml(mixed $b64): ?string {
+        if (!is_string($b64) || $b64 === '' || strlen($b64) > 4 * self::EVENT_XML_MAX) {
+            return null;
+        }
+        $gz = base64_decode($b64, true);
+        if ($gz === false || $gz === '') {
+            return null;
+        }
+        $xml = @gzdecode($gz, self::EVENT_XML_MAX);
+        if (!is_string($xml) || $xml === '' || strlen($xml) >= self::EVENT_XML_MAX) {
+            return null;
+        }
+        return $xml;
     }
 
     /** The event XML must be well formed, free of DOCTYPE, and carry exactly this access key. */
@@ -192,7 +243,8 @@ final class FiscalEvidenceGateway {
         $previous = libxml_use_internal_errors(true);
         try {
             $doc = new \DOMDocument();
-            if (preg_match('/<!DOCTYPE/i', $xml) === 1 || !$doc->loadXML($xml, LIBXML_NONET)) {
+            if (preg_match('/<!DOCTYPE/i', $xml) === 1 || !$doc->loadXML($xml, LIBXML_NONET)
+                || $doc->doctype !== null) {
                 return false;
             }
             $xp = new \DOMXPath($doc);
@@ -307,7 +359,8 @@ final class FiscalEvidenceGateway {
                 throw new DomainException('environment_invalid');
             }
             $cert = new CertConfig($b->issuerCnpj, $pfxPath, 'unused', $certPath, $keyPath);
-            $client = new NfseClient($env, $cert, $store, $signer, null, $session->asHttpTransport());
+            $client = new NfseClient($env, $cert, $store, $signer, null, $session->asHttpTransport(),
+                DpsPreparationService::APPLICATION_VERSION);
             return $operation($client);
         } finally {
             foreach ($files as $file) {

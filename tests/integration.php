@@ -1494,6 +1494,40 @@ PHP;
     $setWire([[400,'{"erro":"x"}']]);
     $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
     $eexpect('definitive 400 cancellation is rejected',($r['outcome']??null)==='rejected'&&$fake->log===[$evPost]);
+    // The real SEFIN answer to a registered cancellation: HTTP 201 {eventoXmlGZipB64}, no `sucesso`.
+    $setWire([[201,$evJson($evXml)]]);
+    $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
+    $eexpect('real 201 {eventoXmlGZipB64} answer registers the cancellation and returns the event XML',
+        ($r['outcome']??null)==='registered'&&($r['eventXml']??null)===$evXml&&$fake->log===[$evPost]);
+    foreach(['201 event of another access key'=>[201,$evJson($evEvent('OTHERKEY0000001'))],
+        '201 event with a DOCTYPE'=>[201,$evJson(str_replace('<evento','<!DOCTYPE x><evento',$evXml))],
+        '201 event plus erro'=>[201,json_encode(['eventoXmlGZipB64'=>base64_encode(gzencode($evXml)),
+            'erro'=>[['Codigo'=>'E1235','Descricao'=>'Synthetic']]])],
+        '201 event not base64'=>[201,'{"eventoXmlGZipB64":"!!not-base64!!"}'],
+        '201 event not gzip'=>[201,json_encode(['eventoXmlGZipB64'=>base64_encode($evXml)])]] as $label=>$answer){
+        $setWire([$answer]);
+        $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
+        $eexpect('cancellation '.$label.' is uncertain, never registered',($r['outcome']??null)==='uncertain'
+            &&($r['eventXml']??null)===null&&$fake->log===[$evPost]);
+    }
+    // SEFIN error codes surfaced from the stored answer: safe subset only (codes E0000, trimmed text, no markup).
+    $sefinBody=json_encode(['erros'=>[['Codigo'=>'E1235','Descricao'=>'Falha no <b>schema</b> '.str_repeat('x',400),
+        'Complemento'=>'<infDPS>secret</infDPS>'],['Codigo'=>'NOTACODE','Descricao'=>'ignored'],
+        ['Codigo'=>'E0234','Descricao'=>'Endereco do tomador obrigatorio']]]);
+    $sefinErr=\OCA\LibreFinanceNfse\Service\SefinErrors::parse($sefinBody);
+    $eexpect('sefinErrors parses E-codes from erro/erros, trims descriptions and drops markup and complements',
+        array_column($sefinErr,'code')===['E1235','E0234']&&mb_strlen($sefinErr[0]['description'])<=300
+        &&str_starts_with($sefinErr[0]['description'],'Falha no schema')&&!str_contains(json_encode($sefinErr),'infDPS')
+        &&\OCA\LibreFinanceNfse\Service\SefinErrors::parse('{"erro":{"codigo":"E0840","descricao":"x"}}')===[['code'=>'E0840','description'=>'x']]
+        &&\OCA\LibreFinanceNfse\Service\SefinErrors::parse('<xml/>')===[]
+        &&\OCA\LibreFinanceNfse\Service\SefinErrors::forStatus('reserved',$sefinBody)===[]);
+    // Alphanumeric access keys (SEFIN 1.8.0, XSD 1.02 TSChaveNFSe).
+    $akcls='OCA\\LibreFinanceNfse\\Service\\AccessKey';
+    $alnumKey='330455722'.'12ABC345000195'.'0000000000000000000164'.'AB1C'.'8';
+    $eexpect('alphanumeric access keys are valid and normalized (case, separators); malformed keys are not',
+        strlen($alnumKey)===50&&$akcls::isValid($alnumKey)&&$akcls::isValid(str_repeat('3',50))
+        &&$akcls::normalize(strtolower(substr($alnumKey,0,20)).'.'.substr($alnumKey,20))===$alnumKey
+        &&$akcls::normalize(substr($alnumKey,0,49))===null&&$akcls::normalize('A'.substr($alnumKey,1))===null);
     $setWire([[302,'{"sucesso":true}']]);
     $r=$emk(true,$fake)->cancel($ebind,$nfseKey,'1',$reasonText,$persist);
     $eexpect('3xx cancellation is never a final answer',($r['outcome']??null)==='uncertain'&&$fake->log===[$evPost]);
@@ -1964,10 +1998,48 @@ PHP;
         $eexpect('consultation of an absent cancellation event reopens only a fenced retry, without POST',
             $fake->log===[$evGet]&&($k3['cancellation']['status']??null)==='absent_after_consult'
             &&($k3['cancelConsultation']['outcome']??null)==='absent'&&($k3['cancellation']['retryAllowed']??null)===true);
-        $setWire([[200,'{"sucesso":true}']]);
+        // A definitive rejection (SEFIN E-codes in the body) is retryable, and re-keyable with a corrected reason.
+        $rejBody=json_encode(['erros'=>[['Codigo'=>'E1235','Descricao'=>'Synthetic schema failure','Complemento'=>'<x/>']]]);
+        $setWire([[400,$rejBody]]);
+        $kr1=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem);
+        $eexpect('a definitive 400 cancellation is rejected with its SEFIN error codes and stays retryable',
+            ($kr1['cancellation']['status']??null)==='rejected'&&($kr1['cancellation']['retryAllowed']??null)===true
+            &&($kr1['cancellation']['sefinErrors']??null)===[['code'=>'E1235','description'=>'Synthetic schema failure']]
+            &&($kr1['cancellation']['errorCode']??null)==='gateway_rejected_400'&&$fake->log===[$evPost]
+            &&($kr1['cancellation']['attempts']??0)===3&&!str_contains(json_encode($kr1),'<x/>'));
+        $eexpect('the status projection also carries the SEFIN error codes of the rejected cancellation',
+            array_column($svc->show($id,$cid,$did)['cancellation']['sefinErrors']??[],'code')===['E1235']);
+        $setWire([[400,$rejBody]]);
+        $kr2=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem);
+        $eexpect('the same request is sent again after a rejection (one POST, new attempt), never replayed',
+            ($kr2['submitted']??null)===true&&($kr2['cancellation']['status']??null)==='rejected'&&$fake->log===[$evPost]
+            &&($kr2['cancellation']['attempts']??0)===4);
+        $rekeyIdem='synthetic-rekey-'.$tag;
+        $rekeyReason='A corrected synthetic cancellation reason';
+        $setWire([[400,$rejBody]]);
+        $kr3=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'2',$rekeyReason,$rekeyIdem);
+        $rrow=$evRepo->findCancellation($id,$cid,$did)??[];
+        $eexpect('a rejected cancellation is re-keyed with a new idempotency key and reason, then sent',
+            ($kr3['submitted']??null)===true&&($kr3['cancellation']['attempts']??0)===5&&$fake->log===[$evPost]
+            &&($rrow['idempotency_sha256']??null)===hash('sha256',$rekeyIdem)&&($rrow['reason_text']??null)===$rekeyReason
+            &&($rrow['reason_code']??null)==='2'&&str_contains((string)($rrow['signed_event_xml']??''),$rekeyReason)
+            &&count($fetch('lfn_fiscal_cancellations','submission_id',$sid))===1);
+        $eexpect('a stale re-key (attempt moved on) changes nothing',
+            $evRepo->rekeyCancellation((int)$rrow['id'],4,hash('sha256','stale-key-0001'),hash('sha256','x'),'1',$reasonText)===false
+            &&($evRepo->findCancellation($id,$cid,$did)['idempotency_sha256']??null)===hash('sha256',$rekeyIdem));
+        // Back to the original identity, answered with the REAL SEFIN shape: HTTP 201 {eventoXmlGZipB64}.
+        $setWire([[201,$evJson($evXml)]]);
         $k4=$svc->cancel($id,$cid,$did,$cnpj,'restricted',true,$nfseKey,'1',$reasonText,$eidem);
-        $eexpect('explicit retry after consultation registers the cancellation under a new attempt',
-            ($k4['cancellation']['status']??null)==='registered'&&$fake->log===[$evPost]&&($k4['cancellation']['attempts']??0)===3);
+        $evFromPost=array_values(array_filter($fetch('lfn_fiscal_artifacts','submission_id',$sid),
+            static fn(array $x):bool=>$x['kind']==='cancellation_event_xml'))[0]??[];
+        $eexpect('explicit retry registers the cancellation from the real 201 answer and keeps its event XML',
+            ($k4['cancellation']['status']??null)==='registered'&&$fake->log===[$evPost]&&($k4['cancellation']['attempts']??0)===6
+            &&($k4['cancellation']['sefinErrors']??null)===[]&&($evFromPost['sha256']??null)===hash('sha256',$evXml)
+            &&($evFromPost['source']??null)==='cancel');
+        // Drop it so that the consultation below must fetch and preserve the authoritative event itself.
+        $dropEv=$edb->getQueryBuilder();
+        $dropEv->delete('lfn_fiscal_artifacts')->where($dropEv->expr()->eq('submission_id',$dropEv->createNamedParameter($sid,$eint)))
+            ->andWhere($dropEv->expr()->eq('kind',$dropEv->createNamedParameter('cancellation_event_xml')))->executeStatement();
         $eexpect('stale attempt cannot rewrite the registered cancellation',
             $evRepo->transition((int)$k4['cancellation']['id'],['uncertain','absent_after_consult'],2,'absent_after_consult')===false
             &&($evRepo->findCancellation($id,$cid,$did)['status']??null)==='registered');
@@ -2025,7 +2097,7 @@ PHP;
             $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$eint)))->executeStatement();
         }
     }
-    $eexpect('all issue-specific evidence assertions executed',$evidenceChecks>=60);
+    $eexpect('all issue-specific evidence assertions executed',$evidenceChecks>=73);
     // ---- Issuer profile schema 4: company fiscal settings ported from akaunting-nfse (no wire, fake transports only) ----
     $fiscalChecks=0;
     $fexpect=static function(string $label,bool $cond) use ($expect,&$fiscalChecks):void{
@@ -3008,7 +3080,9 @@ try{
     $x3=$svc->create($id,$cid,$docX,$cnpj,$ifacts);
     $iexpect('a write path persists the derived rejection before re-emitting',($irow($x2['nfse']['id'])['status']??null)==='rejected'
         &&($x3['replayed']??null)===false&&$x3['nfse']['id']!==$x2['nfse']['id']);
-    $wire->outcome='accepted';$wire->key='3304557'.str_pad('4',43,'0',STR_PAD_LEFT);
+    // SEFIN 1.8.0 alphanumeric access key (XSD 1.02 TSChaveNFSe) on this accepted NFS-e.
+    $xKey='330455722'.'12ABC345000195'.'0000000000000000000164'.'AB1C'.'8';
+    $wire->outcome='accepted';$wire->key=$xKey;
     $svc->submit($id,$cid,$docX,$cnpj,true,$irev,[],null);
     $iexpect('an accepted NFS-e cannot be discarded',
         $icode(static fn()=>$svc->discard($id,$cid,$docX,$cnpj))==='nfse_not_discardable'
@@ -3017,6 +3091,24 @@ try{
     $xhttp=$t->requestModule($a,$app,'POST',$nfseOf($docX).'/discard',['issuerCnpj'=>$cnpj]);
     $iexpect('the discard route refuses an accepted NFS-e (409)',($xhttp['code']??0)===409
         &&($xhttp['body']['error']??null)==='nfse_not_discardable');
+    $xst=$svc->status($id,$cid,$docX);
+    $iexpect('the invoice status carries the SEFIN error list (empty when accepted) and no cancellation yet',
+        ($xst['nfse']['accessKey']??null)===$xKey&&($xst['nfse']['sefinErrors']??null)===[]
+        &&array_key_exists('cancellation',$xst['nfse']??[])&&$xst['nfse']['cancellation']===null);
+    $xsub=$svc->substitute($id,$cid,$docX,$cnpj,'01','Synthetic substitution reason',[]);
+    $xsdraft=$isubs->draft($id,$cid,(int)($xsub['nfse']['draftId']??0));
+    $xsprep=$ienv!=='restricted'?['prepared'=>true,'xml'=>'<chSubstda>'.$xKey.'</chSubstda>']
+        :\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class)->prepare($id,$cid,
+        (int)$xsub['nfse']['draftId'],$cnpj,(string)($xsdraft['request_hash']??''),$irev,$ienv,'20261208','2026-12-10',
+        $xsub['nfse']['facts']);
+    $iexpect('an NFS-e with an alphanumeric access key can be substituted (chSubstda is the whole key, XSD 1.02 valid)',
+        ($xsub['nfse']['kind']??null)==='substitution'&&($xsub['nfse']['replacesAccessKey']??null)===$xKey
+        &&($xsprep['prepared']??null)===true&&str_contains((string)($xsprep['xml']??''),'<chSubstda>'.$xKey.'</chSubstda>')
+        &&!str_contains((string)($xsprep['xml']??''),str_repeat('9',50)));
+    $svc->discard($id,$cid,$docX,$cnpj);
+    $iexpect('discarding that substitution keeps the original accepted',
+        ($svc->status($id,$cid,$docX)['pendingSubstitution']??null)===null
+        &&($svc->status($id,$cid,$docX)['nfse']['status']??null)==='accepted');
     // Submission re-reads the invoice: a commercially cancelled invoice is no longer submitted.
     $docV=$mkInvoice('V',$taker,$catIssue,true);
     $svc->create($id,$cid,$docV,$cnpj,$ifacts);
@@ -3088,7 +3180,7 @@ try{
         $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$iint)))->executeStatement();
     }
 }
-$iexpect('all invoice emission assertions executed',$invoiceChecks>=43);
+$iexpect('all invoice emission assertions executed',$invoiceChecks>=46);
 // ---- E-mail of the accepted NFS-e to the taker (docs/TAKER-EMAIL.md); fake mailer, synthetic data, no wire ----
 $mailChecks=0;
 $mexpect=static function(string $label,bool $cond) use ($expect,&$mailChecks):void{
@@ -3595,6 +3687,19 @@ try{
         &&($r1['summary']['serviceMinor']??null)===20000&&($r1['summary']['issWithheldMinor']??null)===200
         &&($r1['summary']['issDueMinor']??null)===0&&($r1['summary']['irrfMinor']??null)===150
         &&($r1['summary']['withoutAuthorizedXml']??null)===1);
+    // vRetCSLL carries PIS + COFINS + CSLL withheld (NT 007/2026): the report keeps it as vRetCSLLMinor and splits it
+    // from the stored emission facts (federalWithheld) only when they add up to it.
+    $rsc='OCA\\LibreFinanceNfse\\Service\\NfseReportService';
+    $splitXml=str_replace('<vRetIRRF>1.50</vRetIRRF>','<vRetIRRF>1.50</vRetIRRF><vRetCSLL>4.65</vRetCSLL>',$rxml);
+    $splitFacts=json_encode(['federalWithheld'=>['irrf'=>'1.50','pis'=>'0.65','cofins'=>'3.00','csll'=>'1.00']]);
+    $bexpect('report: vRetCSLL kept as the PIS+COFINS+CSLL total and split from the stored facts when they reconcile',
+        ($rsc::values($splitXml)['vRetCSLLMinor']??null)===465&&($rsc::values($splitXml)['federalWithheldMinor']??null)===615
+        &&!array_key_exists('csllMinor',$rsc::values($splitXml)??[])
+        &&$rsc::socialSplit($splitFacts,465)===['pis'=>65,'cofins'=>300,'csll'=>100]
+        &&$rsc::socialSplit($splitFacts,500)===null&&$rsc::socialSplit(null,465)===null
+        &&$rsc::socialSplit(null,null)===['pis'=>0,'cofins'=>0,'csll'=>0]
+        &&in_array('vRetCSLLMinor',$rsc::COLUMNS,true)&&in_array('pisMinor',$rsc::COLUMNS,true)
+        &&array_key_exists('vRetCSLLMinor',$r1['summary'])&&array_key_exists('withheldSplitUnknown',$r1['summary']));
     $csv=$t->requestModule($a,$app,'GET',$cip.'/nfse-report?issuerCnpj='.$cnpj.'&competence=2026-12&environment='.$benv.'&format=csv',null);
     $bexpect('the report downloads as CSV',($csv['code']??0)===200
         &&str_starts_with((string)($csv['body']['unexpected_non_json']??''),'competence,status,environment,source'));
@@ -3788,6 +3893,29 @@ try{
     $aexpect2('an oversized ADN document keeps only its envelope metadata, size and hash',($bigDoc['accessKey']??null)===$kBig
         &&array_key_exists('nfseNumber',$bigDoc)&&$bigDoc['nfseNumber']===null&&($bigDoc['xmlSize']??0)===strlen($xBig)
         &&($bigDoc['xmlSha256']??null)===hash('sha256',$xBig)&&array_key_exists('xml',$bigOne)&&$bigOne['xml']===null);
+    // SEFIN 1.8.0: alphanumeric access keys (XSD 1.02 TSChaveNFSe), and the event types as the ADN reports them
+    // (words, not codes): CANCELAMENTO is a cancellation, CANCELAMENTO_POR_SUB a cancellation by substitution.
+    $kAlnum='330455722'.'12ABC345000195'.'0000000000000000000164'.'AB1C'.'8';
+    $xAlnum=$nfseXml($kAlnum,$cnpj,'11222333000181','40.00','9003');
+    $xEvtSub='<evento xmlns="http://www.sped.fazenda.gov.br/nfse"><infEvento Id="EVT2"><chNFSe>'.$kExt.'</chNFSe></infEvento></evento>';
+    $fake->log=[];$fake->urls=[];
+    $fake->script=[[200,$lote([[6,strtolower(substr($kAlnum,0,25)).'-'.substr($kAlnum,25),'NFSE',null,$xAlnum],
+        [7,$kLocal,'EVENTO','CANCELAMENTO',$xEvt],[8,$kExt,'EVENTO','CANCELAMENTO_POR_SUB',$xEvtSub]])],$none];
+    $s4=$adn->sync($id,$cid,$cnpj);
+    $alnumDoc=array_values(array_filter($adn->documents($id,$cid,$cnpj,'','',false,0,100)['documents'],
+        static fn(array $d):bool=>($d['nsu']??null)===6))[0]??[];
+    $aexpect2('an alphanumeric access key is stored whole (upper-cased, separators stripped) and read from the Id',
+        ($s4['stored']??null)===3&&($s4['lastNsu']??null)===8&&($alnumDoc['accessKey']??null)===$kAlnum
+        &&($alnumDoc['role']??null)==='emitted'&&$ascls::metadata($xAlnum)['key']===$kAlnum);
+    $rec4=$adn->status($id,$cid,$cnpj)['reconciliation'][$benv]??[];
+    $aexpect2('ADN CANCELAMENTO counts as a cancellation; CANCELAMENTO_POR_SUB only as a substitution cancellation',
+        ($rec4['cancellationEvents']??null)===2&&($rec4['cancelledElsewhere']??null)===2
+        &&($rec4['substitutionCancellationEvents']??null)===1);
+    $fake->log=[];$fake->script=[[200,'{}']];$alnumPath=true;
+    try{$guard->session($benv)->request(new \LibreCodeCoop\NfsePHP\Dto\HttpRequestData(method:'GET',
+        url:$adnBase.'/NFSe/'.$kAlnum.'/Eventos',headers:[],body:null,timeoutSeconds:5));}
+    catch(\Throwable $e){$alnumPath=$e->getMessage()!=='request not allowed';}
+    $aexpect2('the ADN guard allows the events of an alphanumeric access key',$alnumPath&&count($fake->log)===1);
 }finally{
     $bsession->setUser(null);
     foreach(['lfn_adn_documents','lfn_adn_cursors','lfn_bulk_runs','lfn_artifact_files','lfn_fiscal_artifacts',
@@ -3805,8 +3933,8 @@ try{
         @rmdir($adnRoot);
     }
 }
-$bexpect('all bulk assertions executed',$bulkChecks>=28);
-$aexpect2('all ADN assertions executed',$adnChecks>=27);
+$bexpect('all bulk assertions executed',$bulkChecks>=29);
+$aexpect2('all ADN assertions executed',$adnChecks>=30);
 // ---- Go-live (docs/EMIT-FROM-INVOICE.md, DPS-PREPARATION.md, ISSUER-PROFILES.md): withheld PIS/COFINS/IRRF/CSLL,
 // service defaults, taker address guard, indDest. Synthetic data, no wire; both pinned XSD releases ----
 $goliveChecks=0;
@@ -4034,14 +4162,14 @@ try{
 $gexpect('all go-live assertions executed',$goliveChecks>=19);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
-if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
+if(($evidenceChecks??0)>=74){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
 if(($fiscalChecks??0)>=24){echo 'LF_NFSE_FISCAL_SETTINGS_PASS'.PHP_EOL;}
 if(($policyChecks??0)>=23){echo 'LF_NFSE_POLICIES_PASS'.PHP_EOL;}
 if(($approxChecks??0)>=13){echo 'LF_NFSE_APPROXIMATE_PASS'.PHP_EOL;}
-if(($invoiceChecks??0)>=44){echo 'LF_NFSE_INVOICE_PASS'.PHP_EOL;}
+if(($invoiceChecks??0)>=47){echo 'LF_NFSE_INVOICE_PASS'.PHP_EOL;}
 if(($artifactChecks??0)>=24){echo 'LF_NFSE_ARTIFACTS_PASS'.PHP_EOL;}
 if(($mailChecks??0)>=41){echo 'LF_NFSE_EMAIL_PASS'.PHP_EOL;}
-if(($bulkChecks??0)>=29){echo 'LF_NFSE_BULK_PASS'.PHP_EOL;}
-if(($adnChecks??0)>=28){echo 'LF_NFSE_ADN_PASS'.PHP_EOL;}
+if(($bulkChecks??0)>=30){echo 'LF_NFSE_BULK_PASS'.PHP_EOL;}
+if(($adnChecks??0)>=31){echo 'LF_NFSE_ADN_PASS'.PHP_EOL;}
 if(($goliveChecks??0)>=20){echo 'LF_NFSE_GOLIVE_PASS'.PHP_EOL;}
 $t->finish();

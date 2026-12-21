@@ -111,7 +111,7 @@ final class InvoiceNfseService {
         if ($original === null || (int)$original['company_id'] !== $companyId || $original['status'] !== 'accepted') {
             throw new DomainException('nfse_not_accepted');
         }
-        if (preg_match('/^\d{50}$/D', (string)$original['access_key']) !== 1) {
+        if (!AccessKey::isValid((string)$original['access_key'])) {
             throw new DomainException('access_key_invalid_for_substitution');
         }
         // The replacement is submitted in the profile's current environment: it must be the original's.
@@ -717,7 +717,25 @@ final class InvoiceNfseService {
     /** @param array<string,mixed> $l @return array<string,mixed> */
     private function present(array $l): array {
         $facts = json_decode((string)$l['facts'], true);
-        return ['id' => (int)$l['id'], 'documentId' => (int)$l['document_id'], 'companyId' => (int)$l['company_id'],
+        // SEFIN's error codes of the submission and of its cancellation (safe subset, SefinErrors).
+        $sefinErrors = [];
+        $cancellation = null;
+        if ($l['submission_id'] !== null) {
+            $sub = $this->subs->find((int)$l['space_id'], (int)$l['company_id'], (int)$l['draft_id']);
+            if ($sub !== null) {
+                $sefinErrors = SefinErrors::forStatus((string)$sub['status'], $sub['response_body'] ?? null);
+                if ((string)$sub['status'] === 'accepted') {
+                    $c = $this->evidenceRepo->findCancellation((int)$l['space_id'], (int)$l['company_id'],
+                        (int)$l['draft_id']);
+                    $cancellation = $c === null ? null : ['status' => (string)$c['status'],
+                        'errorCode' => $c['error_code'], 'reasonCode' => (string)$c['reason_code'],
+                        'attempts' => (int)$c['attempts'],
+                        'retryAllowed' => in_array((string)$c['status'], FiscalEvidenceService::CANCEL_RETRYABLE, true),
+                        'sefinErrors' => SefinErrors::forStatus((string)$c['status'], $c['response_body'] ?? null)];
+                }
+            }
+        }
+        return ['sefinErrors' => $sefinErrors, 'cancellation' => $cancellation,'id' => (int)$l['id'], 'documentId' => (int)$l['document_id'], 'companyId' => (int)$l['company_id'],
             'draftId' => (int)$l['draft_id'], 'issuerCnpj' => (string)$l['issuer_cnpj'], 'kind' => (string)$l['kind'],
             'status' => (string)$l['status'], 'active' => !str_starts_with((string)$l['slot'], 'closed:'),
             'documentNumber' => $l['document_number'], 'categoryId' => $l['category_id'] === null ? null : (int)$l['category_id'],

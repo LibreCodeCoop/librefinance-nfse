@@ -5,7 +5,7 @@
   "license": "AGPL-3.0-or-later",
   "require": {
     "php": "^8.3",
-    "librecodeoop/nfse-php": "dev-main#ac71d8351211ec7d67334fc3b722936a264933c4"
+    "librecodeoop/nfse-php": "dev-main#8d6ec1262c30a417f4314058d336cb1cf9321ebd"
   },
   "autoload": {
     "psr-4": {

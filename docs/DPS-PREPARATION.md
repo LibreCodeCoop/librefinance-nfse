@@ -16,7 +16,7 @@ There is no UI for it.
 ## Runtime and packaging
 
 - Library: `librecodeoop/nfse-php` pinned to revision
-  `107b0971122c6d7dc293bf865b275b2607d4c619` (AGPL-3.0-or-later, same as this
+  `8d6ec1262c30a417f4314058d336cb1cf9321ebd` (AGPL-3.0-or-later, same as this
   app) through `composer.json`/`composer.lock`. Do not edit these files.
 - PHP >= 8.3 with extensions `dom`, `libxml`, `mbstring`, `openssl`
   (advertised in `appinfo/info.xml`). `soap` is not required: neither this app
@@ -97,9 +97,10 @@ take precedence, as in akaunting-nfse where they have no per-invoice decision:
     `vRetCP` = CP.
   - A withholding or own assessment without a profile CST is refused with
     `piscofins_cst_required` (the `piscofins` group requires `CST`). CP together with any other
-    federal withholding is refused with `federal_withheld_cp_combination_unsupported`: the pinned
-    nfse-php (ac71d83) writes `vRetCP` after `vRetIRRF`/`vRetCSLL`, against the XSD sequence
-    (`vRetCP`, `vRetIRRF`, `vRetCSLL`).
+    federal withholding is refused with `federal_withheld_cp_combination_unsupported`: nfse-php up to
+    ac71d83 wrote `vRetCP` after `vRetIRRF`/`vRetCSLL`, against the XSD sequence
+    (`vRetCP`, `vRetIRRF`, `vRetCSLL`). The pinned revision follows the XSD order; the refusal
+    stays until a CP combination is issued in production-restricted.
 - IBS/CBS: when the profile enables it, `indFinal`, `cIndOp`, `indDest`, `CST` and
   `cClassTrib` come from the profile (`finNFSe` 0); request `ibsCbs` keys may repeat them
   but a differing one is refused with `ibscbs_profile_conflict`. When it is disabled, the

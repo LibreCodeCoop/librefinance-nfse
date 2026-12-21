@@ -12,7 +12,7 @@ final class ModuleRegistrationListener implements IEventListener {
     public function handle(Event $event):void {
         if($event instanceof RegisterModulesEvent){
             $event->register(new ModuleDescriptor('librefinance_nfse',
-                'NFS-e Nacional (rascunhos)','Preparacao de documentos de servicos; emissao ainda nao habilitada',
+                'NFS-e Nacional','Emissão, cancelamento e substituição de NFS-e pela SEFIN Nacional, com produção opcional',
                 'librefinance_nfse.page.index'));
         }
     }

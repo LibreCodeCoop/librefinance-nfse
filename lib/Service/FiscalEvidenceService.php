@@ -57,6 +57,11 @@ final class FiscalEvidenceService {
         'evidence_too_large', 'permission_denied', 'module_disabled', 'core_file_store_unsupported'];
     public const REASON_CODES = ['1', '2', '9'];
     public const CANCEL_SUBMITTABLE = ['reserved', 'not_sent', 'absent_after_consult'];
+    /**
+     * States a cancellation POST may (again) be sent from: the submittable ones plus a definitive rejection
+     * by SEFIN (4xx, nothing registered), which the operator may retry or re-key with a corrected reason.
+     */
+    public const CANCEL_RETRYABLE = ['reserved', 'not_sent', 'absent_after_consult', 'rejected'];
     public const CANCEL_AMBIGUOUS = ['signing', 'submitting', 'uncertain'];
     public const SIGNING_FENCE_AFTER = 300;
     private const DOC_CONSULTABLE = ['submitting', 'uncertain', 'absent_after_consult'];
@@ -303,6 +308,7 @@ final class FiscalEvidenceService {
         if ((string)$row['status'] !== 'accepted' || $row['access_key'] === null) {
             throw new DomainException('submission_not_accepted');
         }
+        $expectedAccessKey = AccessKey::clean($expectedAccessKey);
         if (!hash_equals((string)$row['access_key'], $expectedAccessKey)) {
             throw new DomainException('access_key_mismatch');
         }
@@ -320,18 +326,40 @@ final class FiscalEvidenceService {
         $id = (int)$can['id'];
         if (!hash_equals((string)$can['idempotency_sha256'], $idemSha)
             || !hash_equals((string)$can['request_sha256'], $requestSha)) {
-            throw new DomainException('cancellation_conflict');
+            if ((string)$can['status'] !== 'rejected') {
+                throw new DomainException('cancellation_conflict');
+            }
+            // SEFIN definitively refused the earlier request (nothing registered): the operator may correct
+            // the reason and/or use a new idempotency key. The row is re-keyed, fenced on its observed
+            // rejected state and attempt; the earlier attempt stays in the evidence events.
+            if (!$this->repo->rekeyCancellation($id, (int)$can['attempts'], $idemSha, $requestSha, $reasonCode, $reason)) {
+                throw new DomainException('submission_in_progress');
+            }
+            $can = $this->repo->findCancellation($spaceId, $companyId, $draftId) ?? $can;
+            if (!hash_equals((string)$can['idempotency_sha256'], $idemSha)
+                || !hash_equals((string)$can['request_sha256'], $requestSha)) {
+                throw new DomainException('cancellation_conflict');
+            }
         }
         $st = (string)$can['status'];
         if (in_array($st, self::CANCEL_AMBIGUOUS, true)) {
             throw new DomainException('consultation_required');
         }
-        if (!in_array($st, self::CANCEL_SUBMITTABLE, true)) {
+        if (!in_array($st, self::CANCEL_RETRYABLE, true)) {
             return ['cancellation' => $this->presentCancellation($can, $environment), 'replayed' => true, 'submitted' => false];
         }
         $observed = (int)$can['attempts'];
         $attempt = $observed + 1;
-        if (!$this->repo->transition($id, self::CANCEL_SUBMITTABLE, $observed, 'signing', ['error_code' => null], $attempt)) {
+        $reset = ['error_code' => null];
+        if ($st === 'rejected') {
+            // The rejected answer belongs to the earlier attempt (its hash and code stay in the evidence events and
+            // its SEFIN codes in the log): the row only carries the answer of the attempt it reports.
+            $this->logger->info('librefinance_nfse rejected cancellation retried', ['app' => 'librefinance_nfse',
+                'cancellationId' => $id, 'attempt' => $attempt, 'previousResponseSha256' => $can['response_sha256'],
+                'previousSefinErrors' => array_column(SefinErrors::parse($can['response_body'] ?? null), 'code')]);
+            $reset += ['http_status' => null, 'response_sha256' => null, 'response_body' => null];
+        }
+        if (!$this->repo->transition($id, self::CANCEL_RETRYABLE, $observed, 'signing', $reset, $attempt)) {
             throw new DomainException('submission_in_progress');
         }
         $key = (string)$row['access_key'];
@@ -355,6 +383,17 @@ final class FiscalEvidenceService {
         $fresh = $this->repo->findCancellation($spaceId, $companyId, $draftId) ?? $can;
         if ($recorded === 'ok') {
             $this->publishRequestArtifact($row, $fresh, $uid);
+            $eventXml = $out['eventXml'] ?? null;
+            if ((string)$fresh['status'] === 'registered' && is_string($eventXml) && $eventXml !== ''
+                && strlen($eventXml) <= self::XML_MAX) {
+                // The registered event SEFIN returned (eventoXmlGZipB64), already checked against this key.
+                try {
+                    $this->storeArtifact($row, 'cancellation_event_xml', 'application/xml', $eventXml, 1, 'cancel', $uid);
+                } catch (\Throwable $e) {
+                    $this->logger->warning('librefinance_nfse cancellation event artifact not stored',
+                        ['app' => 'librefinance_nfse', 'cancellationId' => $id, 'exception' => $e::class]);
+                }
+            }
         }
         return ['cancellation' => $this->presentCancellation($fresh, $environment), 'replayed' => false, 'submitted' => true,
             'recorded' => $recorded === 'ok'];
@@ -905,6 +944,7 @@ final class FiscalEvidenceService {
             'signedXmlSha256' => $r['signed_xml_sha256'], 'certificateFingerprint' => $r['certificate_fingerprint'],
             'responseSha256' => $r['response_sha256'], 'accessKey' => $r['access_key'],
             'nfseNumber' => $r['nfse_number'], 'issuedAt' => $r['issued_at'], 'errorCode' => $r['error_code'],
+            'sefinErrors' => SefinErrors::forStatus((string)$r['status'], $r['response_body'] ?? null),
             'attempts' => (int)$r['attempts'],
             'consultationRequired' => in_array((string)$r['status'], FiscalSubmissionService::AMBIGUOUS, true),
             'createdAt' => (int)$r['created_at'], 'updatedAt' => (int)$r['updated_at'],
@@ -928,8 +968,11 @@ final class FiscalEvidenceService {
             'attempts' => (int)$c['attempts'], 'signedEventSha256' => $c['signed_event_sha256'],
             'httpStatus' => $c['http_status'] === null ? null : (int)$c['http_status'],
             'responseSha256' => $c['response_sha256'], 'errorCode' => $c['error_code'],
+            'sefinErrors' => SefinErrors::forStatus($status, $c['response_body'] ?? null),
+            'reasonText' => (string)$c['reason_text'],
             'consultationRequired' => in_array($status, self::CANCEL_AMBIGUOUS, true),
-            'retryAllowed' => in_array($status, self::CANCEL_SUBMITTABLE, true),
+            // A definitive rejection can be retried (same request) or re-keyed with a corrected reason.
+            'retryAllowed' => in_array($status, self::CANCEL_RETRYABLE, true),
             'environment' => $environment, 'restrictedOnly' => $environment === 'restricted',
             // A cancellation event never confers fiscal validity of its own.
             'productionFiscalValidity' => false, 'authorizationStatus' => null,

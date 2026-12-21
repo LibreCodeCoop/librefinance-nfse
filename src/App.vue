@@ -8,7 +8,10 @@ import axios from '@nextcloud/axios'
 import { generateUrl } from '@nextcloud/router'
 const props=defineProps({spaceId:{type:Number,required:true},embedded:{type:Boolean,default:false}})
 const base='/apps/librefinance_nfse/api/spaces/'+props.spaceId
-const today=new Date().toLocaleDateString('sv-SE')
+// Business dates follow the workspace calendar the core sends with each space (core docs/DATES.md).
+let spaceZone=''
+const zoneToday=()=>new Date().toLocaleDateString('sv-SE',spaceZone?{timeZone:spaceZone}:{})
+const today=zoneToday()
 const companies=ref([])
 const selectedCompanyId=ref(0)
 const municipalityCode=ref('')
@@ -42,6 +45,14 @@ async function load(){
     if(!companies.value.some(c=>c.id===Number(selectedCompanyId.value))) selectedCompanyId.value=0
     const space=spaces.data.spaces.find(s=>Number(s.id)===props.spaceId)
     canEdit.value=['owner','manager','operator'].includes(space?.role)
+    spaceZone=space?.timezone||''
+    const spaceToday=zoneToday()
+    if(spaceToday!==today){
+      if(competence.value===today)competence.value=spaceToday
+      if(paramCompetence.value===today)paramCompetence.value=spaceToday
+      if(taxForm.value.effectiveFrom===today)taxForm.value.effectiveFrom=spaceToday
+      if(report.value.competence===today.slice(0,7))report.value.competence=spaceToday.slice(0,7)
+    }
   } catch(e){error.value=e.response?.data?.error||e.message}
 }
 async function more(){
@@ -281,9 +292,9 @@ async function savePolicy(){
   }catch(e){if(seq===policySeq)error.value=e.response?.data?.error||e.message}
   finally{policyBusy.value=false}
 }
-function resetTaxForm(){taxForm.value={associationId:0,taxCode:'',identity:'',role:'',effectiveFrom:today,justification:''}}
-// The server refuses a revision starting before today (Brazil) or on/before the current start once that has begun.
-const brazilToday=()=>new Date().toLocaleDateString('sv-SE',{timeZone:'America/Sao_Paulo'})
+function resetTaxForm(){taxForm.value={associationId:0,taxCode:'',identity:'',role:'',effectiveFrom:zoneToday(),justification:''}}
+// The server refuses a revision starting before today (workspace calendar) or on/before the current start once that has begun.
+const brazilToday=zoneToday
 function dayAfter(ymd){const d=new Date(ymd+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+1);return d.toISOString().slice(0,10)}
 function startRevision(a){const t=brazilToday(),next=dayAfter(a.current.effectiveFrom)
   taxForm.value={associationId:a.current.id,taxCode:a.taxCode,identity:a.current.identity,
@@ -313,7 +324,7 @@ const sourceKindLabels={independent_estimate:'Estimativa de instituição indepe
 const simplesLabels={1:'1 · Não optante',2:'2 · MEI',3:'3 · ME/EPP (Simples Nacional)'}
 const approxSources=ref([])
 const approxMeta=ref(null)
-const emptyApprox=()=>({nationalServiceCode:'',simplesOption:'',competenceFrom:today,competenceUntil:'',sourceKind:'',
+const emptyApprox=()=>({nationalServiceCode:'',simplesOption:'',competenceFrom:zoneToday(),competenceUntil:'',sourceKind:'',
   sourceName:'',sourceVersion:'',sourceReference:'',federalPercent:'',statePercent:'',municipalPercent:''})
 const approxForm=ref(emptyApprox())
 const approxBusy=ref(false)

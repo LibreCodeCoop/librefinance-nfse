@@ -18,6 +18,9 @@ final class Application extends App implements IBootstrap {
         // in core 0.18.68 or later, and it is never dispatched by older cores.
         $context->registerEventListener('OCA\LibreFinance\PublicAPI\RegisterFiscalDocumentSourcesEvent',
             \OCA\LibreFinanceNfse\Listener\FiscalDocumentSourceListener::class);
+        // This app's screen inside the LibreFinance page (core 0.18.80 or later; by name, as above).
+        $context->registerEventListener(\OCA\LibreFinanceNfse\Listener\ScreensListener::EVENT,
+            \OCA\LibreFinanceNfse\Listener\ScreensListener::class);
         // Administrator-owned system config only; empty (default) means unavailable.
         $context->registerService(\OCA\LibreFinanceNfse\Service\FiscalCredentialProvider::class,
             static fn($c)=>new \OCA\LibreFinanceNfse\Service\RenderedFiscalCredentialProvider(

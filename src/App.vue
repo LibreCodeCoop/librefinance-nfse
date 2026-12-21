@@ -894,6 +894,13 @@ onMounted(load)
           <span v-if="invState.nfse.nfseNumber"> · NFS-e {{invState.nfse.nfseNumber}}</span>
           <span v-if="invState.nfse.accessKey"> · chave {{invState.nfse.accessKey}}</span>
           <span v-if="invState.nfse.environment==='restricted'"> · produção restrita, sem validade fiscal</span></p>
+        <ul v-if="invState.nfse && invState.nfse.sefinErrors && invState.nfse.sefinErrors.length" class="lfn-error" data-test="invoice-nfse-sefin-errors">
+          <li v-for="e in invState.nfse.sefinErrors" :key="e.code+e.description"><strong>{{e.code}}</strong> {{e.description}}</li></ul>
+        <p v-if="invState.nfse && invState.nfse.cancellation" data-test="invoice-nfse-cancellation">Cancelamento: <strong>{{invState.nfse.cancellation.status}}</strong>
+          <span v-if="invState.nfse.cancellation.errorCode"> ({{invState.nfse.cancellation.errorCode}})</span>
+          <span v-if="invState.nfse.cancellation.status==='rejected'"> · corrija a justificativa e envie novamente</span></p>
+        <ul v-if="invState.nfse && invState.nfse.cancellation && invState.nfse.cancellation.sefinErrors.length" class="lfn-error" data-test="invoice-nfse-cancel-sefin-errors">
+          <li v-for="e in invState.nfse.cancellation.sefinErrors" :key="e.code+e.description"><strong>{{e.code}}</strong> {{e.description}}</li></ul>
         <p v-else>Nenhuma NFS-e ativa para esta fatura.</p>
         <p v-if="invState.pendingSubstitution">Substituição pendente: {{invState.pendingSubstitution.status}} (rascunho {{invState.pendingSubstitution.draftId}})</p>
         <div v-if="invState.files && invState.files.length" data-test="invoice-nfse-files"><p>Arquivos no Nextcloud:</p><ul>
@@ -901,7 +908,8 @@ onMounted(load)
             <code v-if="f.path">{{f.path}}</code><span v-if="f.errorCode"> ({{f.errorCode}})</span>
             <button v-if="canEdit" type="button" :disabled="invBusy" @click="invDownload(f)">Baixar</button></li></ul></div>
         <details><summary>Histórico ({{invState.history.length}})</summary><ul>
-          <li v-for="h in invState.history" :key="h.id">#{{h.id}} {{h.kind}} · {{h.status}} · {{h.accessKey || '—'}}</li></ul></details>
+          <li v-for="h in invState.history" :key="h.id">#{{h.id}} {{h.kind}} · {{h.status}} · {{h.accessKey || '—'}}
+            <span v-for="e in (h.sefinErrors||[])" :key="e.code+e.description"> · <strong>{{e.code}}</strong> {{e.description}}</span></li></ul></details>
         <template v-if="canEdit">
           <label class="lfn-form">Fatos fiscais (JSON opcional: nationalTaxCode, nbs, issRate, ibsCbs, recipient.address…)
             <textarea v-model="invFacts" rows="3" spellcheck="false"></textarea></label>
@@ -972,6 +980,9 @@ onMounted(load)
         <p>Emitidas: {{reportData.summary.issued}} · canceladas: {{reportData.summary.cancelled}} · substituídas: {{reportData.summary.substituted}}</p>
         <p>Serviços: {{money(reportData.summary.serviceMinor)}} · ISS: {{money(reportData.summary.issMinor)}}
           (retido {{money(reportData.summary.issWithheldMinor)}}) · federais retidos: {{money(reportData.summary.federalWithheldMinor)}}</p>
+        <p>Retenções: IRRF {{money(reportData.summary.irrfMinor)}} · PIS {{money(reportData.summary.pisMinor)}} · COFINS {{money(reportData.summary.cofinsMinor)}}
+          · CSLL {{money(reportData.summary.csllMinor)}} · vRetCSLL (PIS+COFINS+CSLL) {{money(reportData.summary.vRetCSLLMinor)}} · CP {{money(reportData.summary.cpMinor)}}</p>
+        <p v-if="reportData.summary.withheldSplitUnknown" class="lfn-hint">{{reportData.summary.withheldSplitUnknown}} nota(s) sem a separação de PIS/COFINS/CSLL registrada: o total retido está só em vRetCSLL.</p>
         <p v-if="reportData.summary.withoutAuthorizedXml" class="lfn-hint">{{reportData.summary.withoutAuthorizedXml}} nota(s) sem XML autorizado preservado: impostos não incluídos (consulte a nota para obtê-lo).</p>
         <p v-if="reportData.adn.emittedNotKnownLocally" class="lfn-hint">ADN: {{reportData.adn.emittedNotKnownLocally}} nota(s) emitida(s) fora do LibreFinance nesta competência ({{money(reportData.adn.serviceMinor)}}).</p>
       </template>
@@ -985,7 +996,8 @@ onMounted(load)
           <span v-if="c.lastSuccessAt"> · {{when(c.lastSuccessAt)}}</span><span v-if="c.lastError"> · erro: {{c.lastError}}</span></p>
         <p v-for="(r,env) in adnState.reconciliation" :key="env">{{environmentLabel(env)}}: {{r.documents}} documentos ·
           emitidas conhecidas {{r.emittedKnownLocally}} · emitidas fora do LibreFinance {{r.emittedNotKnownLocally}} ·
-          recebidas {{r.byRole.received}} · canceladas fora daqui {{r.cancelledElsewhere}}</p>
+          recebidas {{r.byRole.received}} · canceladas fora daqui {{r.cancelledElsewhere}}
+          <span v-if="r.substitutionCancellationEvents"> · canceladas por substituição {{r.substitutionCancellationEvents}}</span></p>
         <div v-if="adnDocs.length" class="lfn-table"><table>
           <thead><tr><th>NSU</th><th>Número</th><th>Competência</th><th>Valor</th><th>Tomador</th><th>Chave</th></tr></thead>
           <tbody><tr v-for="d in adnDocs" :key="d.id"><td>{{d.nsu}}</td><td>{{d.nfseNumber}}</td><td>{{d.competence}}</td>

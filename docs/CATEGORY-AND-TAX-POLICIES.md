@@ -98,11 +98,17 @@ negative amount is `tax_line_invalid` and a sum beyond `PHP_INT_MAX` is
 `amount_out_of_range`.
 
 `documentFiscalAmounts($spaceId, $companyId, $documentId, $date)` reads the invoice with
-`FinanceApi::documents()` and resolves each line's `taxRuleId` to its code. A line
-without a `taxRuleId` is skipped only when it carries no tax and no withholding; with
-either it fails with `tax_line_unresolvable` (the core stores a null `taxRuleId` for
-multi-component tax lines, which cannot be classified to one fiscal identity). It fails
-closed with `tax_rules_unavailable` until the core exposes tax rules (below).
+`FinanceApi::documents()` and resolves each line's `taxRuleId` to its code. A
+multi-component line (core `taxRuleIds`, stored with a null `taxRuleId`) is classified
+per component when the core exposes `taxComponents` on the line (`{taxRuleId, code, kind,
+rateBps, inclusive, taxMinor, withheldMinor, baseMinor, recorded}`): each component's
+rule id is resolved to its code and contributes its own tax or withheld amount, base and
+rate, and the components must add up to the line's stored amounts. A component without a
+core rule (historical recorded withholdings imported from Akaunting are source evidence,
+`recorded: true`) or that does not add up fails with `tax_line_unresolvable`, as does a
+taxed line without a rule on a core that does not expose `taxComponents`. A line without
+tax and withholding is skipped. It fails closed with `tax_rules_unavailable` until the
+core exposes tax rules (below).
 
 DPS preparation (`docs/DPS-PREPARATION.md`) does not take withheld federal amounts
 yet and is unchanged. The emission slice will pass `dps.vRetIRRF`, `dps.vRetCSLL`,
@@ -126,5 +132,5 @@ public function taxRules(int $spaceId, string $moduleId, int $afterId = 0): arra
 The module calls it only when it exists (`method_exists`): the list then returns the
 rules (`taxCatalogAvailable: true`), creation refuses an unknown code (`tax_not_found`)
 and `documentFiscalAmounts` works. Until then the code is typed by the operator and only
-its format is checked. Documents expose one `taxRuleId` per line; a multi-component
-line would also need a per-component breakdown from the core.
+its format is checked. Documents expose `taxRuleId` per line and, on a core that offers
+it, the per-component breakdown `taxComponents` of multi-component lines.

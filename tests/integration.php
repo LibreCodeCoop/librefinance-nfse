@@ -129,7 +129,7 @@ $t->checkModule('save issuer profile revision',$a,$app,'POST',$ip,$profile,201,
     static fn(array $v):bool=>($v['revision']??null)===1);
 $t->checkModule('profile defaults to the restricted environment and series 00001',$a,$app,'GET',$ip,null,200,
     static fn(array $v):bool=>($v['profile']['environment']??null)==='restricted'&&($v['profile']['dpsSeries']??null)==='00001'
-        &&($v['profile']['schemaVersion']??null)===4);
+        &&($v['profile']['schemaVersion']??null)===5);
 $t->checkModule('identical profile replays revision',$a,$app,'POST',$ip,$profile,200,
     static fn(array $v):bool=>($v['replayed']??null)===true);
 $t->checkModule('changed profile appends revision',$a,$app,'POST',$ip,
@@ -158,7 +158,10 @@ $facts=['nationalTaxCode'=>'010101','nbs'=>'115011000','issWithholding'=>1,'issR
     'approximateTaxes'=>['federal'=>'13.45','state'=>'0.00','municipal'=>'2.00'],
     'ibsCbs'=>['indFinal'=>0,'operationIndicator'=>'100301','recipientIndicator'=>0,
         'cst'=>'000','classification'=>'000001'],
-    'recipient'=>['document'=>'11222333000181','name'=>'Synthetic Recipient']];
+    // cIndOp 100301 needs the complete taker address (recipient_address_required_for_ibscbs, SEFIN E0234).
+    'recipient'=>['document'=>'11222333000181','name'=>'Synthetic Recipient',
+        'address'=>['municipalityCode'=>'3304557','postalCode'=>'20040020','street'=>'Rua Sintetica','number'=>'100',
+            'district'=>'Centro']]];
 $req=['issuerCnpj'=>$cnpj,'expectedRequestHash'=>$hash,'expectedProfileRevision'=>4,
     'environment'=>'restricted','schemaRelease'=>'20261208','fiscalDate'=>'2026-12-10','facts'=>$facts];
 $t->checkModule('inconsistent profile blocks preparation',$a,$app,'POST',$prep,
@@ -211,12 +214,24 @@ $t->checkModule('prepared DPS carries draft amount and explicit recipient',$a,$a
             && str_contains((string)$v['xml'],'11222333000181')
             && ($v['xmlSha256']??null)===hash('sha256',(string)$v['xml']);
     });
-$partialAddress=array_replace_recursive($facts,['recipient'=>['address'=>['municipalityCode'=>'3304557']]]);
+// Address format checks on an operation other than 100301 (no address required) and without the base address.
+$facts101=array_replace_recursive($facts,['ibsCbs'=>['operationIndicator'=>'100101']]);unset($facts101['recipient']['address']);
+$t->checkModule('cIndOp 100301 refuses a missing taker address (E0234 guard)',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>array_replace($facts,['recipient'=>array_diff_key($facts['recipient'],['address'=>1])])]),422,
+    static fn(array $v):bool=>in_array('recipient_address_required_for_ibscbs',$v['codes']??[],true)&&!isset($v['xml']));
+$t->checkModule('cIndOp 100301 refuses a taker address without district (E0234 guard)',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>array_replace($facts,['recipient'=>array_replace($facts['recipient'],
+        ['address'=>array_diff_key($facts['recipient']['address'],['district'=>1])])])]),422,
+    static fn(array $v):bool=>in_array('recipient_address_required_for_ibscbs',$v['codes']??[],true)&&!isset($v['xml']));
+$t->checkModule('another cIndOp prepares without a taker address',$a,$app,'POST',$prep,
+    array_replace($req,['facts'=>$facts101]),200,
+    static fn(array $v):bool=>($v['prepared']??null)===true&&!str_contains((string)$v['xml'],'<end>'));
+$partialAddress=array_replace_recursive($facts101,['recipient'=>['address'=>['municipalityCode'=>'3304557']]]);
 $t->checkModule('partial recipient address rejected by the library builder',$a,$app,'POST',$prep,
     array_replace($req,['facts'=>$partialAddress]),422,
     static fn(array $v):bool=>($v['error']??null)==='dps_build_rejected' && ($v['prepared']??true)===false
         && !isset($v['xml']) && ($v['details']??[])!==[]);
-$streetOnly=array_replace_recursive($facts,['recipient'=>['address'=>['street'=>'Rua A']]]);
+$streetOnly=array_replace_recursive($facts101,['recipient'=>['address'=>['street'=>'Rua A']]]);
 $t->checkModule('street-only recipient address is not silently dropped',$a,$app,'POST',$prep,
     array_replace($req,['facts'=>$streetOnly]),422,
     static fn(array $v):bool=>in_array('recipient_address_incomplete_or_invalid',$v['codes']??[],true)
@@ -225,12 +240,12 @@ foreach(['numeric postal code'=>['postalCode'=>12345678],
     'numeric municipality with street'=>['municipalityCode'=>3550308,'street'=>'Rua A'],
     'unknown address key'=>['cep'=>'20040020']] as $label=>$badAddress){
     $t->checkModule('non-string or unknown recipient address value rejected: '.$label,$a,$app,'POST',$prep,
-        array_replace($req,['facts'=>array_replace($facts,['recipient'=>array_replace($facts['recipient'],['address'=>$badAddress])])]),422,
+        array_replace($req,['facts'=>array_replace($facts101,['recipient'=>array_replace($facts101['recipient'],['address'=>$badAddress])])]),422,
         static fn(array $v):bool=>in_array('recipient_address_incomplete_or_invalid',$v['codes']??[],true)
             && ($v['prepared']??true)===false && !isset($v['xml']));
 }
 $t->checkModule('empty recipient address object is treated as absent',$a,$app,'POST',$prep,
-    array_replace($req,['facts'=>array_replace($facts,['recipient'=>array_replace($facts['recipient'],['address'=>[]])])]),200,
+    array_replace($req,['facts'=>array_replace($facts101,['recipient'=>array_replace($facts101['recipient'],['address'=>[]])])]),200,
     static fn(array $v):bool=>($v['prepared']??null)===true);
 $fullAddress=array_replace_recursive($facts,['recipient'=>['address'=>['municipalityCode'=>'3304557',
     'postalCode'=>'20040020','street'=>'Rua A & B','number'=>'10','district'=>'Centro & Cia']]]);
@@ -2050,15 +2065,20 @@ PHP;
         'PIS/COFINS CST outside TSTipoCST (76)'=>[['pisCofinsCst'=>'76'],'piscofins_cst_invalid'],
         'PIS/COFINS CST as JSON number'=>[['pisCofinsCst'=>1],'piscofins_cst_invalid'],
         'PIS/COFINS retention with 2 digits'=>[['pisCofinsRetentionType'=>'10'],'piscofins_retention_type_invalid'],
-        'PIS/COFINS retention 1 (withheld amounts not modelled)'=>[['pisCofinsRetentionType'=>'1'],'piscofins_retention_type_invalid'],
-        'PIS/COFINS retention 3 (withheld amounts not modelled)'=>[['pisCofinsRetentionType'=>'3'],'piscofins_retention_type_invalid'],
-        'PIS/COFINS retention 9 (withheld amounts not modelled)'=>[['pisCofinsRetentionType'=>'9'],'piscofins_retention_type_invalid'],
+        'PIS/COFINS retention as JSON number'=>[['pisCofinsRetentionType'=>4],'piscofins_retention_type_invalid'],
+        'PIS/COFINS retention with a letter'=>[['pisCofinsRetentionType'=>'A'],'piscofins_retention_type_invalid'],
         'IBS/CBS flag as string'=>[['ibsCbsEnabled'=>'yes'],'ibscbs_enabled_invalid'],
         'IBS/CBS enabled without cIndOp'=>[['ibsCbsEnabled'=>true,'ibsCbsIndDest'=>'0','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_operation_indicator_missing'],
         'IBS/CBS enabled without indDest'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_ind_dest_missing'],
         'IBS/CBS enabled without CST'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsClassification'=>'000001'],'ibscbs_cst_missing'],
         'IBS/CBS enabled without cClassTrib'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000'],'ibscbs_classification_missing'],
         'IBS/CBS indDest 2'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'2','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_ind_dest_invalid'],
+        'IBS/CBS indDest 1 (dest group not built)'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'1','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_ind_dest_unsupported'],
+        'default cTribNac with 5 digits'=>[['defaultNationalTaxCode'=>'01010'],'default_national_tax_code_invalid'],
+        'default cTribMun with 4 characters'=>[['defaultMunicipalTaxCode'=>'0001'],'default_municipal_tax_code_invalid'],
+        'default NBS with letters'=>[['defaultNbs'=>'11502200A'],'default_nbs_invalid'],
+        'default ISS rate with one decimal'=>[['defaultIssRate'=>'2.5'],'default_iss_rate_invalid'],
+        'default NBS as JSON number'=>[['defaultNbs'=>115022000],'default_nbs_invalid'],
         'IBS/CBS indFinal 2'=>[['ibsCbsEnabled'=>true,'ibsCbsIndFinal'=>'2','ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_ind_final_invalid'],
         'IBS/CBS cIndOp with 5 digits'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'10030','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000','ibsCbsClassification'=>'000001'],'ibscbs_operation_indicator_invalid'],
         'IBS/CBS CST with 2 digits'=>[['ibsCbsEnabled'=>true,'ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'00','ibsCbsClassification'=>'000001'],'ibscbs_cst_invalid'],
@@ -2081,7 +2101,7 @@ PHP;
     $t->checkModule('fiscal settings: complete company settings saved as a schema 4 revision',$a,$app,'POST',$ip,$full,201,
         static fn(array $v):bool=>($v['revision']??null)===$r1);
     $saved=$t->checkModule('fiscal settings: stored, normalized and dependent ISSQN details cleared',$a,$app,'GET',$ip,null,200,
-        static fn(array $v):bool=>($v['profile']['schemaVersion']??null)===4&&($v['profile']['uf']??null)==='RJ'
+        static fn(array $v):bool=>($v['profile']['schemaVersion']??null)===5&&($v['profile']['uf']??null)==='RJ'
             &&($v['profile']['municipalityName']??null)==='Rio de Janeiro'&&($v['profile']['providerPhone']??null)==='+55 (21) 3333-4444'
             &&($v['profile']['providerEmail']??null)==='fiscal@example.com'&&($v['profile']['issRetentionType']??null)==='2'
             &&($v['profile']['issqnSuspensionType']??null)==='1'&&($v['profile']['issqnSuspensionProcess']??null)===str_repeat('1',30)
@@ -2608,10 +2628,38 @@ try{
     $docLines=new \ReflectionMethod(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class,'documentTaxLines');
     $dl=static fn(array $lines)=>$docLines->invoke(null,$lines,[7=>'PIS_X']);
     $pexpect('a document tax line without a single tax rule is unresolvable unless it carries no tax',
-        $dl([['taxRuleId'=>null,'taxMinor'=>0,'withheldMinor'=>0],['taxRuleId'=>7,'taxMinor'=>0,'withheldMinor'=>65]])
-            ===[['taxCode'=>'PIS_X','taxMinor'=>0,'withheldMinor'=>65]]
-        &&$pcode(static fn()=>$dl([['taxRuleId'=>null,'taxMinor'=>12,'withheldMinor'=>0]]))==='tax_line_unresolvable'
-        &&$pcode(static fn()=>$dl([['taxRuleId'=>null,'taxMinor'=>0,'withheldMinor'=>3]]))==='tax_line_unresolvable');
+        $dl([['taxRuleId'=>null,'taxMinor'=>0,'withheldMinor'=>0,'baseMinor'=>500],
+            ['taxRuleId'=>7,'taxMinor'=>0,'withheldMinor'=>65,'baseMinor'=>10000]])
+            ===[['taxCode'=>'PIS_X','taxMinor'=>0,'withheldMinor'=>65,'baseMinor'=>10000]]
+        &&$pcode(static fn()=>$dl([['taxRuleId'=>null,'taxMinor'=>12,'withheldMinor'=>0,'baseMinor'=>0]]))==='tax_line_unresolvable'
+        &&$pcode(static fn()=>$dl([['taxRuleId'=>null,'taxMinor'=>0,'withheldMinor'=>3,'baseMinor'=>0]]))==='tax_line_unresolvable');
+    // Multi-component lines (core taxRuleIds, FinanceApi::documents() taxComponents): one fiscal line per component.
+    $dlc=static fn(array $lines)=>$docLines->invoke(null,$lines,[7=>'PIS_X',8=>'COFINS_X',9=>'IRRF_X']);
+    // array_replace, not `+`: the union keeps the left-hand defaults and would silently drop the overrides.
+    $comp=static fn(?int $rule,int $tax,int $held,int $bps,array $extra=[]):array=>array_replace(['taxRuleId'=>$rule,
+        'code'=>'C','kind'=>$held>0?'withholding':'sales','rateBps'=>$bps,'inclusive'=>false,'taxMinor'=>$tax,
+        'withheldMinor'=>$held,'baseMinor'=>100000,'recorded'=>false],$extra);
+    $multi=static fn(array $components,int $held=5150,int $tax=0):array=>['taxRuleId'=>null,'taxMinor'=>$tax,
+        'withheldMinor'=>$held,'baseMinor'=>100000,'taxComponents'=>$components];
+    $pis3=[$comp(7,0,650,65),$comp(8,0,3000,300),$comp(9,0,1500,150)];
+    $pexpect('a multi-component line yields one fiscal line per component with its rule code, amount, base and rate',
+        $dlc([$multi($pis3)])===[
+            ['taxCode'=>'PIS_X','taxMinor'=>0,'withheldMinor'=>650,'baseMinor'=>100000,'rateBps'=>65],
+            ['taxCode'=>'COFINS_X','taxMinor'=>0,'withheldMinor'=>3000,'baseMinor'=>100000,'rateBps'=>300],
+            ['taxCode'=>'IRRF_X','taxMinor'=>0,'withheldMinor'=>1500,'baseMinor'=>100000,'rateBps'=>150]]);
+    $pexpect('multi-component lines fail closed: recorded evidence, no rule, unknown rule, amounts that do not add up',
+        $pcode(static fn()=>$dlc([$multi([$comp(null,0,5150,0,['recorded'=>true])])]))==='tax_line_unresolvable'
+        &&$pcode(static fn()=>$dlc([$multi([$comp(null,0,5150,0)])]))==='tax_line_unresolvable'
+        &&$pcode(static fn()=>$dlc([$multi([$comp(99,0,5150,0)])]))==='tax_not_found'
+        &&$pcode(static fn()=>$dlc([$multi($pis3,5151)]))==='tax_line_unresolvable'
+        &&$pcode(static fn()=>$dlc([$multi([])]))==='tax_line_unresolvable');
+    $tas=\OCA\LibreFinanceNfse\Service\TaxAssociationService::class;
+    $pexpect('an inclusive rule or component counts its tax back into the service value, withholding never',
+        $tas::lineInclusiveTaxMinor(['taxRuleId'=>5,'taxMinor'=>476],[5=>true])===476
+        &&$tas::lineInclusiveTaxMinor(['taxRuleId'=>5,'taxMinor'=>476],[5=>false])===0
+        &&$tas::lineInclusiveTaxMinor($multi([$comp(6,476,0,500,['inclusive'=>true]),$comp(9,0,143,150)],143,476),[])===476
+        &&$tas::lineInclusiveTaxMinor($multi($pis3),[])===0
+        &&$tas::lineInclusiveTaxMinor(['taxRuleId'=>null,'taxMinor'=>0],[])===0);
     $pexpect('a revision may keep the start of a revision that has not begun yet',
         ($taxes->revise($id,$cid,$cnpj,(int)$irrf2['id'],'irrf','provider_due',$tomorrow,
             'Synthetic correction before the start')['revision']??null)===3);
@@ -2640,7 +2688,7 @@ $irev=(int)$iprof['revision'];$ienv=(string)$iprof['environment'];
 $t->checkModule('invoice: issuer profile complete for the emission checks',$a,$app,'GET',$ready,null,200,
     static fn(array $v):bool=>($v['profileComplete']??null)===true);
 // Operator classification facts; the taker comes from the invoice contact, not from here.
-$ifacts=$facts;unset($ifacts['recipient']);
+$ifacts=$facts;$ifacts['recipient']=['address'=>$facts['recipient']['address']];
 if(($iprof['ibsCbsEnabled']??false)===true){unset($ifacts['ibsCbs']);}
 if(($iprof['issRetentionType']??null)!==null){unset($ifacts['issWithholding']);}
 $icat=static function(string $code) use ($t,$a,$base):int{
@@ -2851,10 +2899,10 @@ try{
             (string)($sprep['xml']??''))===1);
     $oprep=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class)->prepare($id,$cid,
         $first['draftId'],$cnpj,(string)($isubs->draft($id,$cid,$first['draftId'])['request_hash']??''),$irev,$ienv,
-        $ienv==='production'?'20260209':'20261208','2026-12-10',$first['facts']+['federalWithheld'=>['irrf'=>'1.50','csll'=>'0.80']]);
+        $ienv==='production'?'20260209':'20261208','2026-12-10',$first['facts']+['federalWithheld'=>['irrf'=>'1.50']]);
     $iexpect('an ordinary draft has no subst group and carries withheld federal amounts',($oprep['prepared']??null)===true
         &&!str_contains((string)$oprep['xml'],'<subst>')&&preg_match('#<vRetIRRF>1\.50</vRetIRRF>#',(string)$oprep['xml'])===1
-        &&preg_match('#<vRetCSLL>0\.80</vRetCSLL>#',(string)$oprep['xml'])===1&&!str_contains((string)$oprep['xml'],'<vRetCP>'));
+        &&!str_contains((string)$oprep['xml'],'<vRetCSLL>')&&!str_contains((string)$oprep['xml'],'<vRetCP>'));
     $bad=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class)->prepare($id,$cid,
         $first['draftId'],$cnpj,(string)($isubs->draft($id,$cid,$first['draftId'])['request_hash']??''),$irev,$ienv,
         $ienv==='production'?'20260209':'20261208','2026-12-10',$first['facts']+['federalWithheld'=>['irrf'=>'1.5','pis'=>'1.00']]);
@@ -3009,9 +3057,10 @@ try{
         $cCode===($hasRules?'federal_withheld_cp_combination_unsupported':'tax_rules_unavailable')
         &&$draftCount()===$drafts0&&$svc->status($id,$cid,$docC)['history']===[]);
     $wCode=$icode(static fn()=>$svc->create($id,$cid,$docW,$cnpj,$ifacts));
-    $iexpect('withheld PIS/COFINS are refused at emission',
-        $wCode===($hasRules?'pis_cofins_withheld_unsupported':'tax_rules_unavailable')
-        &&$draftCount()===$drafts0&&$svc->status($id,$cid,$docW)['history']===[]);
+    $wFacts=$hasRules?($svc->status($id,$cid,$docW)['nfse']['facts']['federalWithheld']??null):null;
+    $iexpect('withheld PIS is carried at emission (no longer refused)',
+        $hasRules?($wCode==='no_error'&&$wFacts===['pis'=>'0.65'])
+            :($wCode==='tax_rules_unavailable'&&$draftCount()===$drafts0&&$svc->status($id,$cid,$docW)['history']===[]));
     if(!$hasRules){
         $iexpect('an inclusive tax invoice fails closed without the core tax rules',
             $icode(static fn()=>$svc->create($id,$cid,$docI,$cnpj,$ifacts))==='tax_rules_unavailable');
@@ -3755,6 +3804,231 @@ try{
 }
 $bexpect('all bulk assertions executed',$bulkChecks>=28);
 $aexpect2('all ADN assertions executed',$adnChecks>=27);
+// ---- Go-live (docs/EMIT-FROM-INVOICE.md, DPS-PREPARATION.md, ISSUER-PROFILES.md): withheld PIS/COFINS/IRRF/CSLL,
+// service defaults, taker address guard, indDest. Synthetic data, no wire; both pinned XSD releases ----
+$goliveChecks=0;
+$gexpect=static function(string $label,bool $cond) use ($expect,&$goliveChecks):void{
+    $goliveChecks++;$expect('go-live: '.$label,$cond);
+};
+$gdb=\OCP\Server::get(\OCP\IDBConnection::class);
+$gint=\OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT;
+$gsession=\OCP\Server::get(\OCP\IUserSession::class);
+$gsession->setUser(\OCP\Server::get(\OCP\IUserManager::class)->get($a));
+try{
+    $gcur=$t->requestModule($a,$app,'GET',$ip,null)['body']['profile']??[];
+    $gcore=['issuerCnpj'=>$cnpj,'municipalityCode'=>(string)($gcur['municipalityCode']??''),
+        'serviceCode'=>(string)($gcur['serviceCode']??''),'simplesOption'=>'1','simplesApuration'=>null,'specialRegime'=>'0',
+        'issqnTaxation'=>'1','credentialRef'=>(string)($gcur['credentialRef']??''),
+        'municipalRegistration'=>$gcur['municipalRegistration']??null,'environment'=>(string)($gcur['environment']??'restricted'),
+        'dpsSeries'=>(string)($gcur['dpsSeries']??'00001')];
+    // The company settings of the go-live (akaunting-nfse: situacao_tributaria 1, tipo_retencao 4, tipo_retencao_iss 1,
+    // IBS/CBS cIndOp 100301, indDest 0, CST 000, cClassTrib 000001, indFinal 0) plus the service defaults.
+    $gsettings=['issRetentionType'=>'1','pisCofinsCst'=>'1','pisCofinsRetentionType'=>'4','ibsCbsEnabled'=>true,
+        'ibsCbsIndFinal'=>'0','ibsCbsOperationIndicator'=>'100301','ibsCbsIndDest'=>'0','ibsCbsCst'=>'000',
+        'ibsCbsClassification'=>'000001','defaultNationalTaxCode'=>'010101','defaultMunicipalTaxCode'=>'001',
+        'defaultNbs'=>'115022000','issqnSuspensionType'=>'','issqnSuspensionProcess'=>''];
+    $gbad=$t->requestModule($a,$app,'POST',$ip,array_replace($gcore,$gsettings,['ibsCbsIndDest'=>'1']));
+    $gexpect('indDest 1 is refused in the issuer profile',($gbad['code']??0)===422
+        &&($gbad['body']['error']??null)==='ibscbs_ind_dest_unsupported');
+    $gbad2=$t->requestModule($a,$app,'POST',$ip,array_replace($gcore,$gsettings,['defaultNationalTaxCode'=>'1010']));
+    $gexpect('a malformed default cTribNac is refused',($gbad2['code']??0)===422
+        &&($gbad2['body']['error']??null)==='default_national_tax_code_invalid');
+    $gsave=$t->requestModule($a,$app,'POST',$ip,array_replace($gcore,$gsettings));
+    $grev=(int)($gsave['body']['revision']??0);
+    $gexpect('every tpRetPisCofins code is accepted: the go-live settings (retention 4) are saved',
+        ($gsave['code']??0)===201&&$grev>0);
+    $gprof=$t->requestModule($a,$app,'GET',$ip,null)['body']['profile']??[];
+    $gexpect('schema 5 profile stores the service defaults and the PIS/COFINS settings',
+        ($gprof['schemaVersion']??null)===5&&($gprof['defaultNationalTaxCode']??null)==='010101'
+        &&($gprof['defaultMunicipalTaxCode']??null)==='001'&&($gprof['defaultNbs']??null)==='115022000'
+        &&array_key_exists('defaultIssRate',$gprof)&&$gprof['defaultIssRate']===null
+        &&($gprof['pisCofinsCst']??null)==='01'&&($gprof['pisCofinsRetentionType']??null)==='4');
+    $gready=$t->requestModule($a,$app,'GET',$ready,null)['body']??[];
+    $gexpect('the go-live profile is locally ready',($gready['profileComplete']??null)===true&&($gready['revision']??null)===$grev);
+    $genv=(string)($gprof['environment']??'restricted');
+    // The profile exactly as DpsPreparationService reads it (for the direct both-release builds below).
+    $gsvcProfile=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\IssuerProfileService::class)->get($id,$cid,$cnpj)['profile']??[];
+    $gEnvs=\OCA\LibreFinanceNfse\Service\DpsPreparationService::ENVIRONMENTS;
+    $gprep=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\DpsPreparationService::class);
+    $grc=new \ReflectionClass($gprep);
+    $gbuild=$grc->getMethod('buildData');$gvalidate=$grc->getMethod('validateWithPinnedSchemas');$gdraft=$grc->getMethod('draft');
+    $gnode=static function(string $xml,string $path):?string{
+        $d=new DOMDocument();
+        if($xml===''||!@$d->loadXML($xml)){return null;}
+        $n=(new DOMXPath($d))->query($path);
+        return $n!==false&&$n->length===1?$n->item(0)->textContent:null;
+    };
+    $gp=static fn(string $tag):string=>"//*[local-name()='piscofins']/*[local-name()='".$tag."']";
+    $gl=static fn(string $tag):string=>"//*[local-name()='".$tag."']";
+    // Both pinned releases (1.01 production 20260209, 1.02 restricted 20261208) for one draft and its facts.
+    $gboth=static function(int $draftId,array $facts) use ($gbuild,$gvalidate,$gdraft,$gprep,$gEnvs,$id,$cid,$gsvcProfile):array{
+        $out=[];
+        foreach($gEnvs as $env=>$e){
+            [$codes,$dps]=$gbuild->invoke($gprep,$id,$cid,$gdraft->invoke($gprep,$id,$cid,$draftId),$gsvcProfile,$facts,$e,'');
+            if($codes!==[]||$dps===null){$out[$env]=['codes'=>$codes,'xml'=>'','errors'=>['not built']];continue;}
+            $xml=(new \LibreCodeCoop\NfsePHP\Xml\XmlBuilder())->buildDps($dps,$e[1]);
+            $out[$env]=['codes'=>[],'xml'=>$xml,'errors'=>$gvalidate->invoke($gprep,$xml,$e[1])];
+        }
+        return $out;
+    };
+    // No request codes: cTribNac, cTribMun and NBS come from the profile defaults.
+    $gfacts=['approximateTaxes'=>['federal'=>'13.45','state'=>'0.00','municipal'=>'2.00'],
+        'recipient'=>['address'=>$facts['recipient']['address']]];
+    $gsvc=$mkInv(new class{},new class{});
+    $gdoc=$mkInvoice('GA',$taker,$catIssue,true);
+    $gplain=$gsvc->create($id,$cid,$gdoc,$cnpj,$gfacts);
+    $gpf=$gplain['nfse']['facts']??[];
+    $gpd=(int)($gplain['nfse']['draftId']??0);
+    $gpr=$gprep->prepare($id,$cid,$gpd,$cnpj,(string)($gdraft->invoke($gprep,$id,$cid,$gpd)['request_hash']??''),$grev,$genv,
+        $gEnvs[$genv][1],'2026-12-10',$gpf);
+    $gexpect('facts without codes take the profile defaults (cTribNac 010101, cTribMun 001, NBS 115022000)',
+        !array_key_exists('nationalTaxCode',$gpf)&&($gpr['prepared']??null)===true
+        &&$gnode((string)$gpr['xml'],$gl('cTribNac'))==='010101'&&$gnode((string)$gpr['xml'],$gl('cTribMun'))==='001'
+        &&$gnode((string)$gpr['xml'],$gl('cNBS'))==='115022000');
+    $gexpect('an invoice without withholding sends CST 01 without tpRetPisCofins nor vRetCSLL',
+        $gnode((string)$gpr['xml'],$gp('CST'))==='01'&&$gnode((string)$gpr['xml'],$gl('tpRetPisCofins'))===null
+        &&$gnode((string)$gpr['xml'],$gl('vRetCSLL'))===null);
+    $gover=$gprep->prepare($id,$cid,$gpd,$cnpj,(string)($gdraft->invoke($gprep,$id,$cid,$gpd)['request_hash']??''),$grev,$genv,
+        $gEnvs[$genv][1],'2026-12-10',$gpf+['nationalTaxCode'=>'010201','nbs'=>'115011000']);
+    $gexpect('request codes still override the defaults',($gover['prepared']??null)===true
+        &&$gnode((string)$gover['xml'],$gl('cTribNac'))==='010201'&&$gnode((string)$gover['xml'],$gl('cNBS'))==='115011000');
+    $gnoAddr=$gpf;unset($gnoAddr['recipient']['address']);
+    $gna=$gprep->prepare($id,$cid,$gpd,$cnpj,(string)($gdraft->invoke($gprep,$id,$cid,$gpd)['request_hash']??''),$grev,$genv,
+        $gEnvs[$genv][1],'2026-12-10',$gnoAddr);
+    $gexpect('cIndOp 100301 from the profile refuses a taker without address (E0234 guard)',($gna['prepared']??null)===false
+        &&in_array('recipient_address_required_for_ibscbs',$gna['codes']??[],true)&&!isset($gna['xml']));
+    $gdest=$gprep->prepare($id,$cid,$gpd,$cnpj,(string)($gdraft->invoke($gprep,$id,$cid,$gpd)['request_hash']??''),$grev,$genv,
+        $gEnvs[$genv][1],'2026-12-10',$gpf+['ibsCbs'=>['recipientIndicator'=>1]]);
+    $gexpect('a request indDest 1 is refused (profile conflict, never sent)',($gdest['prepared']??null)===false
+        &&in_array('ibscbs_profile_conflict',$gdest['codes']??[],true));
+    $gbothPlain=$gboth($gpd,$gpf);
+    $gexpect('the plain invoice DPS is XSD-valid in both pinned releases',
+        ($gbothPlain['production']['errors']??['x'])===[]&&($gbothPlain['restricted']['errors']??['x'])===[]);
+    // The contact's billing address becomes the taker address when unambiguous (TakerAddressResolver).
+    $gtaker=(int)$t->check('go-live: customer with a billing address',$a,'POST',$base.'/contacts',
+        ['name'=>'Synthetic Address Taker '.$tag,'kind'=>'both','taxId'=>'11.444.777/0001-61',
+            'profile'=>['billingAddress'=>['line1'=>'Rua das Flores, 120, Sala 3, Icaraí','city'=>'Niterói','region'=>'RJ',
+                'postalCode'=>'24220-000','country'=>'BR']]],201)['id'];
+    $gadoc=$mkInvoice('GB',$gtaker,$catIssue,true);
+    $gaddr=$gsvc->create($id,$cid,$gadoc,$cnpj,['approximateTaxes'=>$gfacts['approximateTaxes']]);
+    $gexpect('the contact billing address is mapped to the taker address (IBGE from city and UF, offline)',
+        ($gaddr['nfse']['facts']['recipient']['address']??null)===['municipalityCode'=>'3303302','postalCode'=>'24220000',
+            'street'=>'Rua das Flores','number'=>'120','district'=>'Icaraí','complement'=>'Sala 3']);
+    $hasRulesG=method_exists(\OCA\LibreFinance\PublicAPI\FinanceApi::class,'taxRules');
+    if(!$hasRulesG){
+        foreach(['withheld PIS+COFINS+IRRF+CSLL facts','both releases with CSLL','both releases without CSLL',
+            'own PIS/COFINS','CP stays refused with other withholding',
+            'one multi-component line PIS+COFINS+IRRF','one multi-component line PIS+COFINS+IRRF+CSLL'] as $skip){
+            $gexpect($skip.' (skipped: the core has no FinanceApi::taxRules)',true);
+        }
+    }else{
+        $gitaxes=\OCP\Server::get(\OCA\LibreFinanceNfse\Service\TaxAssociationService::class);
+        $grule=static function(string $name,string $kind,int $bps,string $identity,string $role)
+            use ($t,$a,$inv,$base,$tag,$gitaxes,$id,$cid,$cnpj):int{
+            $code=strtoupper('G'.$name.'_'.$tag);
+            $rule=(int)($t->checkModule('go-live: core tax rule '.$code,$a,$inv,'POST',$base.'/tax-rules',
+                ['code'=>$code,'label'=>'Synthetic '.$name,'country'=>'BR','kind'=>$kind,'rateBps'=>$bps,
+                    'inclusive'=>false,'validFrom'=>'2026-01-01','validThrough'=>null,
+                    'sourceRef'=>'synthetic:go-live'],201)['id']??0);
+            $gitaxes->create($id,$cid,$cnpj,$code,$identity,$role,'2026-01-01','Synthetic confirmation of '.$code);
+            return $rule;
+        };
+        $gline=static fn(string $d,int $rule):array=>['description'=>$d,'quantity'=>1,'unitPriceMinor'=>10000,'taxRuleId'=>$rule];
+        // The core keeps one tax rule per line: one service line per withheld tax.
+        [$gPis,$gCofins,$gIrrf,$gCsll]=[$grule('PIS','withholding',65,'pis','withheld_by_payer'),
+            $grule('COFINS','withholding',300,'cofins','withheld_by_payer'),$grule('IRRF','withholding',150,'irrf','withheld_by_payer'),
+            $grule('CSLL','withholding',100,'csll','withheld_by_payer')];
+        $gwLines=[$gline('Synthetic service',$gPis),$gline('Synthetic service',$gCofins),$gline('Synthetic service',$gIrrf)];
+        $gw4=$mkInvoice('GW',$taker,$catIssue,true,$gwLines);
+        $gw3=$mkInvoice('GX',$taker,$catIssue,true,[...$gwLines,$gline('Synthetic service',$gCsll)]);
+        $g4=$gsvc->create($id,$cid,$gw4,$cnpj,$gfacts);
+        $g3=$gsvc->create($id,$cid,$gw3,$cnpj,$gfacts);
+        $gexpect('withheld PIS+COFINS+IRRF+CSLL facts',
+            ($g4['nfse']['facts']['federalWithheld']??null)==['pis'=>'0.65','cofins'=>'3.00','irrf'=>'1.50']
+            &&($g3['nfse']['facts']['federalWithheld']??null)==['pis'=>'0.65','cofins'=>'3.00','irrf'=>'1.50','csll'=>'1.00']
+            &&($g3['nfse']['amountMinor']??null)===40000);
+        $gb3=$gboth((int)$g3['nfse']['draftId'],$g3['nfse']['facts']);
+        $gok3=true;
+        foreach($gb3 as $r){
+            $gok3=$gok3&&$r['errors']===[]&&$gnode($r['xml'],$gp('CST'))==='01'&&$gnode($r['xml'],$gp('tpRetPisCofins'))==='3'
+                &&$gnode($r['xml'],$gl('vRetIRRF'))==='1.50'&&$gnode($r['xml'],$gl('vRetCSLL'))==='4.65'
+                &&$gnode($r['xml'],$gl('vRetCP'))===null&&$gnode($r['xml'],$gp('vPis'))===null;
+        }
+        $gexpect('both releases with CSLL: XSD-valid, tpRetPisCofins 3, vRetCSLL = PIS+COFINS+CSLL 4.65, vRetIRRF 1.50',
+            $gok3&&count($gb3)===2);
+        $gb4=$gboth((int)$g4['nfse']['draftId'],$g4['nfse']['facts']);
+        $gok4=true;
+        foreach($gb4 as $r){
+            $gok4=$gok4&&$r['errors']===[]&&$gnode($r['xml'],$gp('tpRetPisCofins'))==='4'
+                &&$gnode($r['xml'],$gl('vRetCSLL'))==='3.65'&&$gnode($r['xml'],$gl('vRetIRRF'))==='1.50';
+        }
+        $gexpect('both releases without CSLL: XSD-valid, tpRetPisCofins 4 (company default), vRetCSLL 3.65',
+            $gok4&&count($gb4)===2);
+        $gown=$gboth((int)$g4['nfse']['draftId'],$g4['nfse']['facts']+['pisCofinsOwn'=>['base'=>'300.00','pisRate'=>'0.65',
+            'pis'=>'1.95','cofinsRate'=>'3.00','cofins'=>'9.00']]);
+        $gexpect('own PIS/COFINS',($gown['production']['errors']??['x'])===[]&&($gown['restricted']['errors']??['x'])===[]
+            &&$gnode($gown['restricted']['xml'],$gp('vBCPisCofins'))==='300.00'&&$gnode($gown['restricted']['xml'],$gp('pAliqPis'))==='0.65'
+            &&$gnode($gown['restricted']['xml'],$gp('vPis'))==='1.95'&&$gnode($gown['restricted']['xml'],$gp('pAliqCofins'))==='3.00'
+            &&$gnode($gown['restricted']['xml'],$gp('vCofins'))==='9.00');
+        $gCp=$grule('CP','withholding',1100,'cp','withheld_by_payer');
+        $gcpDoc=$mkInvoice('GC',$taker,$catIssue,true,[$gline('Synthetic service',$gCp),$gline('Synthetic service',$gPis)]);
+        $gexpect('CP stays refused with other withholding',
+            $icode(static fn()=>$gsvc->create($id,$cid,$gcpDoc,$cnpj,$gfacts))==='federal_withheld_cp_combination_unsupported');
+        // Real LibreCode invoices: ONE service line withholding PIS 0.65% + COFINS 3% + IRRF 1.5% (+ CSLL 1%) through
+        // the core multi-component contract (taxRuleIds). Classified per component when the core exposes
+        // FinanceApi::documents() taxComponents; an older core fails closed with tax_line_unresolvable.
+        // Hand calculation on 1000.00: PIS 6.50, COFINS 30.00, IRRF 15.00, CSLL 10.00.
+        $gmline=static fn(array $rules):array=>[['description'=>'Synthetic consulting service','quantity'=>1,
+            'unitPriceMinor'=>100000,'taxRuleIds'=>$rules]];
+        $gm3=$mkInvoice('GM',$taker,$catIssue,true,$gmline([$gPis,$gCofins,$gIrrf]));
+        $gm4=$mkInvoice('GN',$taker,$catIssue,true,$gmline([$gPis,$gCofins,$gIrrf,$gCsll]));
+        $gmRead=\OCP\Server::get(\OCA\LibreFinance\PublicAPI\FinanceApi::class)->documents($id,
+            \OCA\LibreFinanceNfse\Service\DraftService::MODULE,[$gm3],'invoice')['documents'][0]['lines'][0]??[];
+        if(!array_key_exists('taxComponents',$gmRead)){
+            $gexpect('one multi-component line PIS+COFINS+IRRF fails closed on a core without taxComponents',
+                ($gmRead['withheldMinor']??null)===5150
+                &&$icode(static fn()=>$gsvc->create($id,$cid,$gm3,$cnpj,$gfacts))==='tax_line_unresolvable');
+            $gexpect('one multi-component line PIS+COFINS+IRRF+CSLL fails closed on a core without taxComponents',
+                $icode(static fn()=>$gsvc->create($id,$cid,$gm4,$cnpj,$gfacts))==='tax_line_unresolvable');
+        }else{
+            $gmc3=$gsvc->create($id,$cid,$gm3,$cnpj,$gfacts);
+            $gmb3=$gboth((int)$gmc3['nfse']['draftId'],$gmc3['nfse']['facts']);
+            $gmok3=count($gmb3)===2;
+            foreach($gmb3 as $r){
+                $gmok3=$gmok3&&$r['errors']===[]&&$gnode($r['xml'],$gp('tpRetPisCofins'))==='4'
+                    &&$gnode($r['xml'],$gl('vRetCSLL'))==='36.50'&&$gnode($r['xml'],$gl('vRetIRRF'))==='15.00'
+                    &&$gnode($r['xml'],$gl('vServ'))==='1000.00';
+            }
+            $gexpect('one multi-component line PIS+COFINS+IRRF: per-component facts, vServ 1000.00, XSD-valid in both releases',
+                ($gmc3['nfse']['facts']['federalWithheld']??null)==['pis'=>'6.50','cofins'=>'30.00','irrf'=>'15.00']
+                &&($gmc3['nfse']['amountMinor']??null)===100000&&$gmok3);
+            $gmc4=$gsvc->create($id,$cid,$gm4,$cnpj,$gfacts);
+            $gmb4=$gboth((int)$gmc4['nfse']['draftId'],$gmc4['nfse']['facts']);
+            $gmok4=count($gmb4)===2;
+            foreach($gmb4 as $r){
+                $gmok4=$gmok4&&$r['errors']===[]&&$gnode($r['xml'],$gp('tpRetPisCofins'))==='3'
+                    &&$gnode($r['xml'],$gl('vRetCSLL'))==='46.50'&&$gnode($r['xml'],$gl('vRetIRRF'))==='15.00';
+            }
+            $gexpect('one multi-component line PIS+COFINS+IRRF+CSLL: tpRetPisCofins 3, vRetCSLL 46.50, XSD-valid',
+                ($gmc4['nfse']['facts']['federalWithheld']??null)==['pis'=>'6.50','cofins'=>'30.00','irrf'=>'15.00','csll'=>'10.00']
+                &&($gmc4['nfse']['amountMinor']??null)===100000&&$gmok4);
+        }
+    }
+    $gnoCst=$gbuild->invoke($gprep,$id,$cid,$gdraft->invoke($gprep,$id,$cid,$gpd),['pisCofinsCst'=>null]+$gsvcProfile,
+        $gpf+['federalWithheld'=>['pis'=>'0.65']],$gEnvs[$genv],'')[0];
+    $gexpect('a PIS/COFINS/CSLL withholding without the profile CST is refused',in_array('piscofins_cst_required',$gnoCst,true));
+    $gexpect('tpRetPisCofins follows the withheld set (XSD TSTipoRetPISCofins)',
+        \OCA\LibreFinanceNfse\Service\DpsPreparationService::pisCofinsRetentionCode(true,true,false,'1')==='1'
+        &&\OCA\LibreFinanceNfse\Service\DpsPreparationService::pisCofinsRetentionCode(false,false,true,'4')==='8'
+        &&\OCA\LibreFinanceNfse\Service\DpsPreparationService::pisCofinsRetentionCode(false,false,false,'4')===null);
+}finally{
+    $gsession->setUser(null);
+    foreach(['lfn_submission_events','lfn_submissions','lfn_invoice_nfse'] as $table){
+        $q=$gdb->getQueryBuilder();
+        $q->delete($table)->where($q->expr()->eq('space_id',$q->createNamedParameter($id,$gint)))->executeStatement();
+    }
+}
+$gexpect('all go-live assertions executed',$goliveChecks>=19);
 if($failures!==[]){throw new \RuntimeException('credential resolver failures: '.implode('; ',$failures));}
 if(($submissionChecks??0)>=30){echo 'LF_NFSE_SUBMISSION_PASS'.PHP_EOL;}
 if(($evidenceChecks??0)>=60){echo 'LF_NFSE_EVIDENCE_PASS'.PHP_EOL;}
@@ -3766,4 +4040,5 @@ if(($artifactChecks??0)>=24){echo 'LF_NFSE_ARTIFACTS_PASS'.PHP_EOL;}
 if(($mailChecks??0)>=41){echo 'LF_NFSE_EMAIL_PASS'.PHP_EOL;}
 if(($bulkChecks??0)>=29){echo 'LF_NFSE_BULK_PASS'.PHP_EOL;}
 if(($adnChecks??0)>=28){echo 'LF_NFSE_ADN_PASS'.PHP_EOL;}
+if(($goliveChecks??0)>=20){echo 'LF_NFSE_GOLIVE_PASS'.PHP_EOL;}
 $t->finish();

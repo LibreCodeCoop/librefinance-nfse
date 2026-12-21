@@ -361,36 +361,50 @@ final class InvoiceNfseService {
         }
         $derived['recipient']['document'] = $takerDocument;
         $derived['recipient']['name'] = mb_substr($takerName, 0, 150);
+        if (!array_key_exists('address', $derived['recipient'])) {
+            // The contact's billing address, only when every DPS part is unambiguous (TakerAddressResolver);
+            // an address in the request facts (operator correction) takes precedence.
+            $address = TakerAddressResolver::fromContactSnapshot($snapshot);
+            if ($address !== null) {
+                $derived['recipient']['address'] = $address;
+            }
+        }
 
         // Taxes: withheld federal amounts and ISS withholding from the company's tax associations.
         $taxed = false;
         foreach ($document['lines'] as $line) {
-            if ($line['taxRuleId'] !== null || (int)$line['taxMinor'] !== 0 || (int)$line['withheldMinor'] !== 0) {
+            if ($line['taxRuleId'] !== null || (int)$line['taxMinor'] !== 0 || (int)$line['withheldMinor'] !== 0
+                || (array_key_exists('taxComponents', $line) && is_array($line['taxComponents'])
+                    && $line['taxComponents'] !== [])) {
                 $taxed = true;
             }
         }
-        unset($derived['federalWithheld'], $derived[self::DERIVED]);
+        unset($derived['federalWithheld'], $derived['pisCofinsOwn'], $derived[self::DERIVED]);
         $inclusive = [];
         if ($taxed) {
             $amounts = $this->taxes->documentFiscalAmounts($spaceId, $companyId, $documentId, $competence);
             $inclusive = is_array($amounts['inclusiveByRuleId'] ?? null) ? $amounts['inclusiveByRuleId']
                 : $this->taxes->ruleInclusiveMap($spaceId);
-            // Withheld PIS/COFINS have no place in this DPS yet: refuse instead of silently dropping them.
-            if ((int)($amounts['pisCofinsWithheldMinor']['pis'] ?? 0) + (int)($amounts['pisCofinsWithheldMinor']['cofins'] ?? 0) > 0) {
-                throw new DomainException('pis_cofins_withheld_unsupported');
-            }
+            // Withheld federal taxes (akaunting-nfse FederalTaxPayloadFacts): IRRF -> vRetIRRF, CP -> vRetCP and
+            // PIS + COFINS + CSLL -> vRetCSLL with the matching tpRetPisCofins (DpsPreparationService).
             $withheld = [];
-            foreach (['irrf' => 'vRetIRRF', 'csll' => 'vRetCSLL', 'cp' => 'vRetCP'] as $key => $field) {
-                if ((int)($amounts['dps'][$field] ?? 0) > 0) {
-                    $withheld[$key] = self::decimal((int)$amounts['dps'][$field]);
+            foreach (['irrf', 'csll', 'cp', 'pis', 'cofins'] as $key) {
+                if ((int)($amounts['withheldMinor'][$key] ?? 0) > 0) {
+                    $withheld[$key] = self::decimal((int)$amounts['withheldMinor'][$key]);
                 }
             }
-            // The DPS library cannot carry vRetCP together with vRetIRRF / vRetCSLL: refuse before any draft.
-            if (isset($withheld['cp']) && (isset($withheld['irrf']) || isset($withheld['csll']))) {
+            // The pinned DPS library writes vRetCP after vRetIRRF / vRetCSLL (against the XSD order):
+            // refuse before any draft.
+            if (isset($withheld['cp']) && array_diff(array_keys($withheld), ['cp']) !== []) {
                 throw new DomainException('federal_withheld_cp_combination_unsupported');
             }
             if ($withheld !== []) {
                 $derived['federalWithheld'] = $withheld;
+            }
+            $own = self::ownPisCofins(is_array($amounts['pisCofinsDue'] ?? null) ? $amounts['pisCofinsDue'] : [],
+                is_array($amounts['dueMinor'] ?? null) ? $amounts['dueMinor'] : []);
+            if ($own !== null) {
+                $derived['pisCofinsOwn'] = $own;
             }
             $issWithheld = (bool)($amounts['iss']['withheld'] ?? false);
             $profileRetention = $profile['issRetentionType'] ?? null;
@@ -406,13 +420,10 @@ final class InvoiceNfseService {
         }
 
         // Service value (vServ): the lines' bases (akaunting-nfse serviceAmount: item totals). The core
-        // stores base = gross - tax for an inclusive rule, so such a line counts its tax back in.
+        // stores base = gross - tax for an inclusive rule or component, so such a line counts it back in.
         $amount = 0;
         foreach ($document['lines'] as $line) {
-            $lineAmount = (int)$line['baseMinor'];
-            if ($line['taxRuleId'] !== null && ($inclusive[(int)$line['taxRuleId']] ?? false) === true) {
-                $lineAmount += (int)$line['taxMinor'];
-            }
+            $lineAmount = (int)$line['baseMinor'] + TaxAssociationService::lineInclusiveTaxMinor($line, $inclusive);
             $amount += max(0, $lineAmount);
         }
         if ($amount < 1) {
@@ -478,6 +489,42 @@ final class InvoiceNfseService {
 
     private static function decimal(int $minor): string {
         return intdiv($minor, 100) . '.' . str_pad((string)($minor % 100), 2, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Own-assessment PIS/COFINS (provider_due) as the DPS fact pisCofinsOwn, or null when none is due
+     * (akaunting-nfse FederalTaxPayloadFacts). A due amount needs its line bases (one common base for PIS and
+     * COFINS) and a single rule rate, else the emission is refused: a confirmed amount is never dropped.
+     * @param array<string,mixed> $due pisCofinsDue of TaxAssociationService::fiscalAmounts()
+     * @param array<string,mixed> $dueMinor
+     * @return array<string,string>|null
+     */
+    private static function ownPisCofins(array $due, array $dueMinor): ?array {
+        $out = ['base' => '', 'pisRate' => '', 'pis' => '', 'cofinsRate' => '', 'cofins' => ''];
+        $base = null;
+        foreach (['pis', 'cofins'] as $key) {
+            $minor = (int)($dueMinor[$key] ?? 0);
+            if ($minor <= 0) {
+                continue;
+            }
+            $entry = is_array($due[$key] ?? null) ? $due[$key] : [];
+            $lineBase = $entry['baseMinor'] ?? null;
+            if (!is_int($lineBase) || ($base !== null && $base !== $lineBase)) {
+                throw new DomainException('pis_cofins_base_unverifiable');
+            }
+            $rate = $entry['rateBps'] ?? null;
+            if (!is_int($rate) || $rate < 0 || $rate > 9999) {
+                throw new DomainException('pis_cofins_rate_unverifiable');
+            }
+            $base = $lineBase;
+            $out[$key] = self::decimal($minor);
+            $out[$key . 'Rate'] = self::decimal($rate);
+        }
+        if ($base === null) {
+            return null;
+        }
+        $out['base'] = self::decimal($base);
+        return $out;
     }
 
     /** @param array<string,mixed> $facts @return array<string,mixed> */

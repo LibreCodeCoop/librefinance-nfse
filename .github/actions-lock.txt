@@ -3,8 +3,8 @@
 
 # workflow-lock-schema: 3
 
-{"workflow":"lint-info-xml.yml","sha256":"3a2ed92f25ae9a233d6d64d44bd122b39dee0f153e7a1a9dc81bfb19adcec09b","catalog_commit":"b5a4f01b1476d6986cc1e2ea87821dd79dccc1c3"}
-{"workflow":"lint-php.yml","sha256":"83d968027814e65e315744d535022cd81d5c96ed38c449d96d74dda8828f4728","catalog_commit":"b5a4f01b1476d6986cc1e2ea87821dd79dccc1c3"}
-{"workflow":"npm-build.yml","sha256":"fb2286462952d423b396aae7337537aa1619c7b9fb65585ac453a098e188a542","catalog_commit":"b5a4f01b1476d6986cc1e2ea87821dd79dccc1c3"}
-{"workflow":"reuse.yml","sha256":"f563735e1a573cca3acb2975321ee760e5d52cb6ca64bfcc11a5da4ae0f9bf73","catalog_commit":"b5a4f01b1476d6986cc1e2ea87821dd79dccc1c3"}
-{"workflow":"sync-workflow-templates.yml","sha256":"28b9b7ac78b0a240e2a7b7bbde7a96816c9de4aa7099abebff0668a05a3b69cc","catalog_commit":"b5a4f01b1476d6986cc1e2ea87821dd79dccc1c3"}
+{"workflow":"lint-info-xml.yml","sha256":"3a2ed92f25ae9a233d6d64d44bd122b39dee0f153e7a1a9dc81bfb19adcec09b","catalog_commit":"4ccb3002292a6faf8f532d91ec32aebb6339ec6a"}
+{"workflow":"lint-php.yml","sha256":"3894f0cee3966308d7a84ccc4f39ea4033626b492c873f7d91897c1c4d27d1aa","catalog_commit":"4ccb3002292a6faf8f532d91ec32aebb6339ec6a"}
+{"workflow":"npm-build.yml","sha256":"901c1c658f15529b7d7148f3bbb030df9b499b3cec27ec8e328488a313a631de","catalog_commit":"4ccb3002292a6faf8f532d91ec32aebb6339ec6a"}
+{"workflow":"reuse.yml","sha256":"f563735e1a573cca3acb2975321ee760e5d52cb6ca64bfcc11a5da4ae0f9bf73","catalog_commit":"4ccb3002292a6faf8f532d91ec32aebb6339ec6a"}
+{"workflow":"sync-workflow-templates.yml","sha256":"456ad7eef7d92268a718821f61f89ad1ecc28fe1ce5ca4a4f37a4ec616fa3e2f","catalog_commit":"4ccb3002292a6faf8f532d91ec32aebb6339ec6a"}

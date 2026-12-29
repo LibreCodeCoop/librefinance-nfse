@@ -24,6 +24,13 @@ const nextAfterId=ref(null)
 const busy=ref(false)
 const canEdit=ref(false)
 const error=ref('')
+// The daily work comes first; the fiscal set-up is a tab of its own.
+const tabs={notes:'Notas',reports:'Relatórios',settings:'Configuração fiscal'}
+const tab=ref('notes')
+const statusLabels={draft:'rascunho',prepared:'pronta para enviar',submitting:'em envio',submitted:'enviada',uncertain:'aguardando confirmação da SEFIN',
+  accepted:'autorizada',rejected:'rejeitada',cancelled:'cancelada',substituted:'substituída',discarded:'descartada',failed:'falhou',pending:'pendente'}
+const statusLabel=status=>statusLabels[status]||status
+const day=value=>/^\d{4}-\d{2}-\d{2}$/.test(String(value))?String(value).split('-').reverse().join('/'):value
 const success=ref('')
 function money(minor){return new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(Number(minor)/100)}
 function minor(value){
@@ -42,7 +49,7 @@ async function load(){
       axios.get(generateUrl('/apps/librefinance/api/spaces/'+props.spaceId+'/companies'))])
     drafts.value=r.drafts;nextAfterId.value=r.nextAfterId
     companies.value=legalEntities.data.companies.filter(c=>c.active && c.country==='BR' && /^[0-9]{14}$/.test(c.tax_id))
-    if(!companies.value.some(c=>c.id===Number(selectedCompanyId.value))) selectedCompanyId.value=0
+    if(!companies.value.some(c=>c.id===Number(selectedCompanyId.value))) selectedCompanyId.value=companies.value.length===1?companies.value[0].id:0
     const space=spaces.data.spaces.find(s=>Number(s.id)===props.spaceId)
     canEdit.value=['owner','manager','operator'].includes(space?.role)
     spaceZone=space?.timezone||''
@@ -373,6 +380,16 @@ watch(()=>pf.value.uf,(uf,old)=>{if(String(uf).toUpperCase()!==String(old||'').t
 watch(()=>pf.value.municipalityCode,(code)=>{if(code!==(pf.value.providerEstablishment?.municipalityCode??code))pf.value.providerEstablishmentConfirmed=false})
 // NFS-e from a sales invoice (by invoice id): emit, see status, submit, discard, cancel, substitute.
 const invId=ref('')
+const invNumber=ref('')
+// People know an invoice by its number; the routes take its id.
+async function invoiceIdOf(number){
+  const wanted=String(number).trim().toLowerCase()
+  const r=await axios.get(generateUrl('/apps/librefinance/api/spaces/'+props.spaceId+'/invoices')+'?kind=invoice&search='+encodeURIComponent(String(number).trim()))
+  const found=(r.data.invoices||[]).filter(i=>String(i.number).trim().toLowerCase()===wanted)
+  if(!found.length)throw new Error('Não há fatura de venda com o número '+number+'.')
+  if(found.length>1)throw new Error('Há mais de uma fatura de venda com o número '+number+'. Abra a fatura em Financeiro › Faturas.')
+  return Number(found[0].id)
+}
 const invState=ref(null)
 const invFacts=ref('')
 const invAuth=ref({restricted:false,production:false})
@@ -383,14 +400,21 @@ function invPath(){return companyPath()+'/invoices/'+Number(invId.value)+'/nfse'
 async function invRun(work){
   if(invBusy.value)return
   const company=selectedIssuer()
-  if(!company||!/^[1-9][0-9]*$/.test(String(invId.value).trim())){error.value='Selecione a empresa e informe o ID da fatura.';return}
+  if(!company||!/^[1-9][0-9]*$/.test(String(invId.value).trim())){error.value='Escolha a empresa e informe o número da fatura.';return}
   invBusy.value=true;error.value='';success.value=''
   try{await work(company);invState.value=await api(invPath())}
   catch(e){error.value=e.response?.data?.error||e.message;try{invState.value=await api(invPath())}catch(_){}}
   finally{invBusy.value=false}
 }
 function invFactsValue(){return invFacts.value.trim()===''?{}:JSON.parse(invFacts.value)}
-const invLoad=()=>invRun(async()=>{})
+async function invLoad(){
+  if(invBusy.value)return
+  invBusy.value=true;error.value='';success.value='';invState.value=null;invId.value=''
+  try{invId.value=await invoiceIdOf(invNumber.value)}
+  catch(e){error.value=e.response?.data?.error||e.message;return}
+  finally{invBusy.value=false}
+  await invRun(async()=>{})
+}
 const invEmit=()=>invRun(async c=>{await api(invPath(),'POST',{issuerCnpj:c.tax_id,facts:invFactsValue()});success.value='Rascunho criado a partir da fatura.'})
 const invSubmit=()=>invRun(async c=>{
   await api(invPath()+'/submit','POST',{issuerCnpj:c.tax_id,expectedProfileRevision:readiness.value?.revision||0,
@@ -507,7 +531,14 @@ const bulkRuns=ref([])
 const bulkBusy=ref(false)
 const bulkOutcomeLabels={created:'rascunho criado',replayed:'já existente',accepted:'autorizada',rejected:'rejeitada',
   pending:'aguardando consulta',skipped:'ignorada',not_prepared:'não preparada',not_attempted:'não tentada',error:'erro'}
-function bulkIds(){return String(bulk.value.ids).split(/[\s,;]+/).filter(x=>x!=='').join(',')}
+const bulkNumbers=ref({})
+async function bulkIds(){
+  const numbers=[...new Set(String(bulk.value.ids).split(/[\n,;]+/).map(x=>x.trim()).filter(x=>x!==''))]
+  if(numbers.length>50)throw new Error('Informe até 50 faturas por lote.')
+  const ids=await Promise.all(numbers.map(invoiceIdOf))
+  bulkNumbers.value=Object.fromEntries(ids.map((id,i)=>[id,numbers[i]]))
+  return ids.join(',')
+}
 async function bulkLoadRuns(){
   const c=selectedIssuer();if(!c)return
   try{bulkRuns.value=(await api(companyPath()+'/invoice-nfse/bulk-runs'+issuerQuery(c)+'&limit=5')).runs}catch(e){bulkRuns.value=[]}
@@ -517,7 +548,7 @@ async function bulkRun(){
   if(bulkBusy.value||!c)return
   bulkBusy.value=true;error.value='';success.value='';bulkResult.value=null
   try{
-    const body={issuerCnpj:c.tax_id,mode:bulk.value.mode,documentIds:bulkIds(),facts:invFactsValue()}
+    const body={issuerCnpj:c.tax_id,mode:bulk.value.mode,documentIds:await bulkIds(),facts:invFactsValue()}
     if(bulk.value.mode==='submit')Object.assign(body,{expectedProfileRevision:readiness.value?.revision||0,
       authorizeRestrictedSubmission:bulk.value.restricted===true,authorizeProductionSubmission:bulk.value.production===true})
     bulkResult.value=await api(companyPath()+'/invoice-nfse/bulk','POST',body)
@@ -576,16 +607,132 @@ onMounted(load)
 </script>
 <template>
   <main class="lfn-main">
-    <header v-if="!embedded"><h1>NFS-e Nacional</h1><a :href="generateUrl('/apps/librefinance/')">Voltar ao LibreFinance</a></header>
-    <p class="lfn-notice">Emissão de NFS-e pela SEFIN Nacional. A nota de uma fatura é emitida na própria fatura; aqui ficam os rascunhos avulsos, o perfil fiscal, as políticas e os relatórios. O ambiente (produção restrita ou produção) vem do perfil fiscal da empresa.</p>
-    <p v-if="error" role="alert" class="lfn-error">{{error}}</p>
-    <p v-if="success" role="status">{{success}}</p>
-    <section class="lfn-panel">
-      <h2>Rascunho de serviço</h2>
-      <label v-if="companies.length" class="lfn-form">Empresa prestadora<select v-model.number="selectedCompanyId" data-test="company-select">
+    <header class="lfn-header">
+      <div>
+        <p class="lfn-eyebrow">Financeiro e fiscal</p>
+        <h1>NFS-e Nacional</h1>
+        <p class="lfn-hint">Consulte e emita as notas de serviço das faturas de venda.</p>
+      </div>
+      <a v-if="!embedded" :href="generateUrl('/apps/librefinance/')">Voltar ao LibreFinance</a>
+      <label v-if="companies.length" class="lfn-company">Empresa prestadora<select v-model.number="selectedCompanyId" data-test="company-select">
         <option :value="0" disabled>Selecione a empresa cadastrada</option>
         <option v-for="company in companies" :key="company.id" :value="company.id">{{company.legal_name}} · {{company.tax_id}}</option>
       </select></label>
+    </header>
+    <p v-if="error" role="alert" class="lfn-error">{{error}}</p>
+    <p v-if="success" role="status" class="lfn-success">{{success}}</p>
+    <nav class="lfn-tabs" role="tablist" aria-label="Seções da NFS-e">
+      <button v-for="(label,id) in tabs" :id="'lfn-tab-'+id" :key="id" type="button" role="tab" :aria-selected="tab===id"
+        :aria-controls="'lfn-panel-'+id" @click="tab=id">{{label}}</button>
+    </nav>
+    <div v-show="tab==='notes'" id="lfn-panel-notes" role="tabpanel" aria-labelledby="lfn-tab-notes">
+    <p v-if="companies.length && !Number(selectedCompanyId)" class="lfn-hint">Escolha a empresa prestadora para ver as notas.</p>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="invoice-nfse">
+      <h2>NFS-e de uma fatura de venda</h2>
+      <p class="lfn-hint">Você também emite a nota abrindo a fatura em Financeiro › Faturas.</p>
+      <form class="lfn-form" @submit.prevent="invLoad">
+        <label>Número da fatura<input v-model.trim="invNumber" maxlength="80" required placeholder="Ex.: FAT-0038"></label>
+        <button type="submit" :disabled="invBusy">Consultar</button>
+      </form>
+      <template v-if="invState">
+        <p v-if="invState.nfse" data-test="invoice-nfse-status">Estado: <strong>{{statusLabel(invState.nfse.status)}}</strong>
+          ({{invState.nfse.environment ? environmentLabel(invState.nfse.environment) : 'ainda não enviada'}}) · rascunho {{invState.nfse.draftId}}
+          <span v-if="invState.nfse.nfseNumber"> · NFS-e {{invState.nfse.nfseNumber}}</span>
+          <span v-if="invState.nfse.accessKey"> · chave {{invState.nfse.accessKey}}</span>
+          <span v-if="invState.nfse.environment==='restricted'"> · produção restrita, sem validade fiscal</span></p>
+        <ul v-if="invState.nfse && invState.nfse.sefinErrors && invState.nfse.sefinErrors.length" class="lfn-error" data-test="invoice-nfse-sefin-errors">
+          <li v-for="e in invState.nfse.sefinErrors" :key="e.code+e.description"><strong>{{e.code}}</strong> {{e.description}}</li></ul>
+        <p v-if="invState.nfse && invState.nfse.cancellation" data-test="invoice-nfse-cancellation">Cancelamento: <strong>{{statusLabel(invState.nfse.cancellation.status)}}</strong>
+          <span v-if="invState.nfse.cancellation.errorCode"> ({{invState.nfse.cancellation.errorCode}})</span>
+          <span v-if="invState.nfse.cancellation.status==='rejected'"> · corrija a justificativa e envie novamente</span></p>
+        <ul v-if="invState.nfse && invState.nfse.cancellation && invState.nfse.cancellation.sefinErrors.length" class="lfn-error" data-test="invoice-nfse-cancel-sefin-errors">
+          <li v-for="e in invState.nfse.cancellation.sefinErrors" :key="e.code+e.description"><strong>{{e.code}}</strong> {{e.description}}</li></ul>
+        <p v-else>Nenhuma NFS-e ativa para esta fatura.</p>
+        <p v-if="invState.pendingSubstitution">Substituição pendente: {{statusLabel(invState.pendingSubstitution.status)}} (rascunho {{invState.pendingSubstitution.draftId}})</p>
+        <div v-if="invState.files && invState.files.length" data-test="invoice-nfse-files"><p>Arquivos no Nextcloud:</p><ul>
+          <li v-for="f in invState.files" :key="f.artifactId">{{fileKindLabels[f.kind]||f.kind}} · {{f.status==='stored'?'salvo':f.status}}
+            <code v-if="f.path">{{f.path}}</code><span v-if="f.errorCode"> ({{f.errorCode}})</span>
+            <button v-if="canEdit" type="button" :disabled="invBusy" @click="invDownload(f)">Baixar</button></li></ul></div>
+        <details><summary>Histórico ({{invState.history.length}})</summary><ul>
+          <li v-for="h in invState.history" :key="h.id">#{{h.id}} {{h.kind}} · {{statusLabel(h.status)}} · {{h.accessKey || '—'}}
+            <span v-for="e in (h.sefinErrors||[])" :key="e.code+e.description"> · <strong>{{e.code}}</strong> {{e.description}}</span></li></ul></details>
+        <template v-if="canEdit">
+          <details class="lfn-advanced"><summary>Dados fiscais só desta nota (avançado)</summary>
+            <label class="lfn-form">Fatos fiscais (JSON opcional: nationalTaxCode, nbs, issRate, ibsCbs, recipient.address…)
+              <textarea v-model="invFacts" rows="3" spellcheck="false"></textarea></label>
+          </details>
+          <p class="lfn-form"><label><input type="checkbox" v-model="invAuth.restricted"> Autorizo o envio/cancelamento</label>
+            <label><input type="checkbox" v-model="invAuth.production"> Autorizo em produção (validade fiscal)</label></p>
+          <button v-if="invState.actions.emit" type="button" :disabled="invBusy" @click="invEmit">Emitir a partir da fatura</button>
+          <button v-if="invState.actions.submit" type="button" :disabled="invBusy" @click="invSubmit">Enviar</button>
+          <button v-if="invState.actions.discard" type="button" :disabled="invBusy" @click="invDiscard">Descartar rascunho</button>
+          <button v-if="invState.actions.storeFiles" type="button" :disabled="invBusy" @click="invStoreFiles" data-test="invoice-nfse-store-files">Salvar XML e PDF no Nextcloud</button>
+          <form v-if="invState.nfse && invState.nfse.status==='accepted'" class="lfn-form" @submit.prevent="invEmail" data-test="invoice-nfse-email">
+            <template v-if="invState.nfse.environment!=='production'">
+              <p class="lfn-hint">Produção restrita: a nota não é enviada ao tomador, só a um endereço de teste (assunto marcado [HOMOLOGAÇÃO]).</p>
+              <label>Endereço de teste<input v-model.trim="mailSend.testAddress" type="email" required maxlength="254"></label>
+            </template>
+            <template v-else>
+              <p class="lfn-hint">Envia o DANFSe (PDF) e o XML ao e-mail do tomador (cadastro do contato, senão o da DPS), com as cópias configuradas.</p>
+              <label>Outro destinatário (opcional)<input v-model.trim="mailSend.recipientOverride" type="email" maxlength="254"></label>
+              <label v-if="mailSend.recipientOverride">Justificativa (15 a 255 caracteres)<input v-model.trim="mailSend.overrideReason" required minlength="15" maxlength="255"></label>
+            </template>
+            <button type="submit" :disabled="invBusy">{{mailLog.length?'Reenviar NFS-e por e-mail':'Enviar NFS-e por e-mail'}}</button>
+          </form>
+          <details v-if="mailLog.length" data-test="invoice-nfse-email-log"><summary>E-mails ({{mailLog.length}})</summary><ul>
+            <li v-for="m in mailLog" :key="m.id">{{when(m.createdAt)}} · {{m.trigger==='auto'?'automático':'manual'}} ·
+              {{m.status==='sent'?'enviado':m.status}} para {{m.recipient||'—'}}<span v-if="m.cc.length"> (cc {{m.cc.join(', ')}})</span>
+              <span v-if="m.errorCode"> ({{m.errorCode}})</span><span v-if="m.overrideReason"> · {{m.overrideReason}}</span> · {{m.createdBy}}</li></ul></details>
+          <form v-if="invState.actions.cancel" class="lfn-form" @submit.prevent="invDoCancel">
+            <label>Motivo do cancelamento<select v-model="invCancel.reasonCode"><option value="1">1 · Erro na emissão</option>
+              <option value="2">2 · Serviço não prestado</option><option value="9">9 · Outros</option></select></label>
+            <label>Justificativa (15 a 255 caracteres)<input v-model.trim="invCancel.reason" required minlength="15" maxlength="255"></label>
+            <button type="submit" :disabled="invBusy">Cancelar NFS-e</button></form>
+          <form v-if="invState.actions.substitute" class="lfn-form" @submit.prevent="invDoSubstitute">
+            <label>Motivo da substituição<select v-model="invSubst.reasonCode">
+              <option v-for="c in ['01','02','03','04','05','99']" :key="c" :value="c">{{c}}</option></select></label>
+            <label>Justificativa (15 a 255 caracteres)<input v-model.trim="invSubst.reason" required minlength="15" maxlength="255"></label>
+            <button type="submit" :disabled="invBusy">Criar substituição</button></form>
+        </template>
+      </template>
+    </section>
+    <details v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="bulk-nfse">
+      <summary><h2>NFS-e em lote</h2></summary>
+      <form v-if="canEdit" class="lfn-form" @submit.prevent="bulkRun">
+        <label>Números das faturas (até 50, separados por vírgula)<textarea v-model="bulk.ids" rows="2" required spellcheck="false"></textarea></label>
+        <label>Ação<select v-model="bulk.mode"><option value="emit">Criar rascunhos (não envia)</option><option value="submit">Criar e enviar</option></select></label>
+        <p v-if="bulk.mode==='submit'"><label><input type="checkbox" v-model="bulk.restricted"> Autorizo o envio</label>
+          <label><input type="checkbox" v-model="bulk.production"> Autorizo em produção (validade fiscal)</label></p>
+        <p class="lfn-hint">Notas já autorizadas, em processamento ou com substituição pendente não são reenviadas.</p>
+        <button type="submit" :disabled="bulkBusy">Processar lote</button>
+        <button type="button" @click="bulkLoadRuns">Lotes recentes</button>
+      </form>
+      <div v-if="bulkResult" class="lfn-table" data-test="bulk-results"><table>
+        <thead><tr><th>Fatura</th><th>Resultado</th><th>Código</th><th>NFS-e</th></tr></thead>
+        <tbody><tr v-for="r in bulkResult.results" :key="r.documentId"><td>{{bulkNumbers[r.documentId]||r.documentId}}</td>
+          <td>{{bulkOutcomeLabels[r.outcome]||r.outcome}}</td><td>{{r.code||''}}<span v-if="r.codes && r.codes.length"> ({{r.codes.join(', ')}})</span></td>
+          <td>{{r.status?statusLabel(r.status):''}}<span v-if="r.nfseNumber"> · nº {{r.nfseNumber}}</span></td></tr></tbody>
+      </table><p v-if="bulkResult.aborted">Interrompido: {{bulkResult.aborted}}. Repita para as faturas não tentadas.</p></div>
+      <details v-if="bulkRuns.length"><summary>Lotes recentes ({{bulkRuns.length}})</summary><ul>
+        <li v-for="r in bulkRuns" :key="r.id">#{{r.id}} · {{when(r.createdAt)}} · {{r.mode==='submit'?'criar e enviar':'criar rascunhos'}} · {{r.requested}} faturas ·
+          {{Object.entries(r.summary).map(([k,v])=>(bulkOutcomeLabels[k]||k)+': '+v).join(', ')}}<span v-if="r.aborted"> · {{r.aborted}}</span></li></ul></details>
+    </details>
+    <section class="lfn-panel">
+      <h2>Rascunhos avulsos</h2>
+      <div class="lfn-table"><table>
+        <thead><tr><th>ID</th><th>Prestador</th><th>Competência</th><th>Serviço</th><th>Valor</th><th>Estado</th></tr></thead>
+        <tbody><tr v-for="draft in drafts" :key="draft.id"><td>{{draft.id}}</td>
+          <td>{{companies.find(c=>c.id===draft.company_id)?.legal_name || (draft.company_id ? 'Empresa não disponível' : 'Rascunho legado sem vínculo') }}</td>
+          <td>{{day(draft.competence)}}</td><td>{{draft.description}}</td><td>{{money(draft.amount_minor)}}</td>
+          <td>{{statusLabel(draft.status)}} (sem validade fiscal)</td></tr>
+        <tr v-if="!drafts.length"><td colspan="6">Nenhum rascunho.</td></tr>
+        </tbody>
+      </table></div>
+      <button v-if="nextAfterId" type="button" @click="more">Carregar mais</button>
+    </section>
+    <details class="lfn-panel" data-test="service-draft">
+      <summary><h2>Rascunho avulso</h2></summary>
+      <p class="lfn-hint">Só para um serviço que não está em nenhuma fatura.</p>
       <form v-if="canEdit && companies.length" @submit.prevent="create" class="lfn-form">
         <label>CNPJ do prestador<input :value="companies.find(c=>c.id===Number(selectedCompanyId))?.tax_id || ''" readonly autocomplete="off" aria-label="CNPJ do prestador"></label>
         <label>Município IBGE<input v-model.trim="municipalityCode" required maxlength="7" placeholder="Código IBGE"></label>
@@ -597,10 +744,52 @@ onMounted(load)
       </form>
       <p v-else-if="!canEdit">Seu perfil permite consulta, mas não preparação de documentos.</p>
       <p v-else>Cadastre primeiro uma empresa com CNPJ no LibreFinance para preparar um rascunho fiscal vinculado.</p>
+    </details>
+    </div>
+    <div v-show="tab==='reports'" id="lfn-panel-reports" role="tabpanel" aria-labelledby="lfn-tab-reports">
+    <p v-if="companies.length && !Number(selectedCompanyId)" class="lfn-hint">Escolha a empresa prestadora para ver as notas.</p>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="nfse-report">
+      <h2>Relatório mensal de NFS-e</h2>
+      <form class="lfn-form" @submit.prevent="loadReport">
+        <label>Competência<input v-model="report.competence" type="month" required></label>
+        <label>Ambiente<select v-model="report.environment"><option value="production">Produção</option><option value="restricted">Produção restrita</option></select></label>
+        <button type="submit">Gerar</button> <button type="button" @click="downloadReportCsv">Baixar CSV</button>
+      </form>
+      <template v-if="reportData">
+        <p>Emitidas: {{reportData.summary.issued}} · canceladas: {{reportData.summary.cancelled}} · substituídas: {{reportData.summary.substituted}}</p>
+        <p>Serviços: {{money(reportData.summary.serviceMinor)}} · ISS: {{money(reportData.summary.issMinor)}}
+          (retido {{money(reportData.summary.issWithheldMinor)}}) · federais retidos: {{money(reportData.summary.federalWithheldMinor)}}</p>
+        <p>Retenções: IRRF {{money(reportData.summary.irrfMinor)}} · PIS {{money(reportData.summary.pisMinor)}} · COFINS {{money(reportData.summary.cofinsMinor)}}
+          · CSLL {{money(reportData.summary.csllMinor)}} · vRetCSLL (PIS+COFINS+CSLL) {{money(reportData.summary.vRetCSLLMinor)}} · CP {{money(reportData.summary.cpMinor)}}</p>
+        <p v-if="reportData.summary.withheldSplitUnknown" class="lfn-hint">{{reportData.summary.withheldSplitUnknown}} nota(s) sem a separação de PIS/COFINS/CSLL registrada: o total retido está só em vRetCSLL.</p>
+        <p v-if="reportData.summary.withoutAuthorizedXml" class="lfn-hint">{{reportData.summary.withoutAuthorizedXml}} nota(s) sem XML autorizado preservado: impostos não incluídos (consulte a nota para obtê-lo).</p>
+        <p v-if="reportData.adn.emittedNotKnownLocally" class="lfn-hint">ADN: {{reportData.adn.emittedNotKnownLocally}} nota(s) emitida(s) fora do LibreFinance nesta competência ({{money(reportData.adn.serviceMinor)}}).</p>
+      </template>
     </section>
-    <section class="lfn-panel" data-test="issuer-profile">
-      <h2>Perfil fiscal do prestador</h2>
-      <p>Informe explicitamente os dados fiscais da empresa selecionada acima. Nada é inferido ou preenchido automaticamente. Chaves, senhas e certificados nunca são digitados aqui: informe apenas uma referência de credencial no formato nc-secret:espaço:empresa:identificador.</p>
+    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="adn">
+      <h2>Notas conhecidas pelo governo (ADN)</h2>
+      <p class="lfn-hint">Compara as notas registradas aqui com as que o Ambiente de Dados Nacional conhece. Só leitura: nada é emitido.</p>
+      <button type="button" @click="adnLoad">Consultar estado</button>
+      <button v-if="canEdit" type="button" :disabled="adnBusy" @click="adnSync">Sincronizar com o ADN</button>
+      <template v-if="adnState">
+        <p v-for="c in adnState.cursors" :key="c.environment">{{environmentLabel(c.environment)}}: último NSU {{c.lastNsu}}
+          <span v-if="c.lastSuccessAt"> · {{when(c.lastSuccessAt)}}</span><span v-if="c.lastError"> · erro: {{c.lastError}}</span></p>
+        <p v-for="(r,env) in adnState.reconciliation" :key="env">{{environmentLabel(env)}}: {{r.documents}} documentos ·
+          emitidas conhecidas {{r.emittedKnownLocally}} · emitidas fora do LibreFinance {{r.emittedNotKnownLocally}} ·
+          recebidas {{r.byRole.received}} · canceladas fora daqui {{r.cancelledElsewhere}}
+          <span v-if="r.substitutionCancellationEvents"> · canceladas por substituição {{r.substitutionCancellationEvents}}</span></p>
+        <div v-if="adnDocs.length" class="lfn-table"><table>
+          <thead><tr><th>NSU</th><th>Número</th><th>Competência</th><th>Valor</th><th>Tomador</th><th>Chave</th></tr></thead>
+          <tbody><tr v-for="d in adnDocs" :key="d.id"><td>{{d.nsu}}</td><td>{{d.nfseNumber}}</td><td>{{d.competence}}</td>
+            <td>{{d.serviceMinor===null?'—':money(d.serviceMinor)}}</td><td>{{d.takerDocument}}</td><td><code>{{d.accessKey}}</code></td></tr></tbody>
+        </table></div>
+      </template>
+    </section>
+    </div>
+    <div v-show="tab==='settings'" id="lfn-panel-settings" role="tabpanel" aria-labelledby="lfn-tab-settings">
+    <details class="lfn-panel" data-test="issuer-profile" open>
+      <summary><h2>Perfil fiscal do prestador</h2></summary>
+      <p class="lfn-hint">Dados fiscais da empresa escolhida acima. Senhas e certificados nunca são digitados aqui: informe só a referência da credencial, no formato nc-secret:gestão:empresa:identificador.</p>
       <form v-if="canEdit && Number(selectedCompanyId)" @submit.prevent="saveProfile" class="lfn-form"><fieldset :disabled="profileLoading||profileBusy" :aria-busy="profileLoading||profileBusy" style="border:0;padding:0;margin:0">
         <fieldset class="lfn-group" data-test="profile-provider"><legend>Prestador</legend>
         <label>UF<select v-if="ufs.length" v-model="pf.uf" data-test="profile-uf">
@@ -756,9 +945,9 @@ onMounted(load)
         </form>
         <p v-if="syncMessage" role="status">{{syncMessage}}</p>
       </div>
-    </section>
-    <section v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="category-issuance">
-      <h2>Emissão por categoria</h2>
+    </details>
+    <details v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="category-issuance">
+      <summary><h2>Emissão por categoria</h2></summary>
       <p>Defina, para a empresa selecionada, se faturas de cada categoria de receita podem gerar NFS-e. Sem regra explícita "Emitir NFS-e", nenhuma nota nova é emitida. "Não emitir" não é isenção nem enquadramento tributário.</p>
       <div class="lfn-table"><table>
         <thead><tr><th>Categoria</th><th>Situação</th><th>Regra atual</th><th>Registrada por</th><th></th></tr></thead>
@@ -774,7 +963,7 @@ onMounted(load)
               <li v-for="h in c.history" :key="h.revision">#{{h.revision}} · {{modeLabels[h.mode]}} (antes: {{h.previousMode?modeLabels[h.previousMode]:'sem regra'}}) · {{h.createdBy}} em {{when(h.createdAt)}} · {{h.justification}}</li>
             </ul></td></tr>
           </template>
-          <tr v-if="!policyCategories.length"><td colspan="5">Nenhuma categoria de receita no espaço.</td></tr>
+          <tr v-if="!policyCategories.length"><td colspan="5">Nenhuma categoria de receita nesta gestão.</td></tr>
         </tbody>
       </table></div>
       <form v-if="policyForm.categoryId" class="lfn-form" @submit.prevent="savePolicy" data-test="category-issuance-form">
@@ -786,9 +975,9 @@ onMounted(load)
         <button type="submit" :disabled="policyBusy">Registrar regra</button>
         <button type="button" @click="policyForm={categoryId:0,mode:'issue',justification:''}">Cancelar</button>
       </form>
-    </section>
-    <section v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="tax-associations">
-      <h2>Associação de impostos</h2>
+    </details>
+    <details v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="tax-associations">
+      <summary><h2>Associação de impostos</h2></summary>
       <p>Confirme o significado fiscal de cada imposto já cadastrado no LibreFinance (pelo código do imposto). A associação não comprova incidência, alíquota, base ou retenção legal e não altera impostos, faturas nem valores. Para mudar uma associação, retifique: a revisão anterior é preservada e continua valendo antes da nova vigência.</p>
       <div class="lfn-table"><table>
         <thead><tr><th>Imposto</th><th>Identidade</th><th>Papel</th><th>Vigência desde</th><th>Revisão</th><th></th></tr></thead>
@@ -822,9 +1011,9 @@ onMounted(load)
         <button type="submit" :disabled="policyBusy">{{taxForm.associationId?'Confirmar retificação':'Confirmar associação'}}</button>
         <button v-if="taxForm.associationId" type="button" @click="resetTaxForm">Cancelar</button>
       </form>
-    </section>
-    <section v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="approximate-taxes">
-      <h2>Tributos aproximados (Lei 12.741)</h2>
+    </details>
+    <details v-if="canEdit && Number(selectedCompanyId)" class="lfn-panel" data-test="approximate-taxes">
+      <summary><h2>Tributos aproximados (Lei 12.741)</h2></summary>
       <p>Fontes dos percentuais aproximados de tributos informados ao consumidor (grupo totTrib da DPS). São estimativas, não a apuração do ISSQN, de retenções ou do IBS/CBS, e não são copiadas dos impostos da fatura. Para cada DPS vale a fonte da empresa com o mesmo código de tributação nacional, a mesma opção pelo Simples Nacional e vigência que inclua a competência (a de início mais recente). Sem fonte, nenhum percentual é preenchido. Novas versões não alteram as anteriores. O módulo não verifica a idoneidade da fonte: isso cabe ao responsável tributário.</p>
       <div class="lfn-table"><table>
         <thead><tr><th>Serviço</th><th>Simples</th><th>Vigência</th><th>Natureza</th><th>Fonte e versão</th><th>Federal</th><th>Estadual</th><th>Municipal</th></tr></thead>
@@ -859,17 +1048,17 @@ onMounted(load)
         <p class="lfn-hint">Informe 0 apenas quando a fonte sustentar o zero. A ausência de fonte não é um zero confirmado.</p>
         <button type="submit" :disabled="approxBusy">Registrar fonte</button>
       </form>
-    </section>
-    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="artifact-paths">
-      <h2>Arquivos da NFS-e no Nextcloud</h2>
+    </details>
+    <details v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="artifact-paths">
+      <summary><h2>Arquivos da NFS-e no Nextcloud</h2></summary>
       <p>O XML e o DANFSe (PDF) das NFS-e aceitas são salvos pelo LibreFinance, na pasta e com o padrão de nome configurados em
         <a :href="fileLayoutHref" data-test="artifact-paths-core-link">Financeiro e fiscal › Arquivos e número do comprovante</a>,
         em “Onde os arquivos são salvos”, tipo <strong>NFS-e (PDF e XML)</strong>. Um único modelo vale para os dois arquivos; só a extensão muda.
         Placeholders úteis: <code>{nfse_number}</code> <code>{chave_acesso}</code> <code>{rps_number}</code> <code>{cnpj}</code>
         <code>{customer_name}</code> <code>{customer_tax_id}</code> e as datas da emissão (<code>{year}</code> <code>{month}</code> <code>{month_name}</code> <code>{day}</code>…).</p>
-    </section>
-    <section v-if="canEdit && mailSettings" class="lfn-panel" data-test="mail-settings">
-      <h2>E-mail da NFS-e ao tomador</h2>
+    </details>
+    <details v-if="canEdit && mailSettings" class="lfn-panel" data-test="mail-settings">
+      <summary><h2>E-mail da NFS-e ao tomador</h2></summary>
       <p>O DANFSe (PDF) e o XML da NFS-e aceita são enviados ao e-mail do tomador. O envio automático (após a obtenção dos arquivos) fica desligado até ser ativado aqui e só vale para notas de produção; o envio manual está no painel da fatura. Notas da produção restrita nunca vão ao tomador.</p>
       <form class="lfn-form" @submit.prevent="saveMailSettings">
         <label><input type="checkbox" v-model="mailForm.autoSend"> Enviar automaticamente ao tomador quando a NFS-e de produção for aceita</label>
@@ -881,142 +1070,7 @@ onMounted(load)
         <p class="lfn-hint">Placeholders: <code v-for="p in mailSettings.placeholders" :key="p">{{p}} </code></p>
         <button type="submit" :disabled="mailBusy">Salvar configurações de e-mail</button>
       </form>
-    </section>
-    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="invoice-nfse">
-      <h2>NFS-e de uma fatura de venda</h2>
-      <form class="lfn-form" @submit.prevent="invLoad">
-        <label>ID da fatura<input v-model.trim="invId" inputmode="numeric" pattern="[1-9][0-9]*" required></label>
-        <button type="submit" :disabled="invBusy">Consultar</button>
-      </form>
-      <template v-if="invState">
-        <p v-if="invState.nfse" data-test="invoice-nfse-status">Estado: <strong>{{invState.nfse.status}}</strong>
-          ({{invState.nfse.environment || 'sem envio'}}) · rascunho {{invState.nfse.draftId}}
-          <span v-if="invState.nfse.nfseNumber"> · NFS-e {{invState.nfse.nfseNumber}}</span>
-          <span v-if="invState.nfse.accessKey"> · chave {{invState.nfse.accessKey}}</span>
-          <span v-if="invState.nfse.environment==='restricted'"> · produção restrita, sem validade fiscal</span></p>
-        <ul v-if="invState.nfse && invState.nfse.sefinErrors && invState.nfse.sefinErrors.length" class="lfn-error" data-test="invoice-nfse-sefin-errors">
-          <li v-for="e in invState.nfse.sefinErrors" :key="e.code+e.description"><strong>{{e.code}}</strong> {{e.description}}</li></ul>
-        <p v-if="invState.nfse && invState.nfse.cancellation" data-test="invoice-nfse-cancellation">Cancelamento: <strong>{{invState.nfse.cancellation.status}}</strong>
-          <span v-if="invState.nfse.cancellation.errorCode"> ({{invState.nfse.cancellation.errorCode}})</span>
-          <span v-if="invState.nfse.cancellation.status==='rejected'"> · corrija a justificativa e envie novamente</span></p>
-        <ul v-if="invState.nfse && invState.nfse.cancellation && invState.nfse.cancellation.sefinErrors.length" class="lfn-error" data-test="invoice-nfse-cancel-sefin-errors">
-          <li v-for="e in invState.nfse.cancellation.sefinErrors" :key="e.code+e.description"><strong>{{e.code}}</strong> {{e.description}}</li></ul>
-        <p v-else>Nenhuma NFS-e ativa para esta fatura.</p>
-        <p v-if="invState.pendingSubstitution">Substituição pendente: {{invState.pendingSubstitution.status}} (rascunho {{invState.pendingSubstitution.draftId}})</p>
-        <div v-if="invState.files && invState.files.length" data-test="invoice-nfse-files"><p>Arquivos no Nextcloud:</p><ul>
-          <li v-for="f in invState.files" :key="f.artifactId">{{fileKindLabels[f.kind]||f.kind}} · {{f.status==='stored'?'salvo':f.status}}
-            <code v-if="f.path">{{f.path}}</code><span v-if="f.errorCode"> ({{f.errorCode}})</span>
-            <button v-if="canEdit" type="button" :disabled="invBusy" @click="invDownload(f)">Baixar</button></li></ul></div>
-        <details><summary>Histórico ({{invState.history.length}})</summary><ul>
-          <li v-for="h in invState.history" :key="h.id">#{{h.id}} {{h.kind}} · {{h.status}} · {{h.accessKey || '—'}}
-            <span v-for="e in (h.sefinErrors||[])" :key="e.code+e.description"> · <strong>{{e.code}}</strong> {{e.description}}</span></li></ul></details>
-        <template v-if="canEdit">
-          <label class="lfn-form">Fatos fiscais (JSON opcional: nationalTaxCode, nbs, issRate, ibsCbs, recipient.address…)
-            <textarea v-model="invFacts" rows="3" spellcheck="false"></textarea></label>
-          <p class="lfn-form"><label><input type="checkbox" v-model="invAuth.restricted"> Autorizo o envio/cancelamento</label>
-            <label><input type="checkbox" v-model="invAuth.production"> Autorizo em produção (validade fiscal)</label></p>
-          <button v-if="invState.actions.emit" type="button" :disabled="invBusy" @click="invEmit">Emitir a partir da fatura</button>
-          <button v-if="invState.actions.submit" type="button" :disabled="invBusy" @click="invSubmit">Enviar</button>
-          <button v-if="invState.actions.discard" type="button" :disabled="invBusy" @click="invDiscard">Descartar rascunho</button>
-          <button v-if="invState.actions.storeFiles" type="button" :disabled="invBusy" @click="invStoreFiles" data-test="invoice-nfse-store-files">Salvar XML e PDF no Nextcloud</button>
-          <form v-if="invState.nfse && invState.nfse.status==='accepted'" class="lfn-form" @submit.prevent="invEmail" data-test="invoice-nfse-email">
-            <template v-if="invState.nfse.environment!=='production'">
-              <p class="lfn-hint">Produção restrita: a nota não é enviada ao tomador, só a um endereço de teste (assunto marcado [HOMOLOGAÇÃO]).</p>
-              <label>Endereço de teste<input v-model.trim="mailSend.testAddress" type="email" required maxlength="254"></label>
-            </template>
-            <template v-else>
-              <p class="lfn-hint">Envia o DANFSe (PDF) e o XML ao e-mail do tomador (cadastro do contato, senão o da DPS), com as cópias configuradas.</p>
-              <label>Outro destinatário (opcional)<input v-model.trim="mailSend.recipientOverride" type="email" maxlength="254"></label>
-              <label v-if="mailSend.recipientOverride">Justificativa (15 a 255 caracteres)<input v-model.trim="mailSend.overrideReason" required minlength="15" maxlength="255"></label>
-            </template>
-            <button type="submit" :disabled="invBusy">{{mailLog.length?'Reenviar NFS-e por e-mail':'Enviar NFS-e por e-mail'}}</button>
-          </form>
-          <details v-if="mailLog.length" data-test="invoice-nfse-email-log"><summary>E-mails ({{mailLog.length}})</summary><ul>
-            <li v-for="m in mailLog" :key="m.id">{{when(m.createdAt)}} · {{m.trigger==='auto'?'automático':'manual'}} ·
-              {{m.status==='sent'?'enviado':m.status}} para {{m.recipient||'—'}}<span v-if="m.cc.length"> (cc {{m.cc.join(', ')}})</span>
-              <span v-if="m.errorCode"> ({{m.errorCode}})</span><span v-if="m.overrideReason"> · {{m.overrideReason}}</span> · {{m.createdBy}}</li></ul></details>
-          <form v-if="invState.actions.cancel" class="lfn-form" @submit.prevent="invDoCancel">
-            <label>Motivo do cancelamento<select v-model="invCancel.reasonCode"><option value="1">1 · Erro na emissão</option>
-              <option value="2">2 · Serviço não prestado</option><option value="9">9 · Outros</option></select></label>
-            <label>Justificativa (15 a 255 caracteres)<input v-model.trim="invCancel.reason" required minlength="15" maxlength="255"></label>
-            <button type="submit" :disabled="invBusy">Cancelar NFS-e</button></form>
-          <form v-if="invState.actions.substitute" class="lfn-form" @submit.prevent="invDoSubstitute">
-            <label>Motivo da substituição<select v-model="invSubst.reasonCode">
-              <option v-for="c in ['01','02','03','04','05','99']" :key="c" :value="c">{{c}}</option></select></label>
-            <label>Justificativa (15 a 255 caracteres)<input v-model.trim="invSubst.reason" required minlength="15" maxlength="255"></label>
-            <button type="submit" :disabled="invBusy">Criar substituição</button></form>
-        </template>
-      </template>
-    </section>
-    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="bulk-nfse">
-      <h2>NFS-e em lote</h2>
-      <form v-if="canEdit" class="lfn-form" @submit.prevent="bulkRun">
-        <label>IDs das faturas (até 50, separados por vírgula ou espaço)<textarea v-model="bulk.ids" rows="2" required spellcheck="false"></textarea></label>
-        <label>Ação<select v-model="bulk.mode"><option value="emit">Criar rascunhos (não envia)</option><option value="submit">Criar e enviar</option></select></label>
-        <p v-if="bulk.mode==='submit'"><label><input type="checkbox" v-model="bulk.restricted"> Autorizo o envio</label>
-          <label><input type="checkbox" v-model="bulk.production"> Autorizo em produção (validade fiscal)</label></p>
-        <p class="lfn-hint">Usa os fatos fiscais (JSON) do painel acima. Notas já autorizadas, em processamento ou com substituição pendente não são reenviadas.</p>
-        <button type="submit" :disabled="bulkBusy">Processar lote</button>
-        <button type="button" @click="bulkLoadRuns">Lotes recentes</button>
-      </form>
-      <div v-if="bulkResult" class="lfn-table" data-test="bulk-results"><table>
-        <thead><tr><th>Fatura</th><th>Resultado</th><th>Código</th><th>NFS-e</th></tr></thead>
-        <tbody><tr v-for="r in bulkResult.results" :key="r.documentId"><td>{{r.documentId}}</td>
-          <td>{{bulkOutcomeLabels[r.outcome]||r.outcome}}</td><td>{{r.code||''}}<span v-if="r.codes && r.codes.length"> ({{r.codes.join(', ')}})</span></td>
-          <td>{{r.status||''}}<span v-if="r.nfseNumber"> · nº {{r.nfseNumber}}</span></td></tr></tbody>
-      </table><p v-if="bulkResult.aborted">Interrompido: {{bulkResult.aborted}}. Repita para as faturas não tentadas.</p></div>
-      <details v-if="bulkRuns.length"><summary>Lotes recentes ({{bulkRuns.length}})</summary><ul>
-        <li v-for="r in bulkRuns" :key="r.id">#{{r.id}} · {{when(r.createdAt)}} · {{r.mode}} · {{r.requested}} faturas ·
-          {{Object.entries(r.summary).map(([k,v])=>(bulkOutcomeLabels[k]||k)+': '+v).join(', ')}}<span v-if="r.aborted"> · {{r.aborted}}</span></li></ul></details>
-    </section>
-    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="nfse-report">
-      <h2>Relatório mensal de NFS-e</h2>
-      <form class="lfn-form" @submit.prevent="loadReport">
-        <label>Competência<input v-model="report.competence" type="month" required></label>
-        <label>Ambiente<select v-model="report.environment"><option value="production">produção</option><option value="restricted">produção restrita</option></select></label>
-        <button type="submit">Gerar</button> <button type="button" @click="downloadReportCsv">Baixar CSV</button>
-      </form>
-      <template v-if="reportData">
-        <p>Emitidas: {{reportData.summary.issued}} · canceladas: {{reportData.summary.cancelled}} · substituídas: {{reportData.summary.substituted}}</p>
-        <p>Serviços: {{money(reportData.summary.serviceMinor)}} · ISS: {{money(reportData.summary.issMinor)}}
-          (retido {{money(reportData.summary.issWithheldMinor)}}) · federais retidos: {{money(reportData.summary.federalWithheldMinor)}}</p>
-        <p>Retenções: IRRF {{money(reportData.summary.irrfMinor)}} · PIS {{money(reportData.summary.pisMinor)}} · COFINS {{money(reportData.summary.cofinsMinor)}}
-          · CSLL {{money(reportData.summary.csllMinor)}} · vRetCSLL (PIS+COFINS+CSLL) {{money(reportData.summary.vRetCSLLMinor)}} · CP {{money(reportData.summary.cpMinor)}}</p>
-        <p v-if="reportData.summary.withheldSplitUnknown" class="lfn-hint">{{reportData.summary.withheldSplitUnknown}} nota(s) sem a separação de PIS/COFINS/CSLL registrada: o total retido está só em vRetCSLL.</p>
-        <p v-if="reportData.summary.withoutAuthorizedXml" class="lfn-hint">{{reportData.summary.withoutAuthorizedXml}} nota(s) sem XML autorizado preservado: impostos não incluídos (consulte a nota para obtê-lo).</p>
-        <p v-if="reportData.adn.emittedNotKnownLocally" class="lfn-hint">ADN: {{reportData.adn.emittedNotKnownLocally}} nota(s) emitida(s) fora do LibreFinance nesta competência ({{money(reportData.adn.serviceMinor)}}).</p>
-      </template>
-    </section>
-    <section v-if="Number(selectedCompanyId)" class="lfn-panel" data-test="adn">
-      <h2>ADN: notas distribuídas (somente leitura)</h2>
-      <button type="button" @click="adnLoad">Consultar estado</button>
-      <button v-if="canEdit" type="button" :disabled="adnBusy" @click="adnSync">Sincronizar com o ADN</button>
-      <template v-if="adnState">
-        <p v-for="c in adnState.cursors" :key="c.environment">{{environmentLabel(c.environment)}}: último NSU {{c.lastNsu}}
-          <span v-if="c.lastSuccessAt"> · {{when(c.lastSuccessAt)}}</span><span v-if="c.lastError"> · erro: {{c.lastError}}</span></p>
-        <p v-for="(r,env) in adnState.reconciliation" :key="env">{{environmentLabel(env)}}: {{r.documents}} documentos ·
-          emitidas conhecidas {{r.emittedKnownLocally}} · emitidas fora do LibreFinance {{r.emittedNotKnownLocally}} ·
-          recebidas {{r.byRole.received}} · canceladas fora daqui {{r.cancelledElsewhere}}
-          <span v-if="r.substitutionCancellationEvents"> · canceladas por substituição {{r.substitutionCancellationEvents}}</span></p>
-        <div v-if="adnDocs.length" class="lfn-table"><table>
-          <thead><tr><th>NSU</th><th>Número</th><th>Competência</th><th>Valor</th><th>Tomador</th><th>Chave</th></tr></thead>
-          <tbody><tr v-for="d in adnDocs" :key="d.id"><td>{{d.nsu}}</td><td>{{d.nfseNumber}}</td><td>{{d.competence}}</td>
-            <td>{{d.serviceMinor===null?'—':money(d.serviceMinor)}}</td><td>{{d.takerDocument}}</td><td><code>{{d.accessKey}}</code></td></tr></tbody>
-        </table></div>
-      </template>
-    </section>
-    <section class="lfn-panel">
-      <h2>Rascunhos pendentes</h2>
-      <div class="lfn-table"><table>
-        <thead><tr><th>ID</th><th>Prestador</th><th>Competência</th><th>Serviço</th><th>Valor</th><th>Estado</th></tr></thead>
-        <tbody><tr v-for="draft in drafts" :key="draft.id"><td>{{draft.id}}</td>
-          <td>{{companies.find(c=>c.id===draft.company_id)?.legal_name || (draft.company_id ? 'Empresa não disponível' : 'Rascunho legado sem vínculo') }}</td>
-          <td>{{draft.competence}}</td><td>{{draft.description}}</td><td>{{money(draft.amount_minor)}}</td>
-          <td>{{draft.status}} (sem validade fiscal)</td></tr>
-        <tr v-if="!drafts.length"><td colspan="6">Nenhum rascunho.</td></tr>
-        </tbody>
-      </table></div>
-      <button v-if="nextAfterId" type="button" @click="more">Carregar mais</button>
-    </section>
+    </details>
+    </div>
   </main>
 </template>

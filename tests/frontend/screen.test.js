@@ -53,7 +53,8 @@ describe('NFS-e screen registration', () => {
     const unmount = screen.mount(element, { spaceId: String(SPACE_ID) })
     await flushPromises()
     expect(element.textContent).toContain('Perfil fiscal do prestador')
-    expect(element.querySelector('header')).toBeNull()
+    // Inside LibreFinance the screen has no way back of its own.
+    expect(element.querySelector('header a')).toBeNull()
     expect(server.calls.some(c => c.path === `/apps/librefinance/api/spaces/${SPACE_ID}/companies`)).toBe(true)
     unmount()
     expect(element.textContent).toBe('')
@@ -193,7 +194,7 @@ describe('service drafts', () => {
   it('saves a draft that stays a draft, also when the profile routes are missing', async () => {
     const wrapper = await open({ role: 'operator', issuer: () => { throw new HttpError(404, 'module_not_found') } })
     await selectCompany(wrapper, companyA)
-    const form = wrapper.find('form')
+    const form = wrapper.find('[data-test="service-draft"] form')
     const fields = form.findAll('input')
     await fields[1].setValue('3304557')
     await fields[3].setValue('01.01')
